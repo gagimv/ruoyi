@@ -220,13 +220,18 @@ jobs:
           set -uo pipefail
           [ -n "${PUBLIC_URL:-}" ] || { echo "no PUBLIC_URL, skip"; exit 0; }
           sha=$(git rev-parse HEAD)
-          dep_id=$(gh api -X POST "repos/${GITHUB_REPOSITORY}/deployments" \
-            -f ref="${sha}" -f environment="ruoyi-public" -F auto_merge=false \
-            -F 'required_contexts=[]' --jq '.id' 2>/dev/null || true)
+          api="https://api.github.com/repos/${GITHUB_REPOSITORY}"
+          dep_id=$(curl -sS -X POST -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" \
+            "${api}/deployments" \
+            -d "{\"ref\":\"${sha}\",\"environment\":\"ruoyi-public\",\"auto_merge\":false,\"required_contexts\":[]}" \
+            | python3 -c 'import sys,json; print(json.load(sys.stdin).get("id",""))' 2>/dev/null || true)
           if [ -n "${dep_id:-}" ]; then
-            gh api -X POST "repos/${GITHUB_REPOSITORY}/deployments/${dep_id}/statuses" \
-              -f state="success" -f environment_url="${PUBLIC_URL}" -f description="ruoyi quick tunnel" >/dev/null 2>&1 || true
+            curl -sS -X POST -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" \
+              "${api}/deployments/${dep_id}/statuses" \
+              -d "{\"state\":\"success\",\"environment_url\":\"${PUBLIC_URL}\",\"description\":\"ruoyi quick tunnel\"}" >/dev/null 2>&1 || true
             echo "✓ 公网入口已发布为 deployment #${dep_id}"
+          else
+            echo "::warning::deployment 发布失败（不影响服务）"
           fi
 
       - name: Verify endpoints
