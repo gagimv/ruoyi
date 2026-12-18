@@ -26,6 +26,7 @@ on:
 permissions:
   contents: read
   actions: write
+  deployments: write
 
 concurrency:
   group: ruoyi-always-on
@@ -209,6 +210,23 @@ jobs:
           elif [ -z "${TUNNEL_TOKEN:-}" ]; then
             echo "## ruoyi 公网入口" >> "$GITHUB_STEP_SUMMARY"
             echo "Quick Tunnel 域名见本次 run 日志（grep trycloudflare.com）。" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Publish tunnel URL as deployment
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -uo pipefail
+          [ -n "${PUBLIC_URL:-}" ] || { echo "no PUBLIC_URL, skip"; exit 0; }
+          sha=$(git rev-parse HEAD)
+          dep_id=$(gh api -X POST "repos/${GITHUB_REPOSITORY}/deployments" \
+            -f ref="${sha}" -f environment="ruoyi-public" -F auto_merge=false \
+            -F 'required_contexts=[]' --jq '.id' 2>/dev/null || true)
+          if [ -n "${dep_id:-}" ]; then
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/deployments/${dep_id}/statuses" \
+              -f state="success" -f environment_url="${PUBLIC_URL}" -f description="ruoyi quick tunnel" >/dev/null 2>&1 || true
+            echo "✓ 公网入口已发布为 deployment #${dep_id}"
           fi
 
       - name: Verify endpoints
