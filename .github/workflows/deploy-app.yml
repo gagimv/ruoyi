@@ -1,0 +1,327 @@
+name: ruoyi-always-on
+
+# 把 GitHub Actions 当"永不停机服务器"用：
+#   - 单个 job 上限 350 分钟；结束前用 workflow_dispatch 排入"接棒轮"，无缝续命。
+#   - keepalive 每 30s 探活 /health + PG + tunnel + 前端，进程崩了自动拉起。
+#   - 新轮（successor）的 app 就绪后，老轮主动退位，避免两套服务争端口/内存。
+#   - 公网入口用 Cloudflare Quick Tunnel（trycloudflare.com），零凭据；
+#     若配置了 TUNNEL_TOKEN secret 则自动改用固定 Tunnel。
+#   - 数据层用 runner 上的 docker PostgreSQL（每轮从空库 seed_all 重建）。
+#
+# 公开仓库：日志中所有 DSN / 域名 / token 一律 add-mask 或 sed 打码。
+
+on:
+  workflow_dispatch:
+    inputs:
+      successor:
+        description: "内部使用：接棒轮排队而非顶掉当前轮"
+        required: false
+        default: ""
+        type: string
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/deploy-app.yml"
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: ruoyi-always-on
+  # 非 successor 轮会取消正在服务的轮；successor 轮不取消，实现无缝交接。
+  cancel-in-progress: ${{ inputs.successor != 'true' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  APP_LOCAL_PORT: "8080"
+  WEB_LOCAL_PORT: "8787"
+  APP_ADDR: "0.0.0.0:8080"
+  DATA_DIR: ${{ github.workspace }}/.app-data
+  PG_DSN: "postgres://ruoyi:ruoyi@127.0.0.1:5432/ruoyi?sslmode=disable"
+
+jobs:
+  serve:
+    name: build + run + quick tunnel
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup Rust 1.100.1
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build ruoyi (release)
+        run: cargo build --release -p ruoyi-cli --locked
+
+      - name: Free disk space
+        run: |
+          echo "=== before ==="; df -h / | tail -1
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" 2>/dev/null || true
+          echo "=== after ==="; df -h / | tail -1
+
+      - name: Start local PostgreSQL
+        run: |
+          set -euo pipefail
+          sudo systemctl stop postgresql >/dev/null 2>&1 || true
+          docker rm -f ruoyi-pg >/dev/null 2>&1 || true
+          docker run -d --name ruoyi-pg \
+            -e POSTGRES_USER=ruoyi \
+            -e POSTGRES_PASSWORD=ruoyi \
+            -e POSTGRES_DB=ruoyi \
+            -p 127.0.0.1:5432:5432 \
+            postgres:16 \
+            -c listen_addresses='*' > /tmp/pg-run.log 2>&1 || {
+              echo "::error::PG 容器启动失败"; cat /tmp/pg-run.log; exit 1; }
+          ready=0
+          for i in $(seq 1 90); do
+            if docker exec ruoyi-pg pg_isready -U ruoyi -d ruoyi >/dev/null 2>&1; then ready=1; break; fi
+            sleep 2
+          done
+          [ "${ready}" -eq 1 ] || { echo "::error::PG 90s 未就绪"; docker logs --tail 50 ruoyi-pg; exit 1; }
+          echo "✓ PostgreSQL 已就绪（第 ${i} 次探测）"
+
+      - name: Init database schema and seed
+        env:
+          RUOYI_PG_DSN: ${{ env.PG_DSN }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${DATA_DIR}"
+          ./target/release/ruoyi migrate --pg-dsn "${PG_DSN}"
+          echo "✓ migrate + seed 完成"
+
+      - name: Start ruoyi API
+        env:
+          RUOYI_PG_DSN: ${{ env.PG_DSN }}
+          RUOYI_ADDR: ${{ env.APP_ADDR }}
+        run: |
+          set -euo pipefail
+          nohup ./target/release/ruoyi serve \
+            --addr "${APP_ADDR}" \
+            --pg-dsn "${PG_DSN}" \
+            --data-dir "${DATA_DIR}" \
+            --no-captcha \
+            > /tmp/ruoyi-api.log 2>&1 &
+          echo $! > /tmp/api.pid
+          ok=0
+          for i in $(seq 1 120); do
+            if curl -fsS -o /dev/null "http://127.0.0.1:${APP_LOCAL_PORT}/health" 2>/dev/null; then
+              echo "✓ /health 就绪（第 ${i} 次探测）"; ok=1; break; fi
+            if [ $((i % 15)) -eq 0 ]; then
+              echo "--- api log (probe $i) ---"
+              tail -10 /tmp/ruoyi-api.log 2>/dev/null | sed -E 's#postgres(ql)?://[^ ]+#<dsn>#g' || true
+            fi
+            sleep 2
+          done
+          [ "${ok}" -eq 1 ] || { echo "::error::API 240s 未就绪"; tail -60 /tmp/ruoyi-api.log | sed -E 's#postgres(ql)?://[^ ]+#<dsn>#g'; exit 1; }
+
+      - name: Start frontend static server
+        working-directory: frontend
+        env:
+          PORT: ${{ env.WEB_LOCAL_PORT }}
+          BACKEND_ORIGIN: http://127.0.0.1:8080
+        run: |
+          set -euo pipefail
+          nohup node dev-server.mjs "${WEB_LOCAL_PORT}" > /tmp/web.log 2>&1 &
+          echo $! > /tmp/web.pid
+          ok=0
+          for i in $(seq 1 30); do
+            if curl -fsS -o /dev/null "http://127.0.0.1:${WEB_LOCAL_PORT}/" 2>/dev/null; then ok=1; break; fi
+            sleep 2
+          done
+          [ "${ok}" -eq 1 ] || { echo "::error::前端 60s 未就绪"; tail -30 /tmp/web.log; exit 1; }
+          echo "✓ 前端静态服务就绪（:${WEB_LOCAL_PORT} → 后端 :${APP_LOCAL_PORT}）"
+
+      - name: Install cloudflared
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/cloudflared \
+            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
+          install -m 0755 /tmp/cloudflared /usr/local/bin/cloudflared
+          cloudflared --version
+
+      - name: Start public tunnel
+        env:
+          TUNNEL_TOKEN: ${{ secrets.TUNNEL_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "::add-mask::${TUNNEL_TOKEN:-}"
+          if [ -n "${TUNNEL_TOKEN:-}" ]; then
+            echo "模式：固定 Tunnel（TUNNEL_TOKEN）"
+            nohup cloudflared tunnel --no-autoupdate run --token "${TUNNEL_TOKEN}" \
+              > /tmp/tunnel.log 2>&1 &
+            echo $! > /tmp/tunnel.pid
+            echo "PUBLIC_URL=已配置固定 Tunnel（域名见 Cloudflare 后台）" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "模式：Quick Tunnel（临时域名，每次接棒会变化）"
+            # --url 指向前端；前端 dev-server 已把 /api 反代到本地后端。
+            nohup cloudflared tunnel --no-autoupdate --url "http://127.0.0.1:${WEB_LOCAL_PORT}" \
+              > /tmp/tunnel.log 2>&1 &
+            echo $! > /tmp/tunnel.pid
+          fi
+          ok=0
+          url=""
+          for i in $(seq 1 60); do
+            if ! kill -0 "$(cat /tmp/tunnel.pid)" 2>/dev/null; then
+              echo "::error::tunnel 进程退出"; tail -30 /tmp/tunnel.log; exit 1; fi
+            url=$(grep -oE 'https://[a-zA-Z0-9.-]+\.trycloudflare\.com' /tmp/tunnel.log | head -1 || true)
+            if [ -n "${TUNNEL_TOKEN:-}" ]; then
+              if grep -qiE 'connection|registered|tunnel.*connected' /tmp/tunnel.log; then ok=1; break; fi
+            elif [ -n "${url}" ]; then ok=1; break; fi
+            sleep 2
+          done
+          [ "${ok}" -eq 1 ] || { echo "::warning::tunnel 未在 120s 内报告就绪，继续服务"; }
+          if [ -n "${url}" ]; then
+            echo "::add-mask::${url}"
+            echo "PUBLIC_URL=${url}" >> "$GITHUB_ENV"
+            echo "## ruoyi 公网入口" >> "$GITHUB_STEP_SUMMARY"
+            echo "${url}" >> "$GITHUB_STEP_SUMMARY"
+            echo "✓ 公网入口：${url}"
+          elif [ -z "${TUNNEL_TOKEN:-}" ]; then
+            echo "## ruoyi 公网入口" >> "$GITHUB_STEP_SUMMARY"
+            echo "Quick Tunnel 域名见本次 run 日志（grep trycloudflare.com）。" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Verify endpoints
+        run: |
+          set -uo pipefail
+          echo "--- /health ---"; curl -sS -m 5 "http://127.0.0.1:${APP_LOCAL_PORT}/health" || true
+          echo ""
+          echo "--- /version ---"; curl -sS -m 5 "http://127.0.0.1:${APP_LOCAL_PORT}/version" || true
+          echo ""
+          echo "--- web root ---"; curl -sS -m 5 -o /dev/null -w 'HTTP %{http_code}\n' "http://127.0.0.1:${WEB_LOCAL_PORT}/" || true
+
+      - name: Prune old workflow runs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set +e +o pipefail
+          REPO="${GITHUB_REPOSITORY}"
+          CUTOFF=$(date -u -d '2 days ago' +%s)
+          gh api "repos/${REPO}/actions/runs?per_page=100" \
+            --jq '.workflow_runs[] | select(.status=="completed") | "\(.id) \(.created_at)"' 2>/dev/null \
+          | while read -r id created; do
+            [ -z "$id" ] && continue
+            [ "$id" = "${GITHUB_RUN_ID}" ] && continue
+            TS=$(date -u -d "$created" +%s 2>/dev/null || echo 0)
+            [ "$TS" -lt "$CUTOFF" ] && gh api -X DELETE "repos/${REPO}/actions/runs/${id}" >/dev/null 2>&1
+          done
+          echo "✓ old runs pruned"
+          exit 0
+
+      - name: Queue successor run
+        if: success()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          repo="${GITHUB_REPOSITORY}"
+          wf="deploy-app.yml"
+          branch=$(gh api "repos/${repo}" --jq '.default_branch')
+          for i in 1 2 3; do
+            if gh workflow run "${wf}" --repo "${repo}" --ref "${branch}" -f successor=true; then
+              echo "✓ 接棒轮已排入（第 ${i} 次，successor=true）"
+              exit 0
+            fi
+            echo "触发失败，5s 后重试（${i}/3）" >&2
+            sleep 5
+          done
+          echo "::error::无法排入接棒轮，链条可能中断" >&2
+          exit 1
+
+      - name: Serve with keepalive
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TUNNEL_TOKEN: ${{ secrets.TUNNEL_TOKEN }}
+        run: |
+          set -uo pipefail
+          echo "::add-mask::${TUNNEL_TOKEN:-}"
+          MY_ID=${GITHUB_RUN_ID}
+          RETIRE_COUNT=0
+
+          check_successor() {
+            local ready
+            ready=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs?status=in_progress&per_page=30" \
+              --jq "[.workflow_runs[] | select(.id > ${MY_ID}) | .id] | map(tostring) | join(\",\")" 2>/dev/null || echo "")
+            [ -z "$ready" ] && return 0
+            local rid
+            for rid in ${ready//,/ }; do
+              local started
+              started=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${rid}/jobs" \
+                --jq "[.jobs[0].steps[] | select(.name=='Start ruoyi API' and .conclusion=='success')] | length" 2>/dev/null || echo 0)
+              if [ "${started:-0}" -gt 0 ]; then
+                echo "[$(date +%T)] successor ${rid} 已 Start ruoyi API，可交接"
+                return 1
+              fi
+            done
+            return 0
+          }
+
+          n=0
+          while true; do
+            n=$((n+1))
+            # API 自愈
+            if ! kill -0 "$(cat /tmp/api.pid 2>/dev/null || echo 0)" 2>/dev/null; then
+              echo "[$(date +%T)] API 不在，重启"
+              cd "${GITHUB_WORKSPACE}"
+              RUOYI_PG_DSN="${PG_DSN}" RUOYI_ADDR="${APP_ADDR}" \
+                nohup ./target/release/ruoyi serve --addr "${APP_ADDR}" --pg-dsn "${PG_DSN}" \
+                  --data-dir "${DATA_DIR}" --no-captcha >> /tmp/ruoyi-api.log 2>&1 &
+              echo $! > /tmp/api.pid
+            fi
+            # PG 自愈
+            if ! docker ps --format '{{.Names}}' | grep -q '^ruoyi-pg$'; then
+              echo "[$(date +%T)] PG 容器不在，重启"
+              docker start ruoyi-pg >/dev/null 2>&1 || \
+                docker run -d --name ruoyi-pg -e POSTGRES_USER=ruoyi -e POSTGRES_PASSWORD=ruoyi \
+                  -e POSTGRES_DB=ruoyi -p 127.0.0.1:5432:5432 postgres:16 >/dev/null 2>&1
+            fi
+            # 前端自愈
+            if ! kill -0 "$(cat /tmp/web.pid 2>/dev/null || echo 0)" 2>/dev/null; then
+              echo "[$(date +%T)] 前端不在，重启"
+              cd "${GITHUB_WORKSPACE}/frontend"
+              PORT="${WEB_LOCAL_PORT}" BACKEND_ORIGIN="http://127.0.0.1:${APP_LOCAL_PORT}" \
+                nohup node dev-server.mjs "${WEB_LOCAL_PORT}" >> /tmp/web.log 2>&1 &
+              echo $! > /tmp/web.pid
+            fi
+            # tunnel 自愈
+            if ! kill -0 "$(cat /tmp/tunnel.pid 2>/dev/null || echo 0)" 2>/dev/null; then
+              echo "[$(date +%T)] tunnel 不在，重启"
+              if [ -n "${TUNNEL_TOKEN:-}" ]; then
+                nohup cloudflared tunnel --no-autoupdate run --token "${TUNNEL_TOKEN}" >> /tmp/tunnel.log 2>&1 &
+              else
+                nohup cloudflared tunnel --no-autoupdate --url "http://127.0.0.1:${WEB_LOCAL_PORT}" >> /tmp/tunnel.log 2>&1 &
+              fi
+              echo $! > /tmp/tunnel.pid
+            fi
+
+            health=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 6 \
+              "http://127.0.0.1:${APP_LOCAL_PORT}/health" || echo 000)
+            echo "[$(date +%T)] 心跳 #${n} health=${health} api=$(pgrep -fc ruoyi || true) web=$(pgrep -fc dev-server || true) tunnel=$(pgrep -fc cloudflared || true)"
+
+            # successor 就绪 → 老轮退位
+            if ! check_successor; then
+              RETIRE_COUNT=$((RETIRE_COUNT+1))
+              echo "[$(date +%T)] 检测到 successor，退位倒计时 $((2-RETIRE_COUNT))"
+              if [ "$RETIRE_COUNT" -ge 2 ]; then
+                echo "[$(date +%T)] successor 已接管，老轮退出并释放端口"
+                for pf in /tmp/api.pid /tmp/web.pid /tmp/tunnel.pid; do
+                  [ -f "$pf" ] && kill -TERM "$(cat "$pf" 2>/dev/null || echo 0)" 2>/dev/null || true
+                done
+                docker stop ruoyi-pg >/dev/null 2>&1 || true
+                break
+              fi
+            else
+              RETIRE_COUNT=0
+            fi
+            sleep 30
+          done
+        timeout-minutes: 340
