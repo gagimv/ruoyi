@@ -1209,23 +1209,15 @@ pub fn tool_available(t: &ToolDef) -> bool {
         return detect_one(t.detect);
     }
     let bin = if t.bin.is_empty() { t.name } else { t.bin };
-    // Windows 上部分工具带扩展名/变体
-    if which_bin(bin).is_some() {
-        return true;
-    }
+    // 跨平台统一用候选列表 + any，避免 cfg 分支在部分平台触发 clippy::needless_bool。
+    let mut candidates = vec![bin.to_string()];
     #[cfg(windows)]
-    {
-        for alt in [
-            format!("{bin}.exe"),
-            format!("{bin}.cmd"),
-            format!("{bin}.bat"),
-        ] {
-            if which_bin(&alt).is_some() {
-                return true;
-            }
-        }
-    }
-    false
+    candidates.extend([
+        format!("{bin}.exe"),
+        format!("{bin}.cmd"),
+        format!("{bin}.bat"),
+    ]);
+    candidates.iter().any(|c| which_bin(c).is_some())
 }
 
 /// 宿主助手（ruoyi-hostd）探测：外部特权助手二进制或 socket；否则内嵌执行器。
