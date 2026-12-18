@@ -1305,4 +1305,23 @@ CREATE TABLE IF NOT EXISTS biz_asset_sync_source (
   update_time TEXT NOT NULL DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS biz_asset_intercept_rule (
+  rule_id BIGSERIAL PRIMARY KEY,
+  rule_type TEXT NOT NULL DEFAULT 'domain_fuzzy',
+  pattern TEXT NOT NULL DEFAULT '',
+  remark TEXT NOT NULL DEFAULT '',
+  enabled BIGINT NOT NULL DEFAULT 1,
+  builtin BIGINT NOT NULL DEFAULT 0,
+  create_time TEXT NOT NULL DEFAULT '',
+  update_time TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS biz_task_category (
+  category_id BIGSERIAL PRIMARY KEY,
+  name TEXT NOT NULL DEFAULT '',
+  sort BIGINT NOT NULL DEFAULT 0,
+  remark TEXT NOT NULL DEFAULT '',
+  create_time TEXT NOT NULL DEFAULT '',
+  update_time TEXT NOT NULL DEFAULT ''
+);
+
 "#;

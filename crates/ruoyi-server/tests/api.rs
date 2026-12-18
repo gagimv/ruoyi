@@ -928,6 +928,68 @@ async fn scope_intercept_evidence_gates_and_permissions() {
     .await;
     assert_eq!(del["code"], 601);
 
+    // ---------- 资产拦截（全局黑名单）/ 系统工具清单 / 任务分类 ----------
+    let (_, air) = call(
+        &app,
+        Method::GET,
+        "/business/asset-intercept/rules",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert!(air["data"].as_array().unwrap().len() >= 4);
+    let (_, aic) = call(
+        &app,
+        Method::POST,
+        "/business/asset-intercept/check",
+        Some(&admin),
+        Some(json!({"value": "https://www.gov.cn/xx"})),
+    )
+    .await;
+    assert_eq!(aic["data"]["blocked"], true);
+    let (_, aic2) = call(
+        &app,
+        Method::POST,
+        "/business/asset-intercept/check",
+        Some(&admin),
+        Some(json!({"value": "https://example.com/"})),
+    )
+    .await;
+    assert_eq!(aic2["data"]["blocked"], false);
+    let (_, aih) = call(
+        &app,
+        Method::POST,
+        "/business/intercept/check",
+        Some(&admin),
+        Some(json!({"taskId": 1, "kind": "http", "method": "GET", "url": "http://www.gov.cn/"})),
+    )
+    .await;
+    assert_eq!(aih["data"]["action"], "block");
+    let (_, stl) = call(
+        &app,
+        Method::GET,
+        "/business/system-tools/list",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert!(stl["data"]["total"].as_i64().unwrap() >= 10);
+    let (_, cats) = call(
+        &app,
+        Method::GET,
+        "/business/task/categories",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert!(
+        cats["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "默认")
+    );
+
     // ---------- 证据分级门槛 ----------
     let base_finding = json!({
         "taskId": 1, "assetId": 2, "title": "测试越权漏洞", "severity": "high", "evidenceLevel": "L2",

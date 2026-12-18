@@ -547,8 +547,10 @@ const NAV = [
       { key: "workspace", title: "工作空间", icon: "▤", perm: "business:task:query" },
       { key: "webshells", title: "WebShell 台账", icon: "⌗", perm: "business:task:query" },
       { key: "tools", title: "宿主环境", icon: "⚒", perm: "business:task:query" },
+      { key: "toolmgr", title: "工具管理", icon: "⚙", perm: "business:task:query" },
       { key: "sync", title: "情报同步与测绘", icon: "⇅", perm: "business:task:query" },
       { key: "settings", title: "系统设置", icon: "⚙", perm: "business:task:query" },
+      { key: "help", title: "帮助", icon: "？", perm: "business:task:query" },
     ],
   },
   {
@@ -1089,7 +1091,8 @@ async function openTaskBatchCreate() {
 
 // ---------------- 渗透任务（列表 + 批量控制 + 工作台入口） ----------------
 views.tasks = async (el, params = {}) => {
-  const [res, arch] = await Promise.all([api("/business/task/list?pageSize=200"), api("/business/task/archives").catch(() => ({ data: [] }))]);
+  const [res, arch, catRes] = await Promise.all([api("/business/task/list?pageSize=200"), api("/business/task/archives").catch(() => ({ data: [] })), api("/business/task/categories").catch(() => ({ data: [] }))]);
+  const cats = Array.isArray(catRes.data) ? catRes.data : [];
   const activeRows = res.rows || [];
   const archRows = (arch.data || []).map((t) => ({ ...t, archived: 1, status: t.status || "archived" }));
   state.taskTab = params.tab || state.taskTab || "all";
@@ -1101,6 +1104,7 @@ views.tasks = async (el, params = {}) => {
     if (tab === "running") rows = rows.filter((t) => t.status === "running" || t.status === "paused");
     if (tab === "completed") rows = rows.filter((t) => t.status === "completed");
     if (tab === "unfinished") rows = rows.filter((t) => ["timeout", "failed", "stopped", "pending", "paused"].includes(t.status));
+    if (state.taskCategory) rows = rows.filter((t) => (t.category || "") === state.taskCategory);
     if (kw) rows = rows.filter((t) => [t.taskId, t.taskName, t.target, t.goal, t.category].join(" ").toLowerCase().includes(kw));
     const sortKey = state.taskSort || "updateTime";
     rows = [...rows].sort((a, b) => {
@@ -1125,6 +1129,8 @@ views.tasks = async (el, params = {}) => {
       tabs.map(([k, label, n]) => '<button class="tab' + (tab === k ? " active" : "") + '" data-ttab="' + k + '">' + label + ' <span class="tab-count">' + n + "</span></button>").join("") +
       '</div><div class="toolbar"><input id="t-search" class="search-input" placeholder="搜索任务名称 / 目标 / 分类" value="' + esc(state.taskKeyword) + '"/>' +
       '<select id="t-sort" class="btn btn-sm" aria-label="排序方式"><option value="updateTime"' + (state.taskSort === "updateTime" ? " selected" : "") + '>按更新时间</option><option value="name"' + (state.taskSort === "name" ? " selected" : "") + '>按名称</option><option value="status"' + (state.taskSort === "status" ? " selected" : "") + '>按状态</option><option value="id"' + (state.taskSort === "id" ? " selected" : "") + '>按编号</option></select>' +
+      '<select id="t-cat" class="btn btn-sm" aria-label="分类筛选"><option value="">全部分类</option>' + cats.map((c) => '<option value="' + esc(c.name) + '"' + (state.taskCategory === c.name ? " selected" : "") + '>' + esc(c.name) + " (" + (c.count ?? 0) + ")</option>").join("") + '</select>' +
+      '<button class="btn btn-sm" id="t-cat-mgr">分类管理</button>' +
       '<select id="t-page-size" class="btn btn-sm" aria-label="每页条数">' + [10, 20, 50, 100].map((n) => '<option value="' + n + '"' + (pageSize === n ? " selected" : "") + '>' + n + ' 条/页</option>').join("") + '</select>' +
       '<button class="btn btn-sm" id="t-page-prev" aria-label="上一页">上一页</button><span class="hint" id="t-page-info">第 ' + state.taskPage + ' / ' + totalPages + ' 页（共 ' + rows.length + ' 条）</span><button class="btn btn-sm" id="t-page-next" aria-label="下一页">下一页</button>' +
       '<button class="btn btn-primary btn-sm" id="t-add">＋ 新建任务</button><button class="btn btn-sm" id="t-batch-add">批量创建</button><button class="btn btn-sm" id="t-refresh">刷新</button></div></div>' +
@@ -1168,6 +1174,58 @@ views.tasks = async (el, params = {}) => {
         }
       };
     }
+    const catSel = $("#t-cat");
+    if (catSel) catSel.onchange = () => { state.taskCategory = catSel.value; state.taskPage = 1; render(); };
+    const catMgr = $("#t-cat-mgr");
+    if (catMgr) catMgr.onclick = () => {
+      openModal(
+        "任务分类管理",
+        '<div class="form-grid" style="margin-bottom:8px"><input id="tc-name" placeholder="分类名称"/><input id="tc-sort" placeholder="排序" value="0" style="width:80px"/><input id="tc-remark" placeholder="备注"/><button class="btn btn-primary btn-sm" id="tc-add">新增分类</button></div>' +
+          dataTable(["ID", "名称", "排序", "备注", "任务数", "操作"], cats, (c) =>
+            "<tr><td>" + (c.categoryId || "-") + "</td><td><b>" + esc(c.name) + "</b></td><td>" + c.sort + "</td><td>" + esc(c.remark || "") + "</td><td>" + c.count + '</td><td class="ops">' + (c.categoryId ? '<button class="btn btn-sm" data-tcedit="' + c.categoryId + '" data-n="' + esc(c.name) + '" data-s="' + c.sort + '" data-r="' + esc(c.remark || "") + '">编辑</button><button class="btn btn-sm btn-danger" data-tcdel="' + c.categoryId + '">删除</button>' : "") + "</td></tr>",
+            "暂无分类",
+          ) +
+          '<div class="ops" style="margin-top:8px"><button class="btn btn-sm" id="tc-close">关闭</button></div>',
+        true,
+      );
+      $("#tc-close").onclick = () => closeModal();
+      $("#tc-add").onclick = async () => {
+        try {
+          const name = $("#tc-name").value.trim();
+          if (!name) return toast("请填写分类名称", "err");
+          await api("/business/task/category", { method: "POST", body: { name, sort: Number($("#tc-sort").value) || 0, remark: $("#tc-remark").value.trim() } });
+          toast("分类已新增");
+          closeModal();
+          navigate("tasks");
+        } catch (e) { toast(e.message, "err"); }
+      };
+      const root = $("#modal-root");
+      if (root) {
+        root.querySelectorAll("[data-tcedit]").forEach((b) => (b.onclick = async () => {
+          const name = prompt("分类名称", b.dataset.n || "");
+          if (name === null) return;
+          const sort = prompt("排序", b.dataset.s || "0");
+          if (sort === null) return;
+          const remark = prompt("备注", b.dataset.r || "");
+          if (remark === null) return;
+          try {
+            await api("/business/task/category", { method: "PUT", body: { categoryId: Number(b.dataset.tcedit), name: name.trim(), sort: Number(sort) || 0, remark: remark.trim() } });
+            toast("分类已更新");
+            closeModal();
+            navigate("tasks");
+          } catch (e) { toast(e.message, "err"); }
+        }));
+        root.querySelectorAll("[data-tcdel]").forEach((b) => (b.onclick = async () => {
+          if (!confirm("确认删除该分类？（不会删除已有任务）")) return;
+          try {
+            await api("/business/task/category/" + b.dataset.tcdel, { method: "DELETE" });
+            toast("分类已删除");
+            closeModal();
+            navigate("tasks");
+          } catch (e) { toast(e.message, "err"); }
+        }));
+      }
+    };
     $("#t-add").onclick = openTaskQuickCreate;
     $("#t-batch-add").onclick = openTaskBatchCreate;
     $("#t-refresh").onclick = () => navigate("tasks");
@@ -2576,6 +2634,132 @@ views.sync = async (el) => {
   }
 
   await render();
+};
+
+views.toolmgr = async (el) => {
+  const [sysRes, custRes] = await Promise.all([
+    api("/business/system-tools/list").catch(() => ({ data: { tools: [], total: 0 } })),
+    api("/business/custom-tool/list").catch(() => ({ data: [] })),
+  ]);
+  const sysTools = (sysRes.data && sysRes.data.tools) || [];
+  const customTools = Array.isArray(custRes.data) ? custRes.data : [];
+
+  const openCustomModal = (t) => {
+    const isEdit = !!t;
+    const cur = t || {};
+    const defText = cur.definition ? JSON.stringify(cur.definition, null, 2) : '{\n  "url": "https://example.com/health",\n  "method": "GET"\n}';
+    openModal(
+      isEdit ? "编辑自定义工具 #" + cur.toolId : "新建自定义工具",
+      '<div class="form-stack">' +
+        '<div class="form-row"><label>名称<input id="ct-name" value="' + esc(cur.name || "") + '"/></label><label>类型<select id="ct-kind"><option value="http"' + ((cur.kind || "http") === "http" ? " selected" : "") + '>http（请求型）</option><option value="script"' + (cur.kind === "script" ? " selected" : "") + '>script（脚本型）</option><option value="command"' + (cur.kind === "command" ? " selected" : "") + '>command（命令型）</option></select></label><label>启用<select id="ct-enabled"><option value="true"' + (cur.enabled === false ? "" : " selected") + '>启用</option><option value="false"' + (cur.enabled === false ? " selected" : "") + '>停用</option></select></label></div>' +
+        '<label>描述<input id="ct-desc" value="' + esc(cur.description || "") + '"/></label>' +
+        '<label>定义（JSON）：http 类型支持 url/method/headers/body；script/command 类型填写 command/script 等<textarea id="ct-def" rows="8" class="mono">' + esc(defText) + "</textarea></label>" +
+        '<div class="ops"><button class="btn btn-primary" id="ct-save">保存</button></div></div>',
+      true,
+    );
+    $("#ct-save").onclick = async () => {
+      try {
+        const name = $("#ct-name").value.trim();
+        if (!name) return toast("名称不能为空", "err");
+        let def;
+        try {
+          def = JSON.parse($("#ct-def").value.trim() || "{}");
+        } catch {
+          return toast("定义不是合法 JSON", "err");
+        }
+        const body = { name, kind: $("#ct-kind").value, description: $("#ct-desc").value.trim(), definition: def, enabled: $("#ct-enabled").value === "true" };
+        if (isEdit) {
+          body.toolId = cur.toolId;
+          await api("/business/custom-tool", { method: "PUT", body });
+        } else {
+          await api("/business/custom-tool", { method: "POST", body });
+        }
+        toast("自定义工具已保存");
+        closeModal();
+        navigate("toolmgr");
+      } catch (e) {
+        toast(e.message, "err");
+      }
+    };
+  };
+
+  el.innerHTML =
+    '<div class="card"><div class="card-head"><b>系统工具（' + sysTools.length + '）</b><span class="hint">Agent 可调用的领域工具清单（只读）；工具描述 / 参数默认值与 Agent 可见性在「智能体」页配置</span><input id="tm-search" class="search-input" placeholder="搜索工具名 / 说明" style="max-width:240px"/></div><div class="card-body">' +
+    dataTable(["工具", "说明", "必填参数"], sysTools, (t) =>
+      '<tr data-tool="' + esc(t.name || t.function?.name || "") + '"><td class="mono"><b>' + esc(t.name || t.function?.name || "") + '</b></td><td>' + esc((t.description || t.function?.description || "").slice(0, 220)) + '</td><td class="mono">' + esc(((t.required || t.function?.parameters?.required || []) || []).join(", ")) + "</td></tr>",
+      "暂无系统工具",
+    ) +
+    "</div></div>" +
+    '<div class="card"><div class="card-head"><b>自定义工具（' + customTools.length + '）</b><span class="hint">支持 http / script / command 三类；http 类型可直接点「测试」发起真实请求</span><button class="btn btn-sm btn-primary" id="ct-add">＋ 新建自定义工具</button></div><div class="card-body">' +
+    dataTable(["ID", "名称", "类型", "启用", "说明", "更新时间", "操作"], customTools, (t) =>
+      "<tr><td>#" + t.toolId + "</td><td><b>" + esc(t.name) + "</b></td><td>" + badge(t.kind, "tier") + "</td><td>" + (t.enabled ? badge("启用", "st-completed") : badge("停用", "tier")) + "</td><td>" + esc((t.description || "").slice(0, 100)) + '</td><td class="mono">' + esc(t.updateTime || "") + '</td><td class="ops"><button class="btn btn-sm" data-cttest="' + t.toolId + '">测试</button><button class="btn btn-sm" data-ctedit="' + t.toolId + '">编辑</button><button class="btn btn-sm btn-danger" data-ctdel="' + t.toolId + '">删除</button></td></tr>',
+      "暂无自定义工具，点击「新建自定义工具」",
+    ) +
+    '<div id="ct-out" style="margin-top:8px"></div></div></div>';
+  const search = $("#tm-search");
+  if (search) search.oninput = () => {
+    const q = search.value.trim().toLowerCase();
+    el.querySelectorAll("tr[data-tool]").forEach((tr) => {
+      tr.style.display = !q || (tr.dataset.tool + " " + tr.innerText).toLowerCase().includes(q) ? "" : "none";
+    });
+  };
+  $("#ct-add").onclick = () => openCustomModal(null);
+  el.onclick = async (ev) => {
+    const btn = ev.target.closest("button[data-ctedit],button[data-cttest],button[data-ctdel]");
+    if (!btn) return;
+    const ds = btn.dataset;
+    try {
+      if (ds.ctedit) {
+        const t = customTools.find((x) => String(x.toolId) === ds.ctedit);
+        if (t) openCustomModal(t);
+      } else if (ds.cttest) {
+        const out = $("#ct-out");
+        if (out) out.innerHTML = '<div class="loading">测试中…</div>';
+        const r = await api("/business/custom-tool/" + ds.cttest + "/test", { method: "POST", body: {} });
+        if (out) out.innerHTML = '<pre class="code">' + esc(JSON.stringify(r.data, null, 2)) + "</pre>";
+      } else if (ds.ctdel) {
+        if (!confirm("确认删除该自定义工具？")) return;
+        await api("/business/custom-tool/" + ds.ctdel, { method: "DELETE" });
+        toast("已删除");
+        navigate("toolmgr");
+      }
+    } catch (e) {
+      toast(e.message, "err");
+    }
+  };
+};
+
+views.help = async (el) => {
+  const steps = [
+    ["1. 配 LLM", "去配置", "在「LLM 通道池」新建通道（Base URL / Key / 模型）并点「激活」；无真实通道时可用内置 Mock 通道离线演示。", "llm"],
+    ["2. 建任务", "去建任务", "在「渗透任务」新建任务：写清目标、授权目标与验收标准；可按任务分类归档，范围管理确定授权边界。", "tasks"],
+    ["3. 自主推进", "打开任务", "打开任务工作台启动引擎：Planner 派意图、Worker 执行，证据 / 流量 / 命令全程留痕；需要纠偏时用「引擎与活动」或任务工作台。", "workbench"],
+    ["4. 复核与报告", "看漏洞", "在「漏洞管理」复核证据与复测，在「报告管理」生成 Markdown / Word / HTML / PDF 报告并保留版本。", "findings"],
+  ];
+  const map = [
+    ["任务与执行", "渗透任务、任务工作台、引擎与活动、任务模板、审批队列", "tasks"],
+    ["资产与范围", "资产管理（含企业资产范围）、范围管理、资产拦截、DNS 补全 / DSL 搜索", "assets"],
+    ["漏洞与报告", "漏洞管理（列表 / 去重分组 / 资产树）、报告管理（多格式 + 版本）", "findings"],
+    ["出口与代理", "代理池、Clash 节点、SSH 跳板、严格出口", "proxy"],
+    ["漏洞情报与知识库", "NVD / KEV / GHSA / EPSS / PoC / nuclei 模板同步、151 条内置知识", "intel"],
+    ["监听器 / C2 / 载荷", "Listener 回连、原生 C2（HTTP Beacon 人工审批）、载荷实验室、WebShell 台账", "redteam"],
+    ["宿主与运维", "宿主工具体检与修复、TLS 证书 / ACME、版本检查与更新、实时日志", "tools"],
+    ["系统与权限", "用户 / 角色 / 字典 / 参数 / 公告 / 在线用户 / 操作日志 / 登录日志 / 服务监控", "users"],
+  ];
+  el.innerHTML =
+    '<div class="card"><div class="card-head"><b>快速开始与帮助</b><span class="hint">ruoyi 若依 = AI 自主渗透测试平台：Planner / Worker 多 Agent 推进，证据与流量全程留痕。仅限书面授权的测试范围。</span></div><div class="card-body">' +
+    steps.map(([title, btn, desc, go]) =>
+      '<div class="card" style="margin-bottom:8px"><div class="card-head"><b>' + esc(title) + '</b><button class="btn btn-sm" data-gohelp="' + go + '">' + esc(btn) + '</button></div><div class="card-body">' + esc(desc) + "</div></div>",
+    ).join("") +
+    '<div class="banner banner-warn"><b>安全与授权边界：</b>只对书面授权范围内的资产测试；任务范围（task_scope）是唯一授权边界。凭据进保险库、取值写审计；全部命令留痕。严格出口开启后，目标流量不会从真实 IP 直连漏出。不要把平台生成物投递到未授权目标。</div>' +
+    "</div></div>" +
+    '<div class="card"><div class="card-head"><b>功能地图</b></div><div class="card-body">' +
+    dataTable(["模块", "包含功能", "入口"], map, (m) => "<tr><td><b>" + esc(m[0]) + "</b></td><td>" + esc(m[1]) + '</td><td><button class="btn btn-sm" data-gohelp="' + m[2] + '">打开</button></td></tr>') +
+    "</div></div>";
+  el.onclick = (ev) => {
+    const b = ev.target.closest("button[data-gohelp]");
+    if (b) location.hash = "#/" + b.dataset.gohelp;
+  };
 };
 
 registerAdminViews({ views, api, esc, dataTable, badge, toast, openModal, closeModal, navigate, $ });

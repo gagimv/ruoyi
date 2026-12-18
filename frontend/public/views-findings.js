@@ -97,13 +97,15 @@ views.findings = async (el, params = {}) => {
 views.assets = async (el, params = {}) => {
   if (params.q) state.assetDsl = params.q;
   if (state.assetDsl === undefined) state.assetDsl = "";
-  const [countsRes, searchRes] = await Promise.all([
+  const [countsRes, searchRes, compRes] = await Promise.all([
     api("/business/asset/counts"),
     api("/business/asset/search?limit=200&q=" + encodeURIComponent(state.assetDsl || "")),
+    api("/business/company/list").catch(() => ({ data: [] })),
   ]);
   const c = countsRes.data || {};
   const d = searchRes.data || {};
   const rows = d.rows || [];
+  const companies = Array.isArray(compRes.data) ? compRes.data : [];
   const chips = ["status=active", "port>=80", "protocol=https", "fingerprint~nginx", "source~agent", "inScope=1", "domain~example"];
   el.innerHTML =
     '<div class="stat-grid">' +
@@ -120,8 +122,104 @@ views.assets = async (el, params = {}) => {
       "<tr><td>#" + a.assetId + "</td><td>#" + a.taskId + '</td><td class="mono"><b>' + esc(a.host) + '</b></td><td class="mono">' + esc(a.ip || "") + '</td><td class="mono">' + a.port + "</td><td>" + esc(a.protocol) + "</td><td>" + esc(a.service || "-") + '</td><td class="sub">' + esc(a.fingerprint || "-") + "</td><td>" + esc(a.source) + "</td><td>" + badge(a.status, a.status === "active" ? "st-completed" : "tier") + (a.inScope ? " " + badge("inScope", "tier") : "") +
       '</td><td class="ops"><button class="btn btn-sm btn-primary" data-aopen="' + a.taskId + '">任务工作台</button><button class="btn btn-sm btn-danger" data-adel="' + a.assetId + '">删除</button></td></tr>',
       "没有匹配资产") +
+    "</div></div>" +
+    '<div class="card"><div class="card-head"><b>企业资产范围（' + companies.length + '）</b><span class="hint">按企业维护授权资产范围；Agent 申请的范围为 pending，需人工批准</span><button class="btn btn-sm btn-primary" id="co-add">＋ 新增企业</button></div><div class="card-body">' +
+    dataTable(["ID", "企业名称", "备注", "创建时间", "操作"], companies, (co) =>
+      "<tr><td>#" + co.companyId + "</td><td><b>" + esc(co.companyName) + "</b></td><td>" + esc(co.remark || "") + '</td><td class="mono">' + esc(co.createTime || "") + '</td><td class="ops"><button class="btn btn-sm btn-primary" data-coscope="' + co.companyId + '" data-coname="' + esc(co.companyName) + '">范围</button><button class="btn btn-sm" data-coedit="' + co.companyId + '" data-coname="' + esc(co.companyName) + '" data-coremark="' + esc(co.remark || "") + '">编辑</button><button class="btn btn-sm btn-danger" data-codel="' + co.companyId + '">删除</button></td></tr>',
+      "还没有企业，点击「新增企业」并填写资产范围，Agent 查询资产时会按企业范围认领",
+    ) +
     "</div></div>";
   const go = () => navigate("assets?q=" + encodeURIComponent(state.assetDsl || ""));
+
+  const openCompanyModal = (co) => {
+    const isEdit = !!co;
+    openModal(
+      isEdit ? "编辑企业 #" + co.companyId : "新增企业",
+      '<div class="form-stack"><label>企业名称<input id="co-name" value="' + esc(isEdit ? co.companyName : "") + '"/></label>' +
+        '<label>备注<input id="co-remark" value="' + esc(isEdit ? co.remark || "" : "") + '"/></label>' +
+        '<div class="ops"><button class="btn btn-primary" id="co-save">保存</button></div></div>',
+    );
+    $("#co-save").onclick = async () => {
+      try {
+        const body = { companyName: $("#co-name").value.trim(), remark: $("#co-remark").value.trim() };
+        if (!body.companyName) return toast("企业名称不能为空", "err");
+        if (isEdit) {
+          body.companyId = co.companyId;
+          await api("/business/company", { method: "PUT", body });
+        } else {
+          await api("/business/company", { method: "POST", body });
+        }
+        toast("已保存");
+        closeModal();
+        go();
+      } catch (e) {
+        toast(e.message, "err");
+      }
+    };
+  };
+
+  const openCompanyScopes = async (cid, cname) => {
+    const typeLabel = { domain: "域名", host: "主机", cidr: "网段", url: "URL" };
+    const stateLabel = { approved: "已批准", pending: "待审批", rejected: "已拒绝" };
+    const renderScopes = async () => {
+      let list = [];
+      try {
+        const r = await api("/business/company/" + cid + "/scope");
+        list = r.data || [];
+      } catch (e) {
+        toast(e.message, "err");
+      }
+      openModal(
+        "企业资产范围 · " + cname,
+        '<div class="form-grid" style="margin-bottom:8px">' +
+          '<select id="cs-type"><option value="domain">domain 域名</option><option value="host">host 主机/IP</option><option value="cidr">cidr 网段</option><option value="url">url 地址</option></select>' +
+          '<input id="cs-target" placeholder="范围目标，如 example.com"/><input id="cs-remark" placeholder="备注"/><button class="btn btn-primary btn-sm" id="cs-add">添加范围</button></div>' +
+          dataTable(["ID", "目标", "类型", "状态", "来源", "备注", "操作"], list, (x) =>
+            "<tr><td>#" + x.scopeId + '</td><td class="mono"><b>' + esc(x.target) + "</b></td><td>" + badge(typeLabel[x.scopeType] || x.scopeType, "tier") + "</td><td>" +
+            badge(stateLabel[x.state] || x.state, x.state === "approved" ? "st-completed" : x.state === "pending" ? "st-paused" : "st-failed") + "</td><td>" + esc(x.source || "") + "</td><td>" + esc(x.remark || "") +
+            '</td><td class="ops">' + (x.state === "pending" ? '<button class="btn btn-sm btn-primary" data-csapprove="' + x.scopeId + '">批准</button><button class="btn btn-sm btn-danger" data-csreject="' + x.scopeId + '">拒绝</button>' : "") + "</td></tr>",
+            "暂无范围",
+          ) +
+          '<div class="ops" style="margin-top:8px"><button class="btn btn-sm btn-primary" id="cs-done">完成</button></div>',
+        true,
+      );
+      $("#cs-add").onclick = async () => {
+        try {
+          const target = $("#cs-target").value.trim();
+          if (!target) return toast("请填写范围目标", "err");
+          await api("/business/company/" + cid + "/scope", { method: "POST", body: { target, scopeType: $("#cs-type").value, remark: $("#cs-remark").value.trim(), source: "manual" } });
+          toast("范围已添加");
+          await renderScopes();
+        } catch (e) {
+          toast(e.message, "err");
+        }
+      };
+      $("#cs-done").onclick = () => {
+        closeModal();
+        go();
+      };
+      const modal = document.querySelector("#modal-root");
+      if (modal) {
+        modal.querySelectorAll("[data-csapprove]").forEach((b) => (b.onclick = async () => {
+          try {
+            await api("/business/company-scope/" + b.dataset.csapprove + "/approve", { method: "POST" });
+            toast("已批准");
+            await renderScopes();
+          } catch (e) { toast(e.message, "err"); }
+        }));
+        modal.querySelectorAll("[data-csreject]").forEach((b) => (b.onclick = async () => {
+          try {
+            await api("/business/company-scope/" + b.dataset.csreject + "/reject", { method: "POST" });
+            toast("已拒绝");
+            await renderScopes();
+          } catch (e) { toast(e.message, "err"); }
+        }));
+      }
+    };
+    await renderScopes();
+  };
+
+  if ($("#co-add")) $("#co-add").onclick = () => openCompanyModal(null);
   $("#as-search").onclick = () => { state.assetDsl = $("#as-dsl").value.trim(); go(); };
   $("#as-dsl").onkeydown = (ev) => { if (ev.key === "Enter") { state.assetDsl = $("#as-dsl").value.trim(); go(); } };
   $("#as-clear").onclick = () => { state.assetDsl = ""; go(); };
@@ -160,7 +258,14 @@ views.assets = async (el, params = {}) => {
     if (!btn) return;
     const d2 = btn.dataset;
     try {
-      if (d2.aopen) await openWorkbench(d2.aopen);
+      if (d2.coscope) await openCompanyScopes(d2.coscope, d2.coname || "");
+      else if (d2.coedit) openCompanyModal({ companyId: Number(d2.coedit), companyName: d2.coname || "", remark: d2.coremark || "" });
+      else if (d2.codel) {
+        if (!confirm("确认删除该企业及其范围？")) return;
+        await api("/business/company/" + d2.codel, { method: "DELETE" });
+        toast("已删除");
+        go();
+      } else if (d2.aopen) await openWorkbench(d2.aopen);
       else if (d2.adel) {
         if (!confirm("确认删除该资产？")) return;
         await api("/business/asset/" + d2.adel, { method: "DELETE" });
@@ -231,8 +336,21 @@ views.scopes = async (el) => {
 
 views.intercept = async (el) => {
   const taskId = state.interceptTask;
-  const res = await api("/business/intercept/list?taskId=" + encodeURIComponent(taskId));
+  const [res, air] = await Promise.all([
+    api("/business/intercept/list?taskId=" + encodeURIComponent(taskId)),
+    api("/business/asset-intercept/rules").catch(() => ({ data: [] })),
+  ]);
   const rows = res.data || [];
+  const assetRules = Array.isArray(air.data) ? air.data : [];
+  const RULE_TYPES = [
+    ["domain_fuzzy", "域名（模糊，如 .gov.cn）"],
+    ["domain_exact", "域名（精确）"],
+    ["ip", "IP（精确）"],
+    ["cidr", "CIDR 网段（如 10.0.0.0/8）"],
+    ["url", "URL 包含"],
+    ["keyword", "关键词"],
+  ];
+  const rtLabel = (t) => (RULE_TYPES.find((x) => x[0] === t) || [t, t])[1];
   el.innerHTML =
     '<div class="card"><div class="card-head"><b>拦截规则</b><div class="filters"><input id="i-task" value="' + esc(taskId) + '" style="width:90px" /><button class="btn btn-sm" id="i-load">切换任务</button></div></div><div class="card-body">' +
     dataTable(["ID", "规则名称", "类型", "模式", "动作", "内置", "启用", "操作"], rows, (r) =>
@@ -243,10 +361,40 @@ views.intercept = async (el) => {
     '<select id="ic-kind"><option value="command">command（命令）</option><option value="http">http（请求）</option><option value="asset">asset（资产）</option></select>' +
     '<input id="ic-method" value="DELETE" placeholder="HTTP 方法（仅 http）" style="width:100px" />' +
     '<input id="ic-value" placeholder="命令文本 / URL / 资产主机" />' +
-    '<button class="btn btn-primary" id="ic-check">检查</button></div><div id="ic-result" style="margin-top:12px"></div></div></div>';
+    '<button class="btn btn-primary" id="ic-check">检查</button></div><div id="ic-result" style="margin-top:12px"></div></div></div>' +
+    '<div class="card"><div class="card-head"><b>资产拦截（全局黑名单）</b><span class="hint">命中的域名 / IP / URL / 网段，不对其执行任何 HTTP 操作，也不允许资产入库；默认内置拦截政务（.gov/.gov.cn）与教育（.edu/.edu.cn）域名</span></div><div class="card-body">' +
+    '<div class="form-grid" style="margin-bottom:8px"><select id="ai-type">' + RULE_TYPES.map(([v, l]) => '<option value="' + v + '">' + esc(l) + "</option>").join("") + '</select><input id="ai-pattern" placeholder="匹配内容，如 .gov.cn / example.com / 10.0.0.0/8"/><input id="ai-remark" placeholder="备注"/><button class="btn btn-primary btn-sm" id="ai-add">新建规则</button></div>' +
+    dataTable(["ID", "类型", "匹配内容", "备注", "启用", "内置", "操作"], assetRules, (r) =>
+      "<tr><td>#" + r.ruleId + "</td><td>" + esc(rtLabel(r.ruleType)) + '</td><td class="mono"><b>' + esc(r.pattern) + "</b></td><td>" + esc(r.remark || "") + "</td><td>" +
+      (r.enabled ? badge("启用", "st-completed") : badge("停用", "tier")) + "</td><td>" + (r.builtin ? "是" : "否") +
+      '</td><td class="ops"><button class="btn btn-sm" data-aienable="' + r.ruleId + '" data-en="' + (r.enabled ? "0" : "1") + '">' + (r.enabled ? "停用" : "启用") + "</button>" + (r.builtin ? "" : '<button class="btn btn-sm btn-danger" data-aidel="' + r.ruleId + '">删除</button>') + "</td></tr>",
+      "暂无资产拦截规则",
+    ) +
+    '<div class="form-grid" style="margin-top:10px"><input id="ai-check-value" placeholder="输入域名 / URL / IP 测试是否被资产拦截"/><button class="btn btn-sm" id="ai-check">测试命中</button></div><div id="ai-check-out" style="margin-top:8px"></div>' +
+    "</div></div>";
   $("#i-load").onclick = () => {
     state.interceptTask = $("#i-task").value.trim() || "1";
     navigate("intercept");
+  };
+  $("#ai-add").onclick = async () => {
+    try {
+      const pattern = $("#ai-pattern").value.trim();
+      if (!pattern) return toast("请填写匹配内容", "err");
+      await api("/business/asset-intercept/rule", { method: "POST", body: { ruleType: $("#ai-type").value, pattern, remark: $("#ai-remark").value.trim(), enabled: true } });
+      toast("规则已新增");
+      navigate("intercept");
+    } catch (e) {
+      toast(e.message, "err");
+    }
+  };
+  $("#ai-check").onclick = async () => {
+    try {
+      const r = await api("/business/asset-intercept/check", { method: "POST", body: { value: $("#ai-check-value").value.trim() } });
+      const dd = r.data || {};
+      $("#ai-check-out").innerHTML = '<div class="meta-row">' + badge(dd.blocked ? "已拦截" : "放行", dd.blocked ? "st-failed" : "st-completed") + (dd.host ? badge("host " + dd.host, "tier") : "") + "</div>" + (dd.reason ? '<div class="banner banner-warn">' + esc(dd.reason) + "</div>" : "");
+    } catch (e) {
+      toast(e.message, "err");
+    }
   };
   $("#ic-check").onclick = async () => {
     const kind = $("#ic-kind").value;
@@ -268,7 +416,15 @@ views.intercept = async (el) => {
     const btn = ev.target.closest("button");
     if (!btn) return;
     try {
-      if (btn.dataset.toggle) {
+      if (btn.dataset.aienable) {
+        await api("/business/asset-intercept/changeStatus", { method: "PUT", body: { ruleId: Number(btn.dataset.aienable), enabled: btn.dataset.en === "1" } });
+        toast("状态已更新");
+        navigate("intercept");
+      } else if (btn.dataset.aidel) {
+        await api("/business/asset-intercept/rule/" + btn.dataset.aidel, { method: "DELETE" });
+        toast("删除成功");
+        navigate("intercept");
+      } else if (btn.dataset.toggle) {
         await api("/business/intercept/changeStatus", { method: "PUT", body: { ruleId: Number(btn.dataset.toggle), enabled: btn.dataset.enabled === "1" } });
         toast("状态已更新");
         navigate("intercept");

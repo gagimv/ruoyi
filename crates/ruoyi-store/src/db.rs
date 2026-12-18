@@ -184,6 +184,8 @@ pub fn pk_of(table: &str) -> Option<&'static str> {
         "biz_scope" => "scope_id",
         "biz_scope_violation" => "violation_id",
         "biz_intercept_rule" => "rule_id",
+        "biz_asset_intercept_rule" => "rule_id",
+        "biz_task_category" => "category_id",
         "biz_agent" => "agent_id",
         "biz_llm_profile" => "profile_id",
         "biz_conversation" => "conversation_id",

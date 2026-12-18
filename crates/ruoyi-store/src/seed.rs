@@ -135,6 +135,54 @@ fn seed_ext(db: &Db) -> Result<(), StoreError> {
             )?;
         }
     }
+    // 资产拦截全局黑名单（对齐原版默认内置：政务/教育域名模糊拦截）。
+    if db.count("biz_asset_intercept_rule", "", &[])? == 0 {
+        let now = now_string();
+        let builtin_rules: &[(&str, &str, &str)] = &[
+            ("domain_fuzzy", ".gov.cn", "[内置] 政府网站 (.gov.cn)"),
+            ("domain_fuzzy", ".gov", "[内置] 政府网站 (.gov)"),
+            ("domain_fuzzy", ".edu.cn", "[内置] 教育网站 (.edu.cn)"),
+            ("domain_fuzzy", ".edu", "[内置] 教育网站 (.edu)"),
+        ];
+        for (rt, pat, remark) in builtin_rules {
+            db.insert(
+                "biz_asset_intercept_rule",
+                &[
+                    ("rule_type", json!(rt)),
+                    ("pattern", json!(pat)),
+                    ("remark", json!(remark)),
+                    ("enabled", json!(1)),
+                    ("builtin", json!(1)),
+                    ("create_time", json!(now)),
+                    ("update_time", json!(now)),
+                ],
+            )?;
+        }
+    }
+    // 任务分类（对齐原版「分类管理」：建任务可选分类）。
+    if db.count("biz_task_category", "", &[])? == 0 {
+        let now = now_string();
+        let cats: &[(&str, i64, &str)] = &[
+            ("默认", 0, "默认分类"),
+            ("Web 渗透", 10, "Web 应用渗透"),
+            ("内网渗透", 20, "内网横向"),
+            ("移动端", 30, "APP 逆向与接口"),
+            ("小程序", 40, "微信小程序"),
+            ("资产测绘", 50, "纯侦察与资产盘点"),
+        ];
+        for (name, sort, remark) in cats {
+            db.insert(
+                "biz_task_category",
+                &[
+                    ("name", json!(name)),
+                    ("sort", json!(sort)),
+                    ("remark", json!(remark)),
+                    ("create_time", json!(now)),
+                    ("update_time", json!(now)),
+                ],
+            )?;
+        }
+    }
     Ok(())
 }
 

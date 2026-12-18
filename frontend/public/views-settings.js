@@ -2,13 +2,14 @@
 export function registerSettingsViews(ctx) {
   const { formatMessage, tf, shouldSubmitOnKey, $$, $, CHANNEL_LABEL, CHAT_SEND_MODE_OPTIONS, LOCALES, NAV, SEV_LABEL, STATUS_LABEL, api, apiMultipart, apiStream, applyTheme, badge, bindExchangeActions, chatSendModeHint, classifyArtifact, clearSession, closeModal, coverageGraphSvg, dataTable, downloadWithAuth, enterApp, esc, exchangeHtml, fmtSizeBytes, fmtTime, getChatSendMode, hasPerm, headersTable, loadCaptcha, lookup, mdLite, navigate, normalizeLang, openArtifactDataModal, openArtifactPreviewModal, openChangePasswordModal, openFindingDetail, openMfaModal, openModal, openProfileModal, openRevokeModal, openSearchModal, openTaskBatchCreate, openTaskQuickCreate, openTrafficExchangeModal, openWorkbench, parseHash, prettyBody, progressBar, registerAgentsViews, registerArtifactViewer, registerChatViews, registerFindingsViews, registerInfraViews, registerIntelViews, registerMonitorViews, registerSettingsViews, registerTrafficViews, renderShell, setChatSendMode, sevBadge, showLogin, state, statusBadge, subscribeChatSendMode, t, toast, tr, uiKey, views } = ctx;
 views.settings = async (el) => {
-  const [full, jobs, sched, resr, nmeta, nch, tokr, auditr, auditAll, logsAll] = await Promise.all([
+  const [full, jobs, sched, resr, nmeta, nch, ndel, tokr, auditr, auditAll, logsAll] = await Promise.all([
     api("/business/settings/full"),
     api("/business/cleanup/jobs").catch(() => ({ data: [] })),
     api("/business/scheduler/status").catch(() => ({ data: {} })),
     api("/business/resource").catch(() => ({ data: {} })),
     api("/business/notify/meta").catch(() => ({ data: {} })),
     api("/business/notify/channel/list").catch(() => ({ data: [] })),
+    api("/business/notify/delivery/list?limit=30").catch(() => ({ data: [] })),
     api("/business/api-token/list").catch(() => ({ data: { tokens: [] } })),
     api("/business/config/audit?limit=20").catch(() => ({ data: [] })),
     api("/monitor/audit/list?limit=20").catch(() => ({ data: [] })),
@@ -27,6 +28,7 @@ views.settings = async (el) => {
   const res = resr.data || {};
   const nm = nmeta.data || {};
   const nchRows = nch.data || [];
+  const ndelRows = Array.isArray(ndel.data) ? ndel.data : [];
   let pvParsed = pv;
   if (typeof val("biz.scheduler.peak_valley") === "string" && val("biz.scheduler.peak_valley").trim()) {
     try {
@@ -102,7 +104,10 @@ views.settings = async (el) => {
     '<div class="meta-row" style="margin:6px 0">' + ((nm.kinds || []).map((k) => badge(k.label || k.kind, "tier")).join(" ")) + "</div>" +
     '<p class="hint">' + esc(nm.rateLimitNote || "") + "</p>" +
     '<div class="form-grid" style="margin:8px 0"><input id="set-tg-name" placeholder="渠道名称"/><input id="set-tg-token" placeholder="Bot Token"/><input id="set-tg-chat" placeholder="Chat ID"/><input id="set-tg-interval" value="0" placeholder="最小间隔(秒)" style="width:120px"/><button class="btn btn-primary btn-sm" id="set-tg-add">' + t("settings.notify.addTg", "添加 Telegram 渠道") + '</button></div>' +
-    dataTable(["ID", "名称", "类型", "最小间隔(s)", "启用", "时间"], nchRows, (c) => "<tr><td>" + c.channelId + "</td><td><b>" + esc(c.name) + "</b></td><td>" + badge(c.kind, "tier") + '</td><td class="mono">' + (c.minIntervalS ?? 0) + "</td><td>" + (c.enabled ? badge("启用", "st-completed") : badge("停用", "tier")) + '</td><td class="mono">' + esc(c.createTime) + "</td></tr>", "暂无通知渠道") +
+    '<div class="form-row" style="margin:8px 0;flex-wrap:wrap"><select id="set-nc-kind"><option value="webhook">webhook</option><option value="dingtalk">dingtalk 钉钉</option><option value="wecom">wecom 企业微信</option><option value="feishu">feishu 飞书</option><option value="email">email</option><option value="telegram">telegram</option></select><input id="set-nc-name" placeholder="渠道名称"/><input id="set-nc-cfg" placeholder="配置 JSON，如 {&quot;url&quot;:&quot;https://...&quot;} 或 {&quot;webhook&quot;:&quot;...&quot;}" style="flex:1;min-width:220px"/><input id="set-nc-interval" value="0" placeholder="最小间隔(秒)" style="width:110px"/><button class="btn btn-primary btn-sm" id="set-nc-add">添加通用渠道</button></div>' +
+    dataTable(["ID", "名称", "类型", "最小间隔(s)", "启用", "时间", "操作"], nchRows, (c) => "<tr><td>" + c.channelId + "</td><td><b>" + esc(c.name) + "</b></td><td>" + badge(c.kind, "tier") + '</td><td class="mono">' + (c.minIntervalS ?? 0) + "</td><td>" + (c.enabled ? badge("启用", "st-completed") : badge("停用", "tier")) + '</td><td class="mono">' + esc(c.createTime) + '</td><td class="ops"><button class="btn btn-sm btn-danger" data-nchdel="' + c.channelId + '">删除</button></td></tr>', "暂无通知渠道") +
+    '<div class="sub" style="margin:10px 0 6px">投递记录（最近 ' + ndelRows.length + ' 条）</div>' +
+    dataTable(["ID", "渠道", "任务", "标题", "状态", "错误", "时间", "操作"], ndelRows, (x) => "<tr><td>#" + x.deliveryId + "</td><td>#" + x.channelId + "</td><td>#" + (x.taskId ?? 0) + "</td><td>" + esc((x.title || "").slice(0, 40)) + "</td><td>" + badge(x.status || "", (x.status || "").indexOf("fail") >= 0 ? "st-failed" : "st-completed") + '</td><td class="sub">' + esc((x.error || "").slice(0, 60)) + '</td><td class="mono">' + esc(x.createTime || "") + '</td><td class="ops"><button class="btn btn-sm" data-ndretry="' + x.deliveryId + '">重试</button></td></tr>', "暂无投递记录") +
     "</div></div>" +
     '<div class="card"><div class="card-head"><b>' + t("settings.tokens.title", "API Token（CI / 脚本调用）") + '</b><button class="btn btn-sm btn-primary" id="set-tok-add">' + t("settings.tokens.gen", "＋ 生成 Token") + '</button></div><div class="card-body">' +
     dataTable(["ID", "名称", "前缀", "状态", "过期", "最近使用", "操作"], ((tokr.data && tokr.data.tokens) || []), (t) =>
@@ -299,12 +304,36 @@ views.settings = async (el) => {
       navigate("settings");
     } catch (e) { toast(e.message, "err"); }
   };
+  $("#set-nc-add").onclick = async () => {
+    try {
+      const name = $("#set-nc-name").value.trim();
+      if (!name) return toast("请填写渠道名称", "err");
+      let cfg;
+      try {
+        cfg = JSON.parse($("#set-nc-cfg").value.trim() || "{}");
+      } catch {
+        return toast("配置不是合法 JSON", "err");
+      }
+      const r = await api("/business/notify/channel", { method: "POST", body: { name, kind: $("#set-nc-kind").value, config: cfg, minIntervalS: Number($("#set-nc-interval").value) || 0 } });
+      toast(r.msg || "渠道已添加");
+      navigate("settings");
+    } catch (e) { toast(e.message, "err"); }
+  };
   el.onclick = async (ev) => {
     const btn = ev.target.closest("button");
     if (!btn) return;
     const d2 = btn.dataset;
     try {
-      if (d2.tokrevoke) {
+      if (d2.nchdel) {
+        if (!confirm("确认删除该通知渠道？")) return;
+        const r = await api("/business/notify/channel/" + d2.nchdel, { method: "DELETE" });
+        toast(r.msg || "已删除");
+        navigate("settings");
+      } else if (d2.ndretry) {
+        const r = await api("/business/notify/delivery/" + d2.ndretry + "/retry", { method: "POST" });
+        toast(r.msg || "已重试");
+        navigate("settings");
+      } else if (d2.tokrevoke) {
         if (!confirm("确认吊销该 Token？吊销后立即失效")) return;
         const r = await api("/business/api-token/" + d2.tokrevoke, { method: "DELETE" });
         toast(r.msg || "已吊销");

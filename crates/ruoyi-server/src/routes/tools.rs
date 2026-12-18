@@ -301,6 +301,7 @@ pub fn evaluate_action(
         }
         "http" => {
             let d = check_http(&rules, Some(task_id), "", text, "");
+            let target = text.split_whitespace().nth(1).unwrap_or("");
             if d.matched {
                 (
                     d.action.clone(),
@@ -308,6 +309,14 @@ pub fn evaluate_action(
                     d.rule_id,
                     d.rule_name.clone(),
                     d.reason.clone(),
+                )
+            } else if let Some(hit) = crate::asset_guard::url_blocked(&state.db, target) {
+                (
+                    "block".to_string(),
+                    "asset_guard".to_string(),
+                    hit["ruleId"].as_i64().unwrap_or(0),
+                    "资产拦截黑名单".to_string(),
+                    crate::asset_guard::blocked_reason(&hit),
                 )
             } else if use_judge {
                 let v = judge_heuristic(kind, text);
@@ -324,6 +333,8 @@ pub fn evaluate_action(
         }
         _ => {
             let d = check_asset(&rules, Some(task_id), text);
+            let host = crate::asset_guard::target_host(text);
+            let url = if text.contains("://") { text } else { "" };
             if d.matched {
                 (
                     d.action.clone(),
@@ -331,6 +342,14 @@ pub fn evaluate_action(
                     d.rule_id,
                     d.rule_name.clone(),
                     d.reason.clone(),
+                )
+            } else if let Some(hit) = crate::asset_guard::host_blocked(&state.db, &host, url) {
+                (
+                    "block".to_string(),
+                    "asset_guard".to_string(),
+                    hit["ruleId"].as_i64().unwrap_or(0),
+                    "资产拦截黑名单".to_string(),
+                    crate::asset_guard::blocked_reason(&hit),
                 )
             } else if use_judge {
                 let v = judge_heuristic(kind, text);

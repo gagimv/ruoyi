@@ -976,6 +976,21 @@ impl AgentToolExecutor {
                 quarantined.push(json!({ "host": host, "reason": d.reason }));
                 continue;
             }
+            if let Some(hit) = crate::asset_guard::host_blocked(&self.state.db, &host, &raw) {
+                let reason = crate::asset_guard::blocked_reason(&hit);
+                let _ = self.state.db.insert(
+                    "biz_asset_quarantine",
+                    &[
+                        ("task_id", json!(self.task_id)),
+                        ("asset", json!(raw)),
+                        ("host", json!(host)),
+                        ("reason", json!(reason)),
+                        ("create_time", json!(now_string())),
+                    ],
+                );
+                quarantined.push(json!({ "host": host, "reason": reason }));
+                continue;
+            }
             if has_auth && !ruoyi_domain::scope_allows_host(&scopes, &host) {
                 let _ = self.state.db.insert(
                     "biz_asset_quarantine",

@@ -1359,10 +1359,30 @@ pub async fn task_categories(
     Extension(user): Extension<CurrentUser>,
 ) -> ApiResp {
     require(&user, "business:task:query")?;
-    let rows = state
+    let mut rows = state
         .db
-        .query_json("SELECT category AS name, COUNT(*)::BIGINT AS count FROM biz_task GROUP BY category ORDER BY count DESC", &[])
+        .query_json(
+            "SELECT c.category_id AS categoryId, c.name, c.sort, c.remark, COALESCE(t.cnt, 0)::BIGINT AS count FROM biz_task_category c LEFT JOIN (SELECT category, COUNT(*) AS cnt FROM biz_task GROUP BY category) t ON t.category = c.name ORDER BY c.sort, c.category_id",
+            &[],
+        )
         .map_err(db_err)?;
+    // 兼容旧数据：任务里已使用但未登记到分类表的分类也返回
+    let extra = state
+        .db
+        .query_json(
+            "SELECT category AS name, COUNT(*)::BIGINT AS count FROM biz_task WHERE category <> '' AND category NOT IN (SELECT name FROM biz_task_category) GROUP BY category ORDER BY count DESC",
+            &[],
+        )
+        .unwrap_or_default();
+    for e in extra {
+        rows.push(json!({
+            "categoryId": 0,
+            "name": e["name"],
+            "sort": 999,
+            "remark": "任务中已使用（未登记）",
+            "count": e["count"]
+        }));
+    }
     json_ok(RuoYi::ok_data(Value::Array(rows)))
 }
 

@@ -615,6 +615,12 @@ pub async fn task_asset_add(
             d.reason, d.rule_name
         )));
     }
+    if let Some(hit) = crate::asset_guard::host_blocked(&state.db, &host, "") {
+        return Err(ApiError::warn(format!(
+            "资产被拦截：{}",
+            crate::asset_guard::blocked_reason(&hit)
+        )));
+    }
     let port = body_i64(&body, "port");
     let exists = state
         .db

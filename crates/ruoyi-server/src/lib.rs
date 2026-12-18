@@ -10,6 +10,7 @@
 
 pub mod agent_tools;
 pub mod artifact_data;
+pub mod asset_guard;
 pub mod audit;
 pub mod auth;
 pub mod capabilities;
@@ -1311,6 +1312,39 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/business/task/categories",
             get(routes::ops::task_categories),
+        )
+        .route(
+            "/business/task/category",
+            post(asset_guard::task_category_add).put(asset_guard::task_category_edit),
+        )
+        .route(
+            "/business/task/category/{ids}",
+            delete(asset_guard::task_category_delete),
+        )
+        // ---------- 资产拦截（全局黑名单） / 系统工具清单 ----------
+        .route(
+            "/business/asset-intercept/rules",
+            get(asset_guard::asset_intercept_list),
+        )
+        .route(
+            "/business/asset-intercept/rule",
+            post(asset_guard::asset_intercept_add).put(asset_guard::asset_intercept_edit),
+        )
+        .route(
+            "/business/asset-intercept/rule/{ids}",
+            delete(asset_guard::asset_intercept_delete),
+        )
+        .route(
+            "/business/asset-intercept/changeStatus",
+            put(asset_guard::asset_intercept_change_status),
+        )
+        .route(
+            "/business/asset-intercept/check",
+            post(asset_guard::asset_intercept_check),
+        )
+        .route(
+            "/business/system-tools/list",
+            get(asset_guard::system_tools_list),
         )
         .route(
             "/business/task/{task_id}/meta",

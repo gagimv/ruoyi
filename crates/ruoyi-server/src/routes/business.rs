@@ -649,6 +649,9 @@ fn classify_asset(
             )),
         ));
     }
+    if let Some(hit) = crate::asset_guard::host_blocked(&state.db, host, "") {
+        return Ok((false, false, Some(crate::asset_guard::blocked_reason(&hit))));
+    }
     let scopes = state.db.list_scopes(task_id).map_err(db_err)?;
     let has_scope = scopes.iter().any(|s| is_authorized(&s.state, &s.source));
     if has_scope && !scope_allows_host(&scopes, host) {
@@ -1421,7 +1424,7 @@ pub async fn intercept_check(
     let task_id = body.get("taskId").and_then(|v| v.as_i64());
     let kind = body_str(&body, "kind");
     let rules = state.db.list_rules(task_id).map_err(db_err)?;
-    let decision = match kind.as_str() {
+    let mut decision = match kind.as_str() {
         "command" => check_command(&rules, task_id, &body_str(&body, "command")),
         "http" => check_http(
             &rules,
@@ -1433,6 +1436,31 @@ pub async fn intercept_check(
         "asset" => check_asset(&rules, task_id, &body_str(&body, "value")),
         other => return Err(ApiError::bad_request(format!("不支持的检查类型: {other}"))),
     };
+    // 全局资产拦截黑名单（命中即 block，与规则命中同等对待）
+    if !decision.matched {
+        let hit = match kind.as_str() {
+            "http" => crate::asset_guard::url_blocked(&state.db, &body_str(&body, "url")),
+            "asset" => {
+                let v = body_str(&body, "value");
+                let host = crate::asset_guard::target_host(&v);
+                crate::asset_guard::host_blocked(
+                    &state.db,
+                    &host,
+                    if v.contains("://") { &v } else { "" },
+                )
+            }
+            _ => None,
+        };
+        if let Some(hit) = hit {
+            decision = ruoyi_domain::InterceptDecision {
+                matched: true,
+                action: "block".into(),
+                rule_id: hit["ruleId"].as_i64().unwrap_or(0),
+                rule_name: "资产拦截黑名单".into(),
+                reason: crate::asset_guard::blocked_reason(&hit),
+            };
+        }
+    }
     json_ok(RuoYi::ok_data(
         serde_json::to_value(decision).unwrap_or(Value::Null),
     ))

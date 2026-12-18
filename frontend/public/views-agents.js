@@ -22,7 +22,7 @@ views.agents = async (el) => {
   const mcpSet = new Set(v.enabledMcp || []);
   const promptVarsText = JSON.stringify(a.promptVariables || {}, null, 2);
   el.innerHTML =
-    '<div class="card"><div class="card-head"><b>智能体配置工作台</b><span class="hint">配置 / 提示词版本 / 预览 / 触发器 / 工具可见性 / LLM 路由覆盖</span></div><div class="card-body">' +
+    '<div class="card"><div class="card-head"><b>智能体配置工作台</b><span class="hint">配置 / 提示词版本 / 预览 / 触发器 / 工具可见性 / LLM 路由覆盖</span><button class="btn btn-sm btn-primary" id="ag-new">＋ 新建 Agent</button></div><div class="card-body">' +
     '<div class="meta-row">' +
     list.map((x) => '<button class="btn btn-sm ' + (x.agentKey === key ? "btn-primary" : "") + '" data-agent="' + esc(x.agentKey) + '">' + esc(x.agentName || x.agentKey) + " " + badge(x.agentKey, "tier") + "</button>").join(" ") +
     "</div></div></div>" +
@@ -59,6 +59,46 @@ views.agents = async (el) => {
     '<div class="form-grid" style="margin:8px 0"><input id="ov-pid" placeholder="通道 profileId"/><input id="ov-effort" placeholder="effort（如 high/low）"/><input id="ov-prompt" placeholder="通道级提示词覆盖（可空）"/><button class="btn btn-primary btn-sm" id="ov-save">保存覆盖</button></div>' +
     dataTable(["通道", "effort", "覆盖提示词", "更新时间", "操作"], rt.overrides || [], (o) => "<tr><td>#" + o.profileId + "</td><td>" + esc(o.effort || "") + '</td><td class="mono">' + esc((o.prompt || "").slice(0, 80)) + '</td><td class="mono">' + esc(o.updatedAt || "") + '</td><td class="ops"><button class="btn btn-sm btn-danger" data-ovdel="' + o.profileId + '">删除</button></td></tr>', "暂无覆盖") +
     "</div></div></div>";
+
+  const agNewBtn = $("#ag-new");
+  if (agNewBtn) {
+    agNewBtn.onclick = () => {
+      openModal(
+        "新建 Agent",
+        '<div class="form-stack">' +
+          '<div class="form-row"><label>Agent Key（英文唯一标识）<input id="agn-key" placeholder="如 custom-recon"/></label><label>显示名称<input id="agn-name" placeholder="如 自定义侦察"/></label></div>' +
+          '<div class="form-row"><label>角色<select id="agn-role"><option value="worker">worker</option><option value="planner">planner</option><option value="reporter">reporter</option><option value="mainagent">mainagent</option><option value="pentest">pentest</option><option value="auto">auto</option></select></label><label>模型<input id="agn-model" value="mock-ruoyi-agent"/></label><label>BabelTele 档位<input id="agn-tier" value="BT-L2"/></label></div>' +
+          '<label>描述<input id="agn-desc" placeholder="这个 Agent 负责什么"/></label>' +
+          '<label>系统提示词<textarea id="agn-prompt" rows="6">你是 ruoyi 若依平台的自定义 Agent，按任务目标与授权范围执行。</textarea></label>' +
+          '<div class="ops"><button class="btn btn-primary" id="agn-save">创建</button></div></div>',
+        true,
+      );
+      $("#agn-save").onclick = async () => {
+        try {
+          const key = $("#agn-key").value.trim();
+          if (!key) return toast("Agent Key 不能为空", "err");
+          const body = {
+            agentKey: key,
+            agentName: $("#agn-name").value.trim() || key,
+            role: $("#agn-role").value,
+            model: $("#agn-model").value.trim() || "mock-ruoyi-agent",
+            babelTier: $("#agn-tier").value.trim() || "BT-L2",
+            description: $("#agn-desc").value.trim(),
+            prompt: $("#agn-prompt").value,
+            tools: [],
+            enabled: true,
+          };
+          const r = await api("/business/agent", { method: "POST", body });
+          toast(r.msg || "创建成功");
+          state.agentKey = key;
+          closeModal();
+          navigate("agents");
+        } catch (e) {
+          toast(e.message, "err");
+        }
+      };
+    };
+  }
 
   const parseVars = () => {
     try {

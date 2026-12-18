@@ -2,13 +2,67 @@
 export function registerIntelViews(ctx) {
   const { formatMessage, tf, shouldSubmitOnKey, $$, $, CHANNEL_LABEL, CHAT_SEND_MODE_OPTIONS, LOCALES, NAV, SEV_LABEL, STATUS_LABEL, api, apiMultipart, apiStream, applyTheme, badge, bindExchangeActions, chatSendModeHint, classifyArtifact, clearSession, closeModal, coverageGraphSvg, dataTable, downloadWithAuth, enterApp, esc, exchangeHtml, fmtSizeBytes, fmtTime, getChatSendMode, hasPerm, headersTable, loadCaptcha, lookup, mdLite, navigate, normalizeLang, openArtifactDataModal, openArtifactPreviewModal, openChangePasswordModal, openFindingDetail, openMfaModal, openModal, openProfileModal, openRevokeModal, openSearchModal, openTaskBatchCreate, openTaskQuickCreate, openTrafficExchangeModal, openWorkbench, parseHash, prettyBody, progressBar, registerAgentsViews, registerArtifactViewer, registerChatViews, registerFindingsViews, registerInfraViews, registerIntelViews, registerMonitorViews, registerSettingsViews, registerTrafficViews, renderShell, setChatSendMode, sevBadge, showLogin, state, statusBadge, subscribeChatSendMode, t, toast, tr, uiKey, views } = ctx;
 views.llm = async (el) => {
-  const [pool, recs, cost] = await Promise.all([api("/business/llm/pool/status"), api("/business/llm/records?limit=30"), api("/business/llm/cost-report?days=7").catch(() => ({ data: {} }))]);
+  const [pool, recs, cost, profs] = await Promise.all([
+    api("/business/llm/pool/status"),
+    api("/business/llm/records?limit=30"),
+    api("/business/llm/cost-report?days=7").catch(() => ({ data: {} })),
+    api("/business/llm/profile/list").catch(() => ({ data: [] })),
+  ]);
   const d = pool.data || {};
   const profiles = d.profiles || [];
   const records = recs.data || [];
   const cr = cost.data || {};
   const ct = cr.totals || {};
+  const plist = Array.isArray(profs.data) ? profs.data : [];
+
+  const openProfModal = (p) => {
+    const isEdit = !!p;
+    const cur = p || {};
+    openModal(
+      isEdit ? "编辑 LLM 通道 #" + cur.profileId : "新建 LLM 通道",
+      '<div class="form-stack">' +
+        '<div class="form-row"><label>通道名称<input id="lpf-name" value="' + esc(cur.profileName || "") + '"/></label><label>模型<input id="lpf-model" value="' + esc(cur.model || "") + '" placeholder="如 gpt-4o-mini / deepseek-chat"/></label></div>' +
+        '<label>Base URL（OpenAI 兼容，如 https://api.deepseek.com/v1；Mock 通道留空）<input id="lpf-url" value="' + esc(cur.baseUrl || "") + '"/></label>' +
+        '<div class="form-row"><label>API Key<input id="lpf-key" type="password" placeholder="' + (isEdit ? "留空保持原值" : "sk-...") + '"/></label><label>状态<select id="lpf-status"><option value="0"' + (cur.status !== "1" ? " selected" : "") + '>正常</option><option value="1"' + (cur.status === "1" ? " selected" : "") + '>停用</option></select></label><label>设为默认<select id="lpf-default"><option value="false"' + (cur.isDefault ? "" : " selected") + '>否</option><option value="true"' + (cur.isDefault ? " selected" : "") + '>是</option></select></label></div>' +
+        '<label>备注<input id="lpf-remark" value="' + esc(cur.remark || "") + '"/></label>' +
+        '<div class="ops"><button class="btn btn-primary" id="lpf-save">保存</button></div></div>',
+      true,
+    );
+    $("#lpf-save").onclick = async () => {
+      try {
+        const body = {
+          profileName: $("#lpf-name").value.trim(),
+          model: $("#lpf-model").value.trim(),
+          baseUrl: $("#lpf-url").value.trim(),
+          apiKey: $("#lpf-key").value.trim(),
+          status: $("#lpf-status").value,
+          isDefault: $("#lpf-default").value === "true",
+          remark: $("#lpf-remark").value.trim(),
+        };
+        if (!body.profileName || !body.model) return toast("通道名称与模型不能为空", "err");
+        if (isEdit) {
+          body.profileId = cur.profileId;
+          if (!body.apiKey) body.apiKey = "******";
+          await api("/business/llm/profile", { method: "PUT", body });
+        } else {
+          await api("/business/llm/profile", { method: "POST", body });
+        }
+        toast("通道已保存");
+        closeModal();
+        navigate("llm");
+      } catch (e) {
+        toast(e.message, "err");
+      }
+    };
+  };
+
   el.innerHTML =
+    '<div class="card"><div class="card-head"><b>LLM 通道配置（' + plist.length + '）</b><span class="hint">每个通道独立 Base URL / Key / 模型；「激活」设为默认通道，「测试」探测真实连通性</span><button class="btn btn-sm btn-primary" id="lp-add">新建通道</button></div><div class="card-body">' +
+    dataTable(["ID", "名称", "模型", "Base URL", "Key", "状态", "操作"], plist, (p) =>
+      "<tr><td>#" + p.profileId + "</td><td><b>" + esc(p.profileName) + "</b>" + (p.isDefault ? " " + badge("默认", "st-completed") : "") + '</td><td class="mono">' + esc(p.model) + '</td><td class="mono">' + esc(p.baseUrl || "(mock)") + '</td><td class="mono">' + esc(p.apiKey || "-") + "</td><td>" + (p.status === "1" ? badge("停用", "tier") : badge("正常", "st-completed")) + '</td><td class="ops"><button class="btn btn-sm" data-lpedit="' + p.profileId + '">编辑</button><button class="btn btn-sm" data-lptest="' + p.profileId + '">测试</button><button class="btn btn-sm btn-primary" data-lpact="' + p.profileId + '">激活</button><button class="btn btn-sm btn-danger" data-lpdel="' + p.profileId + '">删除</button></td></tr>',
+      "暂无通道，点击「新建通道」",
+    ) +
+    '<div id="lp-prof-out" style="margin-top:8px"></div></div></div>' +
     '<div class="card"><div class="card-head"><b>流式对话测试（SSE）</b><span class="hint">POST /business/llm/chat/stream：优先真实通道透传增量，无真实通道时 Mock 分片；受每日预算硬限制</span></div><div class="card-body">' +
     '<div class="form-row"><input id="lp-chat-prompt" placeholder="输入测试问题，例如：用一句话说明水平越权的验证要点" style="flex:1"/><button class="btn btn-primary btn-sm" id="lp-chat-send">流式发送</button></div>' +
     '<pre id="lp-chat-out" class="code" style="white-space:pre-wrap;min-height:40px"></pre></div></div>' +
@@ -28,6 +82,35 @@ views.llm = async (el) => {
     '<div class="split" style="margin-top:8px"><div>' + dataTable(["角色", "调用", "Tokens", "成本 $"], cr.byRole || [], (x) => "<tr><td>" + esc(x.role) + "</td><td>" + x.calls + "</td><td>" + x.tokens + "</td><td>" + Number(x.costUsd || 0).toFixed(4) + "</td></tr>", "暂无按角色数据") + "</div>" +
     '<div>' + dataTable(["任务", "调用", "Tokens", "成本 $"], cr.byTask || [], (x) => "<tr><td>#" + x.taskId + "</td><td>" + x.calls + "</td><td>" + x.tokens + "</td><td>" + Number(x.costUsd || 0).toFixed(4) + "</td></tr>", "暂无按任务数据") + "</div></div>" +
     "</div></div>";
+
+  $("#lp-add").onclick = () => openProfModal(null);
+  el.onclick = async (ev) => {
+    const btn = ev.target.closest("button[data-lpedit],button[data-lptest],button[data-lpact],button[data-lpdel]");
+    if (!btn) return;
+    const ds = btn.dataset;
+    try {
+      if (ds.lpedit) {
+        const p = plist.find((x) => String(x.profileId) === ds.lpedit);
+        if (p) openProfModal(p);
+      } else if (ds.lptest) {
+        const out = $("#lp-prof-out");
+        if (out) out.innerHTML = '<div class="loading">测试中…</div>';
+        const r = await api("/business/llm/test", { method: "POST", body: { profileId: Number(ds.lptest) } });
+        if (out) out.innerHTML = '<pre class="code">' + esc(JSON.stringify(r.data, null, 2)) + "</pre>";
+      } else if (ds.lpact) {
+        const r = await api("/business/llm/profile/active/" + ds.lpact, { method: "PUT" });
+        toast(r.msg || "已激活");
+        navigate("llm");
+      } else if (ds.lpdel) {
+        if (!confirm("确认删除该 LLM 通道？")) return;
+        const r = await api("/business/llm/profile/" + ds.lpdel, { method: "DELETE" });
+        toast(r.msg || "已删除");
+        navigate("llm");
+      }
+    } catch (e) {
+      toast(e.message, "err");
+    }
+  };
   $("#lp-test").onclick = async () => {
     try {
       const r = await api("/business/llm/test", { method: "POST", body: {} });
