@@ -8,3 +8,11 @@
 /.demo-work
 .env
 *.log
+
+# 不把说明文档推到公开仓库
+README.md
+README.*.md
+README-*.md
+**/README.md
+**/README.*.md
+**/README-*.md
