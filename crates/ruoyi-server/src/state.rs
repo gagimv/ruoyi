@@ -55,6 +55,10 @@ pub struct AppState {
     pub settings: Arc<Mutex<HashMap<String, String>>>,
     /// 漏洞情报同步取消标记
     pub vulnintel_cancel: Arc<AtomicBool>,
+    /// 漏洞情报同步运行态：是否在跑 / 当前阶段 / 开始时间（unix 秒）
+    pub vulnintel_running: Arc<AtomicBool>,
+    pub vulnintel_phase: Arc<Mutex<String>>,
+    pub vulnintel_started_at: Arc<AtomicU64>,
     /// 引擎并发队列（等待空闲槽位的任务 ID，FIFO）
     pub engine_queue: Arc<Mutex<Vec<i64>>>,
     /// 当前实例标识（任务租约 lease_owner，用于跨实例接棒恢复判定）
@@ -141,6 +145,9 @@ impl AppState {
             chat_jobs: Arc::new(Mutex::new(HashMap::new())),
             settings: Arc::new(Mutex::new(settings_map)),
             vulnintel_cancel: Arc::new(AtomicBool::new(false)),
+            vulnintel_running: Arc::new(AtomicBool::new(false)),
+            vulnintel_phase: Arc::new(Mutex::new(String::new())),
+            vulnintel_started_at: Arc::new(AtomicU64::new(0)),
             engine_queue: Arc::new(Mutex::new(Vec::new())),
             instance_id: format!("inst-{}", uuid::Uuid::new_v4().simple()),
             scheduler_started: Arc::new(AtomicBool::new(false)),

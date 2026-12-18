@@ -1263,5 +1263,46 @@ ALTER TABLE biz_task ADD COLUMN IF NOT EXISTS priority BIGINT NOT NULL DEFAULT 0
 ALTER TABLE sys_user ADD COLUMN IF NOT EXISTS must_change_pwd BIGINT NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS idx_knowledge_fts ON biz_knowledge USING GIN (to_tsvector('simple', COALESCE(title,'') || ' ' || COALESCE(content,'')));
 
+-- 知识库扩展（对齐原版：分层/状态/质量分/采纳/分类/命令等）
+ALTER TABLE biz_knowledge ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT '';
+ALTER TABLE biz_knowledge ADD COLUMN IF NOT EXISTS commands TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE biz_knowledge ADD COLUMN IF NOT EXISTS layer TEXT NOT NULL DEFAULT 'general';
+ALTER TABLE biz_knowledge ADD COLUMN IF NOT EXISTS origin TEXT NOT NULL DEFAULT 'manual';
+ALTER TABLE biz_knowledge ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'approved';
+ALTER TABLE biz_knowledge ADD COLUMN IF NOT EXISTS confidence TEXT NOT NULL DEFAULT 'observed';
+ALTER TABLE biz_knowledge ADD COLUMN IF NOT EXISTS quality_score DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE biz_knowledge ADD COLUMN IF NOT EXISTS uses BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE biz_knowledge ADD COLUMN IF NOT EXISTS verified_at TEXT NOT NULL DEFAULT '';
+ALTER TABLE biz_knowledge ADD COLUMN IF NOT EXISTS vuln_classes TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE biz_knowledge ADD COLUMN IF NOT EXISTS platforms TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE biz_knowledge ADD COLUMN IF NOT EXISTS products TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE biz_knowledge ADD COLUMN IF NOT EXISTS cve_ids TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE biz_knowledge ADD COLUMN IF NOT EXISTS license TEXT NOT NULL DEFAULT '';
+ALTER TABLE biz_knowledge ADD COLUMN IF NOT EXISTS created_by TEXT NOT NULL DEFAULT 'system';
+ALTER TABLE biz_kb_retrieval_log ADD COLUMN IF NOT EXISTS actor TEXT NOT NULL DEFAULT '';
+ALTER TABLE biz_kb_retrieval_log ADD COLUMN IF NOT EXISTS task_id BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE biz_kb_retrieval_log ADD COLUMN IF NOT EXISTS latency_ms BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE biz_vuln_sync_state ADD COLUMN IF NOT EXISTS cursor TEXT NOT NULL DEFAULT '';
+ALTER TABLE biz_vuln_sync_state ADD COLUMN IF NOT EXISTS total_synced BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE biz_vuln_sync_state ADD COLUMN IF NOT EXISTS ok BIGINT NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS idx_vuln_intel_cve ON biz_vuln_intel (cve);
+CREATE INDEX IF NOT EXISTS idx_vuln_intel_source ON biz_vuln_intel (source);
+CREATE INDEX IF NOT EXISTS idx_knowledge_status ON biz_knowledge (status);
+CREATE INDEX IF NOT EXISTS idx_knowledge_layer ON biz_knowledge (layer);
+CREATE TABLE IF NOT EXISTS biz_asset_sync_source (
+  source_id BIGSERIAL PRIMARY KEY,
+  source TEXT NOT NULL DEFAULT 'scopesentry',
+  mcp_url TEXT NOT NULL DEFAULT '',
+  api_key TEXT NOT NULL DEFAULT '',
+  enabled BIGINT NOT NULL DEFAULT 0,
+  last_test_at TEXT NOT NULL DEFAULT '',
+  last_test_ok BIGINT NOT NULL DEFAULT 0,
+  last_test_error TEXT NOT NULL DEFAULT '',
+  last_sync_at TEXT NOT NULL DEFAULT '',
+  last_sync_count BIGINT NOT NULL DEFAULT 0,
+  last_sync_error TEXT NOT NULL DEFAULT '',
+  create_time TEXT NOT NULL DEFAULT '',
+  update_time TEXT NOT NULL DEFAULT ''
+);
 
 "#;

@@ -438,3 +438,10 @@ pub fn builtin_intel() -> Vec<VulnIntel> {
         ),
     ]
 }
+
+/// 内置知识包（151 条真实安全知识，分层：证据/弱点/通用/基础设施）。
+/// 数据来自原版知识库导出，随二进制内嵌（`assets/knowledge_pack.json`）。
+pub fn builtin_knowledge() -> Vec<serde_json::Value> {
+    const RAW: &str = include_str!("../assets/knowledge_pack.json");
+    serde_json::from_str::<Vec<serde_json::Value>>(RAW).unwrap_or_default()
+}

@@ -1894,7 +1894,7 @@ pub async fn task_activity_stream(
 
 // ==================== 漏洞情报运营扩展 ====================
 
-fn intel_cfg(state: &AppState) -> Value {
+pub(crate) fn intel_cfg(state: &AppState) -> Value {
     let g = |k: &str| state.settings.lock().get(k).cloned().unwrap_or_default();
     json!({
         "enabled": g("biz.vulnintel.enabled") != "false",
@@ -1951,14 +1951,71 @@ pub async fn vulnintel_status(
         .db
         .query_json("SELECT source, last_sync AS lastSync, last_url AS lastUrl, last_count AS lastCount, last_error AS lastError FROM biz_vuln_sync_state ORDER BY source", &[])
         .unwrap_or_default();
+    let sources = state
+        .db
+        .query_json(
+            "SELECT source, last_sync AS lastSync, last_count AS lastCount, last_error AS lastError, cursor, ok, total_synced AS totalSynced FROM biz_vuln_sync_state ORDER BY source",
+            &[],
+        )
+        .unwrap_or_default();
     let nuclei_dir = state.config.data_dir.join("nuclei-templates");
+    let nuclei_exists = nuclei_dir.is_dir();
+    let nuclei_is_git = nuclei_dir.join(".git").exists();
+    let nuclei_updated = state
+        .db
+        .query_json(
+            "SELECT MAX(create_time) AS updatedAt FROM biz_nuclei_template",
+            &[],
+        )
+        .ok()
+        .and_then(|v| {
+            v.first()
+                .and_then(|r| r["updatedAt"].as_str().map(|s| s.to_string()))
+        })
+        .unwrap_or_default();
+    let nuclei_hint = if nuclei_count > 0 {
+        format!("已就绪：{nuclei_count} 个模板")
+    } else if nuclei_exists {
+        "目录存在但尚未同步入库，点击「同步 nuclei 模板」".to_string()
+    } else {
+        "目录不存在，点击「同步 nuclei 模板」将自动克隆官方模板库".to_string()
+    };
+    let epss_pct = if total > 0 {
+        (epss_scored as f64) * 100.0 / (total as f64)
+    } else {
+        0.0
+    };
+    let cfg = intel_cfg(&state);
+    let enabled = cfg["enabled"].as_bool().unwrap_or(true);
     json_ok(RuoYi::ok_data(json!({
-        "config": intel_cfg(&state),
-        "counts": { "cves": total, "kev": kev, "ghsa": ghsa, "pocs": pocs, "epssScored": epss_scored, "nucleiTemplates": nuclei_count },
+        "config": cfg,
+        "enabled": enabled,
+        "counts": {
+            "cves": total,
+            "kev": kev,
+            "ghsa": ghsa,
+            "pocs": pocs,
+            "epss": epss_scored,
+            "epssScored": epss_scored,
+            "nucleiTemplates": nuclei_count
+        },
+        "coverage": { "epss": { "pct": epss_pct, "scored": epss_scored, "total": total } },
         "syncState": sync_state,
+        "sources": sources,
+        "sync_running": state.vulnintel_running.load(std::sync::atomic::Ordering::SeqCst),
+        "sync_phase": state.vulnintel_phase.lock().clone(),
+        "sync_started_at": state.vulnintel_started_at.load(std::sync::atomic::Ordering::SeqCst),
         "cancelling": state.vulnintel_cancel.load(std::sync::atomic::Ordering::SeqCst),
-        "nuclei": { "dir": nuclei_dir.display().to_string(), "count": nuclei_count },
-        "nextTickHint": "可调用 POST /business/vulnintel/sync 拉取 NVD/KEV/GHSA；EPSS/PoC/nuclei 通过对应导入接口更新"
+        "nuclei": {
+            "dir": nuclei_dir.display().to_string(),
+            "count": nuclei_count,
+            "templates": nuclei_count,
+            "exists": nuclei_exists,
+            "is_git": nuclei_is_git,
+            "updated_at": nuclei_updated,
+            "hint": nuclei_hint
+        },
+        "nextTickHint": "同步开启后定时任务每 6 小时一轮（启动后约 90 秒跑第一轮）；也可点「立即同步」触发"
     })))
 }
 
@@ -2212,17 +2269,54 @@ pub async fn vulnintel_nuclei_sync(
         }
     };
     if !dir.is_dir() {
-        return json_ok(RuoYi::ok_data(json!({
-            "ok": false,
-            "configured": false,
-            "dir": dir.display().to_string(),
-            "error": "nuclei 模板目录不存在",
-            "hints": ["安装 nuclei 后执行 nuclei -update-templates，或把模板目录放到 data/nuclei-templates 再同步"]
-        })));
+        // 部署环境（RUOYI_NUCLEI_AUTO_CLONE=true）下目录不存在时自动克隆官方模板库；
+        // 测试/本地默认关闭，保持「目录不存在 → configured:false」的语义。
+        let allow_clone = std::env::var("RUOYI_NUCLEI_AUTO_CLONE")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        if allow_clone {
+            if let Some(parent) = dir.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let clone = tokio::task::spawn_blocking({
+                let dir = dir.clone();
+                move || {
+                    std::process::Command::new("git")
+                        .args([
+                            "clone",
+                            "--depth",
+                            "1",
+                            "https://github.com/projectdiscovery/nuclei-templates.git",
+                        ])
+                        .arg(&dir)
+                        .status()
+                }
+            })
+            .await;
+            let _ = matches!(clone, Ok(Ok(s)) if s.success());
+        }
+        if !dir.is_dir() {
+            return json_ok(RuoYi::ok_data(json!({
+                "ok": false,
+                "configured": false,
+                "dir": dir.display().to_string(),
+                "error": "nuclei 模板目录不存在",
+                "hints": ["安装 nuclei 后执行 nuclei -update-templates，或把模板目录放到 data/nuclei-templates 再同步"]
+            })));
+        }
     }
+    let added = index_nuclei_dir(&state, &dir);
+    json_ok(RuoYi::ok_msg_data(
+        &format!("nuclei 模板同步完成：{added} 个"),
+        json!({ "ok": true, "dir": dir.display().to_string(), "count": added }),
+    ))
+}
+
+/// 扫描 nuclei 模板目录并幂等入库（最多 20000 个 yaml）。返回入库数量。
+pub fn index_nuclei_dir(state: &AppState, dir: &std::path::Path) -> usize {
     let mut files = Vec::new();
     fn walk(d: &std::path::Path, out: &mut Vec<std::path::PathBuf>, depth: usize) {
-        if depth > 6 || out.len() >= 5000 {
+        if depth > 6 || out.len() >= 20000 {
             return;
         }
         if let Ok(rd) = std::fs::read_dir(d) {
@@ -2240,12 +2334,12 @@ pub async fn vulnintel_nuclei_sync(
             }
         }
     }
-    walk(&dir, &mut files, 0);
+    walk(dir, &mut files, 0);
     let _ = state.db.execute("DELETE FROM biz_nuclei_template", &[]);
     let mut added = 0usize;
-    for p in files.iter().take(3000) {
+    for p in files.iter().take(20000) {
         let name = p
-            .strip_prefix(&dir)
+            .strip_prefix(dir)
             .unwrap_or(p)
             .to_string_lossy()
             .replace('\\', "/");
@@ -2275,10 +2369,7 @@ pub async fn vulnintel_nuclei_sync(
         );
         added += 1;
     }
-    json_ok(RuoYi::ok_msg_data(
-        &format!("nuclei 模板同步完成：{added} 个"),
-        json!({ "ok": true, "dir": dir.display().to_string(), "count": added }),
-    ))
+    added
 }
 
 // ==================== 知识库统计 / 检索日志 ====================
@@ -2306,13 +2397,98 @@ pub async fn knowledge_stats(
         .query_i64("SELECT COUNT(*) FROM biz_kb_retrieval_log", &[])
         .unwrap_or(0);
     let recent_retrieval = state.db.query_json("SELECT query, hits, create_time AS createTime FROM biz_kb_retrieval_log ORDER BY log_id DESC LIMIT 20", &[]).unwrap_or_default();
+    // 对齐原版：按状态计数 + 分层分布 + 近 7 天检索质量指标
+    let approved = state
+        .db
+        .query_i64(
+            "SELECT COUNT(*) FROM biz_knowledge WHERE status = 'approved'",
+            &[],
+        )
+        .unwrap_or(0);
+    let draft = state
+        .db
+        .query_i64(
+            "SELECT COUNT(*) FROM biz_knowledge WHERE status = 'draft'",
+            &[],
+        )
+        .unwrap_or(0);
+    let deprecated = state
+        .db
+        .query_i64(
+            "SELECT COUNT(*) FROM biz_knowledge WHERE status = 'deprecated'",
+            &[],
+        )
+        .unwrap_or(0);
+    let layers = state
+        .db
+        .query_json(
+            "SELECT layer AS value, COUNT(*)::BIGINT AS count FROM biz_knowledge GROUP BY layer ORDER BY count DESC",
+            &[],
+        )
+        .unwrap_or_default();
+    let cutoff = (chrono::Local::now() - chrono::Duration::days(7))
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+    let logs = state
+        .db
+        .query_json(
+            "SELECT hits, latency_ms AS latencyMs, actor, task_id AS taskId FROM biz_kb_retrieval_log WHERE create_time >= ?",
+            &[json!(cutoff)],
+        )
+        .unwrap_or_default();
+    let total7 = logs.len() as i64;
+    let zero = logs
+        .iter()
+        .filter(|l| l["hits"].as_i64().unwrap_or(0) == 0)
+        .count() as i64;
+    let mut lat: Vec<i64> = logs
+        .iter()
+        .map(|l| l["latencyMs"].as_i64().unwrap_or(0))
+        .collect();
+    lat.sort_unstable();
+    let p95 = if lat.is_empty() {
+        0
+    } else {
+        let idx = ((lat.len() as f64) * 0.95).ceil() as usize;
+        lat[idx.saturating_sub(1).min(lat.len() - 1)]
+    };
+    let mut actors: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut attributed = 0i64;
+    for l in &logs {
+        let a = l["actor"].as_str().unwrap_or("");
+        if !a.is_empty() {
+            actors.insert(a.to_string());
+            attributed += 1;
+        }
+    }
+    let zero_rate = if total7 > 0 {
+        zero as f64 / total7 as f64
+    } else {
+        0.0
+    };
+    let attributed_rate = if total7 > 0 {
+        attributed as f64 / total7 as f64
+    } else {
+        1.0
+    };
     json_ok(RuoYi::ok_data(json!({
         "total": total,
         "tasksCovered": tasks,
         "bySource": by_source,
         "topTags": top_tags,
         "retrievalCount": retrievals,
-        "recentRetrieval": recent_retrieval
+        "recentRetrieval": recent_retrieval,
+        "counts": { "approved": approved, "draft": draft, "deprecated": deprecated },
+        "layers": layers,
+        "retrievalStats": {
+            "days": 7,
+            "total": total7,
+            "zeroResult": zero,
+            "zeroResultRate": zero_rate,
+            "p95LatencyMs": p95,
+            "actors": actors.len() as i64,
+            "attributedRate": attributed_rate
+        }
     })))
 }
 
@@ -2323,10 +2499,17 @@ pub async fn knowledge_facets(
     require(&user, "business:task:query")?;
     let rows = state
         .db
-        .query_json("SELECT tags FROM biz_knowledge WHERE tags <> ''", &[])
+        .query_json(
+            "SELECT tags, platforms, products, vuln_classes AS vulnClasses, cve_ids AS cveIds FROM biz_knowledge",
+            &[],
+        )
         .unwrap_or_default();
-    let mut counts: HashMap<String, i64> = HashMap::new();
-    for r in rows {
+    let mut tag_counts: HashMap<String, i64> = HashMap::new();
+    let mut platform_counts: HashMap<String, i64> = HashMap::new();
+    let mut product_counts: HashMap<String, i64> = HashMap::new();
+    let mut class_counts: HashMap<String, i64> = HashMap::new();
+    let mut cve_counts: HashMap<String, i64> = HashMap::new();
+    for r in &rows {
         for t in r["tags"]
             .as_str()
             .unwrap_or("")
@@ -2334,17 +2517,48 @@ pub async fn knowledge_facets(
             .map(|x| x.trim())
             .filter(|x| !x.is_empty())
         {
-            *counts.entry(t.to_lowercase()).or_insert(0) += 1;
+            *tag_counts.entry(t.to_lowercase()).or_insert(0) += 1;
+        }
+        for (col, target) in [
+            ("platforms", &mut platform_counts),
+            ("products", &mut product_counts),
+            ("vulnClasses", &mut class_counts),
+            ("cveIds", &mut cve_counts),
+        ] {
+            let arr: Vec<String> = r[col]
+                .as_str()
+                .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+                .unwrap_or_default();
+            for v in arr {
+                let v = v.trim().to_lowercase();
+                if !v.is_empty() {
+                    *target.entry(v).or_insert(0) += 1;
+                }
+            }
         }
     }
-    let mut list: Vec<(String, i64)> = counts.into_iter().collect();
-    list.sort_by(|a, b| b.1.cmp(&a.1));
-    let facets: Vec<Value> = list
+    let to_list = |mut m: HashMap<String, i64>| -> Vec<Value> {
+        let mut list: Vec<(String, i64)> = m.drain().collect();
+        list.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        list.into_iter()
+            .take(60)
+            .map(|(k, v)| json!({ "value": k, "count": v }))
+            .collect()
+    };
+    let mut tag_list: Vec<(String, i64)> = tag_counts.into_iter().collect();
+    tag_list.sort_by(|a, b| b.1.cmp(&a.1));
+    let facets: Vec<Value> = tag_list
         .into_iter()
-        .take(50)
+        .take(200)
         .map(|(k, v)| json!({ "tag": k, "count": v }))
         .collect();
-    json_ok(RuoYi::ok_data(json!({ "facets": facets })))
+    json_ok(RuoYi::ok_data(json!({
+        "facets": facets,
+        "platforms": to_list(platform_counts),
+        "products": to_list(product_counts),
+        "vulnClasses": to_list(class_counts),
+        "cveIds": to_list(cve_counts)
+    })))
 }
 
 // ==================== 通知元数据 / Telegram ====================

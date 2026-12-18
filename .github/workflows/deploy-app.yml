@@ -101,6 +101,8 @@ jobs:
         env:
           RUOYI_PG_DSN: ${{ env.PG_DSN }}
           RUOYI_ADDR: ${{ env.APP_ADDR }}
+          RUOYI_AUTO_INTEL_SYNC: "true"
+          RUOYI_NUCLEI_AUTO_CLONE: "true"
         run: |
           set -euo pipefail
           nohup ./target/release/ruoyi serve \
@@ -121,6 +123,19 @@ jobs:
             sleep 2
           done
           [ "${ok}" -eq 1 ] || { echo "::error::API 240s 未就绪"; tail -60 /tmp/ruoyi-api.log | sed -E 's#postgres(ql)?://[^ ]+#<dsn>#g'; exit 1; }
+
+      - name: Clone nuclei templates (background)
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          if [ -d "${DATA_DIR}/nuclei-templates/.git" ]; then
+            echo "nuclei templates already cloned"
+            exit 0
+          fi
+          mkdir -p "${DATA_DIR}"
+          nohup git clone --depth 1 https://github.com/projectdiscovery/nuclei-templates.git \
+            "${DATA_DIR}/nuclei-templates" > /tmp/nuclei-clone.log 2>&1 &
+          echo "✓ nuclei 模板库后台克隆已启动 pid=$!"
 
       - name: Start frontend static server
         working-directory: frontend
@@ -279,7 +294,7 @@ jobs:
             if ! kill -0 "$(cat /tmp/api.pid 2>/dev/null || echo 0)" 2>/dev/null; then
               echo "[$(date +%T)] API 不在，重启"
               cd "${GITHUB_WORKSPACE}"
-              RUOYI_PG_DSN="${PG_DSN}" RUOYI_ADDR="${APP_ADDR}" \
+              RUOYI_PG_DSN="${PG_DSN}" RUOYI_ADDR="${APP_ADDR}" RUOYI_AUTO_INTEL_SYNC=true RUOYI_NUCLEI_AUTO_CLONE=true \
                 nohup ./target/release/ruoyi serve --addr "${APP_ADDR}" --pg-dsn "${PG_DSN}" \
                   --data-dir "${DATA_DIR}" --no-captcha >> /tmp/ruoyi-api.log 2>&1 &
               echo $! > /tmp/api.pid

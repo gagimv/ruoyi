@@ -16,7 +16,7 @@ pub mod report;
 pub mod scope;
 pub mod triage;
 
-pub use builtin::{builtin_intel, builtin_skills, builtin_templates};
+pub use builtin::{builtin_intel, builtin_knowledge, builtin_skills, builtin_templates};
 pub use docx::{build_stored_zip, markdown_to_docx, markdown_to_html, read_stored_entry};
 pub use ext::{
     GoalGateResult, JudgeVerdict, PlannedIntent, evaluate_acceptance, evaluate_goal_gate,

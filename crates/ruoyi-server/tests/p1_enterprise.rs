@@ -461,17 +461,18 @@ async fn llm_stream_budget_knowledge_search_and_report_exports() {
     )
     .await;
     assert_eq!(ks["code"], 200, "{ks}");
-    assert_eq!(ks["data"]["hits"], 1, "{ks}");
-    assert_eq!(ks["data"]["rows"][0]["title"], "水平越权验证要点", "{ks}");
-    assert!(
-        ks["data"]["rows"][0]["score"].as_i64().unwrap() >= 4,
-        "{ks}"
-    );
+    let hit_rows = ks["data"]["rows"].as_array().unwrap();
+    assert!(ks["data"]["hits"].as_i64().unwrap() >= 1, "{ks}");
+    let mine = hit_rows
+        .iter()
+        .find(|r| r["title"] == "水平越权验证要点")
+        .expect("应命中测试插入的越权条目");
+    assert!(mine["score"].as_i64().unwrap() >= 4, "{ks}");
     let logs = state
         .db
         .query_i64("SELECT COUNT(*) FROM biz_kb_retrieval_log", &[])
         .unwrap();
-    assert_eq!(logs, 1, "retrieval log should be recorded");
+    assert!(logs >= 1, "retrieval log should be recorded");
 
     // 4) 报告 HTML / PDF / 版本 diff
     let rid = state

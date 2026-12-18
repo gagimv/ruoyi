@@ -1163,7 +1163,12 @@ async fn docx_finding_lifecycle_and_platform_modules() {
         None,
     )
     .await;
-    assert_eq!(kbl["data"].as_array().unwrap().len(), 1);
+    let kb_rows = kbl["data"].as_array().unwrap();
+    assert!(kb_rows.len() >= 1, "{kbl}");
+    assert!(
+        kb_rows.iter().any(|x| x["title"] == "IDOR 验证要点"),
+        "{kbl}"
+    );
     let (_, kbe) = call(&app, Method::PUT, "/business/knowledge", Some(&token), Some(json!({"knowledgeId": kid, "title": "IDOR 验证要点（更新）", "content": "x", "tags": "IDOR"}))).await;
     assert_eq!(kbe["code"], 200);
     let (_, kbd) = call(

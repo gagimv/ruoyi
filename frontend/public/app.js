@@ -2363,110 +2363,219 @@ views.tools = async (el) => {
 };
 
 views.sync = async (el) => {
-  const [ss, ma, st] = await Promise.all([api("/business/vulnintel/sync-state"), api("/business/vulnintel/list?pageSize=20"), api("/business/vulnintel/status")]);
-  const s = st.data || {};
-  const cnt = s.counts || {};
-  el.innerHTML =
-    '<div class="split"><div class="card"><div class="card-head"><b>情报同步水位</b><span class="hint">NVD / KEV / GHSA / 自定义 URL</span><button class="btn btn-sm btn-primary" id="sy-builtin">同步内置情报</button></div><div class="card-body">' +
-    '<div class="meta-row" style="margin-bottom:8px">' + badge("CVE " + (cnt.cves ?? 0), "tier") + badge("KEV " + (cnt.kev ?? 0), "tier") + badge("PoC " + (cnt.pocs ?? 0), "tier") + badge("EPSS " + (cnt.epssScored ?? 0), "tier") + badge("nuclei " + (cnt.nucleiTemplates ?? 0), "tier") + (s.cancelling ? badge("同步取消中", "st-failed") : "") + "</div>" +
-    dataTable(["来源", "最近同步", "URL", "条数", "错误"], ss.data || [], (x) => "<tr><td><b>" + esc(x.source) + '</td><td class="mono">' + esc(x.lastSync) + '</td><td class="mono">' + esc((x.lastUrl || "").slice(0, 60)) + "</td><td>" + x.lastCount + '</td><td class="mono">' + esc(x.lastError || "") + "</td></tr>") +
-    '<div class="form-grid" style="margin-top:10px"><input id="sy-url" placeholder="外部情报 URL（KEV/NVD/GHSA JSON）"/><select id="sy-src"><option value="kev">kev</option><option value="nvd">nvd</option><option value="ghsa">ghsa</option></select><button class="btn btn-primary" id="sy-fetch">拉取同步</button><button class="btn btn-danger" id="sy-cancel">取消同步</button></div>' +
-    '<div class="form-grid" style="margin-top:8px"><select id="sy-probe-src"><option value="nvd">nvd</option><option value="kev">kev</option><option value="ghsa">ghsa</option></select><button class="btn" id="sy-probe">探测连通性</button><span id="sy-probe-out" class="sub"></span></div>' +
-    '<div class="form-grid" style="margin-top:8px"><input id="sy-epss" placeholder="EPSS CSV/JSON URL"/><button class="btn" id="sy-epss-go">导入 EPSS</button></div>' +
-    '<div class="form-grid" style="margin-top:8px"><input id="sy-pocs" placeholder="PoC 情报 JSON URL"/><button class="btn" id="sy-pocs-go">导入 PoC</button></div>' +
-    '<div class="form-grid" style="margin-top:8px"><input id="sy-nuclei" placeholder="nuclei 模板目录（可空=data/nuclei-templates）"/><button class="btn" id="sy-nuclei-go">同步 nuclei 模板</button></div>' +
-    '<div class="form-grid" style="margin-top:8px"><input id="sy-cve" placeholder="CVE 编号"/><input id="sy-ver" placeholder="组件版本（如 5.3.10）"/><button class="btn" id="sy-check">版本区间判定</button></div>' +
-    '<div id="sy-out"></div></div></div>' +
-    '<div class="card"><div class="card-head"><b>资产指纹反查与测绘</b></div><div class="card-body">' +
-    '<div class="form-grid" style="margin-bottom:8px"><input id="sy-task" value="1" placeholder="任务 ID（可空=全部任务）"/><button class="btn btn-primary" id="sy-match">按资产指纹匹配情报并挂 hint</button></div>' +
-    '<div id="sy-match-out"></div>' +
-    '<p class="hint">ScopeSentry / FOFA 测绘：资产批量导入见「资产管理」；外部平台数据可通过资产导入接口批量入库后参与指纹反查。</p>' +
-    dataTable(["CVE", "标题", "等级", "来源", "EPSS", "PoC"], ma.data || [], (i) => '<tr><td class="mono">' + esc(i.cve) + "</td><td>" + esc(i.title) + "</td><td>" + sevBadge(i.severity) + "</td><td>" + esc(i.source) + "</td><td>" + ((i.epss ?? 0) > 0 ? Number(i.epss).toFixed(3) : "-") + "</td><td>" + (i.pocAvailable ? badge("有", "st-completed") : badge("无", "tier")) + "</td></tr>") +
-    "</div></div></div>";
-  const reload = () => navigate("sync");
-  $("#sy-fetch").onclick = async () => {
-    try {
-      const u = $("#sy-url").value.trim();
-      const r = await api("/business/vulnintel/sync", { method: "POST", body: { source: $("#sy-src").value, url: u } });
-      toast(r.msg);
-      reload();
-    } catch (e) {
-      toast(e.message, "err");
-    }
+  const SRC_LABEL = {
+    nvd: "NVD(CVE 全量/增量)",
+    kev: "CISA KEV(在野利用)",
+    ghsa: "GitHub Advisory(版本区间补充)",
+    nvd_fastlane: "nvd_fastlane",
+    epss: "EPSS",
   };
-  $("#sy-cancel").onclick = async () => {
-    try {
-      const r = await api("/business/vulnintel/sync/cancel", { method: "POST" });
-      toast(r.msg || "已发送取消信号");
-      reload();
-    } catch (e) {
-      toast(e.message, "err");
+  const fmtNum = (n) => Number(n || 0).toLocaleString("en-US");
+
+  async function render() {
+    const [ss, ma, st, as] = await Promise.all([
+      api("/business/vulnintel/sync-state"),
+      api("/business/vulnintel/list?pageSize=20"),
+      api("/business/vulnintel/status"),
+      api("/business/assetsync/status"),
+    ]);
+    const s = st.data || {};
+    const cnt = s.counts || {};
+    const sources = s.sources || [];
+    const a = as.data || {};
+    const cov = (s.coverage && s.coverage.epss) || {};
+
+    el.innerHTML =
+      '<div class="split">' +
+      '<div class="card"><div class="card-head"><b>情报同步水位</b><span class="hint">NVD / KEV / GHSA / EPSS</span><button class="btn btn-sm btn-primary" id="sy-builtin">立即同步</button></div><div class="card-body">' +
+      '<div class="meta-row" style="margin-bottom:8px">' +
+      badge("CVE " + fmtNum(cnt.cves), "tier") + badge("KEV " + fmtNum(cnt.kev), "tier") + badge("GHSA " + fmtNum(cnt.ghsa), "tier") +
+      badge("PoC " + fmtNum(cnt.pocs), "tier") + badge("EPSS " + fmtNum(cnt.epssScored), "tier") +
+      badge("nuclei " + fmtNum(cnt.nucleiTemplates), "tier") + badge("EPSS 覆盖率 " + (Number(cov.pct || 0)).toFixed(1) + "%", "tier") +
+      (s.sync_running ? badge("同步中 · " + (s.sync_phase || "…"), "st-running") : "") +
+      (s.cancelling ? badge("同步取消中", "st-failed") : "") +
+      "</div>" +
+      dataTable(
+        ["数据源", "最近同步", "本轮处理", "状态"],
+        sources,
+        (x) =>
+          "<tr><td><b>" + esc(SRC_LABEL[x.source] || x.source) + '</td><td class="mono">' + esc(x.lastSync || "—") +
+          '</td><td class="mono">' + fmtNum(x.totalSynced != null ? x.totalSynced : x.lastCount) +
+          "</td><td>" + (x.ok ? badge("正常", "st-completed") : badge(x.lastError ? "异常" : "待同步", x.lastError ? "st-failed" : "st-paused")) +
+          (x.lastError ? '<div class="sub">' + esc(x.lastError) + "</div>" : "") + "</td></tr>",
+        "暂无同步记录（点击「立即同步」开始真实拉取）",
+      ) +
+      '<div class="form-grid" style="margin-top:10px"><input id="sy-url" placeholder="外部情报 URL（KEV/NVD/GHSA JSON）"/><select id="sy-src"><option value="kev">kev</option><option value="nvd">nvd</option><option value="ghsa">ghsa</option></select><button class="btn btn-primary" id="sy-fetch">拉取同步</button><button class="btn btn-danger" id="sy-cancel">取消同步</button></div>' +
+      '<div class="form-grid" style="margin-top:8px"><select id="sy-probe-src"><option value="nvd">nvd</option><option value="kev">kev</option><option value="ghsa">ghsa</option></select><button class="btn" id="sy-probe">探测连通性</button><span id="sy-probe-out" class="sub"></span></div>' +
+      '<div class="form-grid" style="margin-top:8px"><input id="sy-epss" placeholder="EPSS CSV/JSON URL"/><button class="btn" id="sy-epss-go">导入 EPSS</button></div>' +
+      '<div class="form-grid" style="margin-top:8px"><input id="sy-pocs" placeholder="PoC 情报 JSON URL"/><button class="btn" id="sy-pocs-go">导入 PoC</button></div>' +
+      '<div class="form-grid" style="margin-top:8px"><input id="sy-nuclei" placeholder="nuclei 模板目录（可空=data/nuclei-templates）"/><button class="btn" id="sy-nuclei-go">同步 nuclei 模板</button></div>' +
+      '<div class="form-grid" style="margin-top:8px"><input id="sy-cve" placeholder="CVE 编号"/><input id="sy-ver" placeholder="组件版本（如 5.3.10）"/><button class="btn" id="sy-check">版本区间判定</button></div>' +
+      '<div id="sy-out"></div></div></div>' +
+      '<div class="card"><div class="card-head"><b>资产同步（ScopeSentry 数据源）</b><span class="hint">从外部数据源同步资产入库</span><button class="btn btn-sm" id="as-refresh">刷新</button></div><div class="card-body">' +
+      '<div class="meta-row">' +
+      badge(a.configured ? "已配置" : "未配置", a.configured ? "st-completed" : "st-paused") +
+      badge(a.enabled ? "已启用" : "未启用", a.enabled ? "st-completed" : "tier") +
+      (a.lastTestAt ? badge("最近测试 " + a.lastTestAt, "tier") : "") +
+      (a.lastSyncAt ? badge("最近同步 " + a.lastSyncAt + " · " + (a.lastSyncCount || 0) + " 条", "tier") : "") +
+      "</div>" +
+      (a.lastTestError ? '<div class="banner banner-warn">' + esc(a.lastTestError) + "</div>" : "") +
+      (a.lastSyncError ? '<div class="banner banner-warn">' + esc(a.lastSyncError) + "</div>" : "") +
+      '<div class="form-row" style="margin:8px 0"><label>MCP 地址<input id="as-url" value="' + esc(a.mcpUrl || "") + '" placeholder="http://127.0.0.1:8080/mcp"/></label>' +
+      '<label>API Key（X-API-Key，留空保留原值）<input id="as-key" placeholder="' + (a.apiKeySet ? "已配置（留空保持）" : "未配置") + '"/></label>' +
+      '<label>启用<select id="as-en"><option value="true"' + (a.enabled ? " selected" : "") + '>启用</option><option value="false"' + (a.enabled ? "" : " selected") + ">停用</option></select></label></div>" +
+      '<div class="ops"><button class="btn btn-primary btn-sm" id="as-save">保存并启用</button><button class="btn btn-sm" id="as-test">测试连通性</button><button class="btn btn-sm btn-primary" id="as-sync">同步资产</button></div>' +
+      '<div id="as-out"></div>' +
+      '<div class="hint" style="margin-top:8px">' + (a.configured ? "数据源已就绪：点击「同步资产」通过 MCP tools/list 发现资产类工具并导入到「资产管理」。" : "数据源已创建但未配置，请填写 MCP 地址与 API Key 后启用。") + "</div>" +
+      "</div></div></div>" +
+      '<div class="card"><div class="card-head"><b>资产指纹反查与测绘</b></div><div class="card-body">' +
+      '<div class="form-grid" style="margin-bottom:8px"><input id="sy-task" value="1" placeholder="任务 ID（可空=全部任务）"/><button class="btn btn-primary" id="sy-match">按资产指纹匹配情报并挂 hint</button></div>' +
+      '<div id="sy-match-out"></div>' +
+      '<p class="hint">ScopeSentry / FOFA 测绘：资产批量导入见「资产管理」；外部平台数据可通过资产同步或资产导入接口批量入库后参与指纹反查。</p>' +
+      dataTable(
+        ["CVE", "标题", "等级", "来源", "EPSS", "PoC"],
+        ma.data || [],
+        (i) =>
+          '<tr><td class="mono">' + esc(i.cve) + "</td><td>" + esc(i.title) + "</td><td>" + sevBadge(i.severity) + "</td><td>" + esc(i.source) +
+          "</td><td>" + ((i.epss ?? 0) > 0 ? Number(i.epss).toFixed(3) : "-") + "</td><td>" +
+          (i.pocAvailable ? badge("有", "st-completed") : badge("无", "tier")) + "</td></tr>",
+      ) +
+      "</div></div></div>";
+
+    // ---------- 事件绑定 ----------
+    if ($("#sy-builtin")) {
+      $("#sy-builtin").onclick = async () => {
+        try {
+          const r = await api("/business/vulnintel/sync", { method: "POST", body: {} });
+          toast(r.msg || "同步已启动");
+          await render();
+        } catch (e) { toast(e.message, "err"); }
+      };
     }
-  };
-  $("#sy-probe").onclick = async () => {
-    try {
-      $("#sy-probe-out").textContent = "探测中…";
-      const r = await api("/business/vulnintel/probe", { method: "POST", body: { source: $("#sy-probe-src").value } });
-      const d = r.data || {};
-      $("#sy-probe-out").textContent = d.ok ? "可达 HTTP " + d.statusCode + " · " + d.latencyMs + "ms" : "不可达：" + (d.error || "HTTP " + (d.statusCode || "-"));
-    } catch (e) {
-      $("#sy-probe-out").textContent = "错误：" + e.message;
+    if ($("#sy-fetch")) {
+      $("#sy-fetch").onclick = async () => {
+        try {
+          const u = $("#sy-url").value.trim();
+          const r = await api("/business/vulnintel/sync", { method: "POST", body: { source: $("#sy-src").value, url: u } });
+          toast(r.msg);
+          await render();
+        } catch (e) { toast(e.message, "err"); }
+      };
     }
-  };
-  $("#sy-epss-go").onclick = async () => {
-    try {
-      const r = await api("/business/vulnintel/epss/import", { method: "POST", body: { url: $("#sy-epss").value.trim() } });
-      toast(r.msg || "EPSS 导入完成");
-      reload();
-    } catch (e) {
-      toast(e.message, "err");
+    if ($("#sy-cancel")) {
+      $("#sy-cancel").onclick = async () => {
+        try {
+          const r = await api("/business/vulnintel/sync/cancel", { method: "POST" });
+          toast(r.msg || "已发送取消信号");
+          await render();
+        } catch (e) { toast(e.message, "err"); }
+      };
     }
-  };
-  $("#sy-pocs-go").onclick = async () => {
-    try {
-      const r = await api("/business/vulnintel/pocs/import", { method: "POST", body: { url: $("#sy-pocs").value.trim() } });
-      toast(r.msg || "PoC 导入完成");
-      reload();
-    } catch (e) {
-      toast(e.message, "err");
+    if ($("#sy-probe")) {
+      $("#sy-probe").onclick = async () => {
+        try {
+          $("#sy-probe-out").textContent = "探测中…";
+          const r = await api("/business/vulnintel/probe", { method: "POST", body: { source: $("#sy-probe-src").value } });
+          const d = r.data || {};
+          $("#sy-probe-out").textContent = d.ok ? "可达 HTTP " + d.statusCode + " · " + d.latencyMs + "ms" : "不可达：" + (d.error || "HTTP " + (d.statusCode || "-"));
+        } catch (e) { $("#sy-probe-out").textContent = "错误：" + e.message; }
+      };
     }
-  };
-  $("#sy-nuclei-go").onclick = async () => {
-    try {
-      const r = await api("/business/vulnintel/nuclei/sync", { method: "POST", body: { dir: $("#sy-nuclei").value.trim() } });
-      if (r.data && r.data.configured === false) toast(r.data.error || "模板目录不存在", "err");
-      else toast(r.msg || "nuclei 模板已同步");
-      reload();
-    } catch (e) {
-      toast(e.message, "err");
+    if ($("#sy-epss-go")) {
+      $("#sy-epss-go").onclick = async () => {
+        try {
+          const r = await api("/business/vulnintel/epss/import", { method: "POST", body: { url: $("#sy-epss").value.trim() } });
+          toast(r.msg || "EPSS 导入完成");
+          await render();
+        } catch (e) { toast(e.message, "err"); }
+      };
     }
-  };
-  $("#sy-check").onclick = async () => {
-    try {
-      const r = await api("/business/vulnintel/check-version?cve=" + encodeURIComponent($("#sy-cve").value.trim()) + "&version=" + encodeURIComponent($("#sy-ver").value.trim()));
-      $("#sy-out").innerHTML = '<pre class="code">' + esc(JSON.stringify(r.data, null, 2)) + "</pre>";
-    } catch (e) {
-      toast(e.message, "err");
+    if ($("#sy-pocs-go")) {
+      $("#sy-pocs-go").onclick = async () => {
+        try {
+          const r = await api("/business/vulnintel/pocs/import", { method: "POST", body: { url: $("#sy-pocs").value.trim() } });
+          toast(r.msg || "PoC 导入完成");
+          await render();
+        } catch (e) { toast(e.message, "err"); }
+      };
     }
-  };
-  $("#sy-match").onclick = async () => {
-    try {
-      const tid = Number($("#sy-task").value) || 0;
-      const r = await api("/business/vulnintel/match-assets", { method: "POST", body: tid > 0 ? { taskId: tid } : {} });
-      $("#sy-match-out").innerHTML = '<div class="meta-row">' + badge("命中 " + r.data.matched, "tier") + badge("新增 hint " + r.data.hintsCreated, "tier") + '</div><pre class="code">' + esc(JSON.stringify((r.data.matches || []).slice(0, 10), null, 2)) + "</pre>";
-    } catch (e) {
-      toast(e.message, "err");
+    if ($("#sy-nuclei-go")) {
+      $("#sy-nuclei-go").onclick = async () => {
+        try {
+          const r = await api("/business/vulnintel/nuclei/sync", { method: "POST", body: { dir: $("#sy-nuclei").value.trim() } });
+          if (r.data && r.data.configured === false) toast(r.data.error || "模板目录不存在", "err");
+          else toast(r.msg || "nuclei 模板已同步");
+          await render();
+        } catch (e) { toast(e.message, "err"); }
+      };
     }
-  };
-  $("#sy-builtin").onclick = async () => {
-    try {
-      const r = await api("/business/vulnintel/sync", { method: "POST", body: {} });
-      toast(r.msg);
-      reload();
-    } catch (e) {
-      toast(e.message, "err");
+    if ($("#sy-check")) {
+      $("#sy-check").onclick = async () => {
+        try {
+          const r = await api("/business/vulnintel/check-version?cve=" + encodeURIComponent($("#sy-cve").value.trim()) + "&version=" + encodeURIComponent($("#sy-ver").value.trim()));
+          $("#sy-out").innerHTML = '<pre class="code">' + esc(JSON.stringify(r.data, null, 2)) + "</pre>";
+        } catch (e) { toast(e.message, "err"); }
+      };
     }
-  };
+    if ($("#sy-match")) {
+      $("#sy-match").onclick = async () => {
+        try {
+          const tid = Number($("#sy-task").value) || 0;
+          const r = await api("/business/vulnintel/match-assets", { method: "POST", body: tid > 0 ? { taskId: tid } : {} });
+          $("#sy-match-out").innerHTML = '<div class="meta-row">' + badge("命中 " + r.data.matched, "tier") + badge("新增 hint " + r.data.hintsCreated, "tier") + '</div><pre class="code">' + esc(JSON.stringify((r.data.matches || []).slice(0, 10), null, 2)) + "</pre>";
+        } catch (e) { toast(e.message, "err"); }
+      };
+    }
+    if ($("#as-refresh")) $("#as-refresh").onclick = () => render();
+    if ($("#as-save")) {
+      $("#as-save").onclick = async () => {
+        try {
+          const body = {
+            mcpUrl: $("#as-url").value.trim(),
+            enabled: $("#as-en").value === "true",
+          };
+          if ($("#as-key").value.trim()) body.apiKey = $("#as-key").value.trim();
+          const r = await api("/business/assetsync/config", { method: "PUT", body });
+          toast(r.msg || "已保存");
+          await render();
+        } catch (e) { toast(e.message, "err"); }
+      };
+    }
+    if ($("#as-test")) {
+      $("#as-test").onclick = async () => {
+        try {
+          $("#as-out").innerHTML = '<div class="loading">探测中…</div>';
+          const r = await api("/business/assetsync/test", { method: "POST" });
+          const d = r.data || {};
+          $("#as-out").innerHTML =
+            '<div class="meta-row">' + badge(d.ok ? "可达" : "不可达", d.ok ? "st-completed" : "st-failed") +
+            badge("耗时 " + (d.latencyMs ?? 0) + "ms", "tier") +
+            (d.ok ? badge("工具 " + (d.toolCount ?? 0) + " 个", "tier") : "") + "</div>" +
+            (d.error ? '<pre class="code">' + esc(d.error) + "</pre>" : "") +
+            (d.ok && d.tools && d.tools.length ? '<div class="hint">tools: ' + esc(d.tools.slice(0, 20).join(", ")) + "</div>" : "");
+          await render();
+        } catch (e) {
+          $("#as-out").innerHTML = '<div class="banner banner-warn">' + esc(e.message) + "</div>";
+        }
+      };
+    }
+    if ($("#as-sync")) {
+      $("#as-sync").onclick = async () => {
+        try {
+          $("#as-out").innerHTML = '<div class="loading">同步中…</div>';
+          const r = await api("/business/assetsync/sync", { method: "POST" });
+          const d = r.data || {};
+          $("#as-out").innerHTML = '<div class="meta-row">' + badge(d.ok ? "完成" : "未完成", d.ok ? "st-completed" : "st-paused") + badge("导入 " + (d.imported ?? 0) + " 条", "tier") + "</div>" + (d.error ? '<div class="banner banner-warn">' + esc(d.error) + "</div>" : "");
+          toast(d.message || "资产同步完成");
+          await render();
+        } catch (e) {
+          $("#as-out").innerHTML = '<div class="banner banner-warn">' + esc(e.message) + "</div>";
+        }
+      };
+    }
+  }
+
+  await render();
 };
 
 registerAdminViews({ views, api, esc, dataTable, badge, toast, openModal, closeModal, navigate, $ });

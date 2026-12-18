@@ -95,168 +95,414 @@ views.llm = async (el) => {
 };
 
 views.intel = async (el) => {
-  const [st, intel, kb, kbs, kbf] = await Promise.all([
-    api("/business/vulnintel/status"),
-    api("/business/vulnintel/list?pageSize=30"),
-    api("/business/knowledge/list"),
-    api("/business/knowledge/stats"),
-    api("/business/knowledge/facets"),
-  ]);
-  const s = st.data || {};
-  const cfg = s.config || {};
-  const cnt = s.counts || {};
-  const irows = intel.data || [];
-  const krows = kb.data || [];
-  const ks = kbs.data || {};
-  const facets = (kbf.data && kbf.data.facets) || [];
-  el.innerHTML =
-    '<div class="card"><div class="card-head"><b>漏洞情报运营</b><span class="hint">NVD / KEV / GHSA + EPSS / PoC / nuclei 模板</span><button class="btn btn-sm btn-primary" id="vi-sync">同步内置情报</button></div><div class="card-body">' +
-    '<div class="meta-row">' + badge("CVE " + (cnt.cves ?? 0), "tier") + badge("KEV " + (cnt.kev ?? 0), "tier") + badge("GHSA " + (cnt.ghsa ?? 0), "tier") + badge("PoC " + (cnt.pocs ?? 0), "tier") + badge("EPSS 已评分 " + (cnt.epssScored ?? 0), "tier") + badge("nuclei 模板 " + (cnt.nucleiTemplates ?? 0), "tier") + (s.cancelling ? badge("取消信号已置位", "st-failed") : "") + "</div>" +
-    '<div class="form-row" style="margin:8px 0"><label>启用<select id="vi-en"><option value="true"' + (cfg.enabled ? " selected" : "") + '>开启</option><option value="false"' + (cfg.enabled ? "" : " selected") + '>关闭</option></select></label><label>PoC 同步<select id="vi-poc"><option value="false"' + (cfg.poc_enabled ? "" : " selected") + '>关闭</option><option value="true"' + (cfg.poc_enabled ? " selected" : "") + '>开启</option></select></label><label>EPSS 同步<select id="vi-epss-en"><option value="false"' + (cfg.epss_enabled ? "" : " selected") + '>关闭</option><option value="true"' + (cfg.epss_enabled ? " selected" : "") + '>开启</option></select></label><label>回填天数<input id="vi-backfill" value="' + esc(cfg.backfill_days ?? 0) + '"/></label><label>最长运行(分)<input id="vi-maxmin" value="' + esc(cfg.max_runtime_minutes ?? 30) + '"/></label></div>' +
-    '<div class="form-row" style="margin:8px 0"><label>NVD API Key<input id="vi-nvd" placeholder="' + (cfg.nvd_api_key_set ? "已配置（留空保持）" : "未配置") + '"/></label><label>GitHub Token<input id="vi-gh" placeholder="' + (cfg.github_token_set ? "已配置（留空保持）" : "未配置") + '"/></label><label>代理<input id="vi-proxy" value="' + esc(cfg.proxy || "") + '" placeholder="http://127.0.0.1:7890"/></label></div>' +
-    '<div class="ops"><button class="btn btn-primary btn-sm" id="vi-cfg-save">保存情报配置</button><button class="btn btn-sm" id="vi-cancel">取消同步</button><select id="vi-probe-src"><option value="nvd">nvd</option><option value="kev">kev</option><option value="ghsa">ghsa</option></select><button class="btn btn-sm" id="vi-probe">探测连通性</button></div>' +
-    '<div id="vi-probe-out"></div>' +
-    '<div class="form-grid" style="margin-top:10px"><input id="vi-epss" placeholder="EPSS URL（CSV/JSON）或直接粘贴 JSON entries"/><button class="btn btn-sm" id="vi-epss-go">导入 EPSS</button></div>' +
-    '<div class="form-grid" style="margin-top:6px"><input id="vi-pocs" placeholder="PoC 情报 URL 或 JSON entries"/><button class="btn btn-sm" id="vi-pocs-go">导入 PoC</button></div>' +
-    '<div class="form-grid" style="margin-top:6px"><input id="vi-nuclei" placeholder="nuclei 模板目录（可空=data/nuclei-templates）"/><button class="btn btn-sm" id="vi-nuclei-go">同步 nuclei 模板</button></div>' +
-    "</div></div>" +
-    '<div class="split"><div class="card"><div class="card-head"><b>漏洞情报（' + irows.length + '）</b></div><div class="card-body">' +
-    dataTable(["CVE", "标题", "等级", "来源", "EPSS", "GHSA", "PoC"], irows, (i) => '<tr><td class="mono">' + esc(i.cve) + "</td><td>" + esc(i.title) + "</td><td>" + sevBadge(i.severity) + "</td><td>" + esc(i.source) + "</td><td>" + ((i.epss ?? 0) > 0 ? Number(i.epss).toFixed(3) : "-") + '</td><td class="mono">' + esc(i.ghsa || "") + "</td><td>" + (i.pocAvailable ? badge("有", "st-completed") : badge("无", "tier")) + "</td></tr>") +
-    '</div></div><div class="card"><div class="card-head"><b>知识库（' + krows.length + '）</b><span class="hint">总计 ' + (ks.total ?? 0) + " · 覆盖任务 " + (ks.tasksCovered ?? 0) + " · 检索 " + (ks.retrievalCount ?? 0) + " 次</span></div><div class=\"card-body\">" +
-    '<div class="meta-row" style="margin-bottom:8px">' + ((ks.bySource || []).map((x) => badge(x.name + " " + x.count, "tier")).join(" ")) + "</div>" +
-    '<div class="meta-row" style="margin-bottom:8px">' + (facets.length ? facets.slice(0, 20).map((f) => badge("#" + f.tag + " " + f.count, "badge")).join(" ") : '<span class="sub">暂无标签分面</span>') + "</div>" +
-    '<div class="form-grid" style="margin-bottom:8px"><input id="kb-q" placeholder="全文检索（标题 / 内容 / 标签）"/><button class="btn btn-sm btn-primary" id="kb-search">检索</button></div><div id="kb-search-out"></div>' +
-    '<div class="form-grid" style="margin-bottom:10px"><input id="kb-title" placeholder="标题"/><input id="kb-tags" placeholder="标签（逗号分隔）"/><button class="btn btn-primary" id="kb-add">新增</button></div>' +
-    '<textarea id="kb-content" rows="2" placeholder="内容…"></textarea><div style="margin:8px 0 12px"></div>' +
-    dataTable(["ID", "标题", "标签", "来源", "时间", "操作"], krows, (k) => "<tr><td>" + k.knowledgeId + "</td><td><b>" + esc(k.title) + "</b></td><td>" + esc(k.tags) + "</td><td>" + esc(k.source) + '</td><td class="mono">' + esc(k.createTime) + '</td><td class="ops"><button class="btn btn-sm" data-kbedit="' + k.knowledgeId + '">编辑</button><button class="btn btn-sm btn-danger" data-kbdel="' + k.knowledgeId + '">删除</button></td></tr>') +
-    "</div></div></div>";
-  const reload = () => navigate("intel");
-  $("#vi-sync").onclick = async () => {
-    try {
-      const r = await api("/business/vulnintel/sync", { method: "POST", body: {} });
-      toast(r.msg);
-      reload();
-    } catch (e) {
-      toast(e.message, "err");
-    }
+  const ui = { page: 1, status: "", layer: "", product: "", vulnClass: "", quality: "", q: "" };
+  const LAYER_LABEL = { evidence: "证据", weakness: "弱点", general: "通用", infra: "基础设施" };
+  const STATUS_LABEL = { approved: "已采纳", draft: "草稿", deprecated: "已弃用" };
+  const SRC_LABEL = {
+    nvd: "NVD(CVE 全量/增量)",
+    kev: "CISA KEV(在野利用)",
+    ghsa: "GitHub Advisory(版本区间补充)",
+    nvd_fastlane: "nvd_fastlane",
+    epss: "EPSS",
+    builtin: "内置样例",
   };
-  $("#vi-cfg-save").onclick = async () => {
-    try {
-      const items = {
-        enabled: $("#vi-en").value,
-        poc_enabled: $("#vi-poc").value,
-        epss_enabled: $("#vi-epss-en").value,
-        backfill_days: Number($("#vi-backfill").value) || 0,
-        max_runtime_minutes: Number($("#vi-maxmin").value) || 30,
-        proxy: $("#vi-proxy").value.trim(),
-      };
-      if ($("#vi-nvd").value.trim()) items.nvd_api_key = $("#vi-nvd").value.trim();
-      if ($("#vi-gh").value.trim()) items.github_token = $("#vi-gh").value.trim();
-      const r = await api("/business/vulnintel/config", { method: "PUT", body: { items } });
-      toast(r.msg || "情报配置已保存");
-      reload();
-    } catch (e) {
-      toast(e.message, "err");
-    }
+  const fmtNum = (n) => Number(n || 0).toLocaleString("en-US");
+  const pct1 = (v) => (Number(v || 0) * 100).toFixed(1) + "%";
+  const layerBadge = (l) => badge(LAYER_LABEL[l] || l || "-", "tier");
+  const kbStatusBadge = (st) =>
+    badge(STATUS_LABEL[st] || st || "-", st === "approved" ? "st-completed" : st === "deprecated" ? "st-failed" : "st-paused");
+  const shortUrl = (u) => {
+    const s = String(u || "");
+    return s.length > 48 ? s.slice(0, 45) + "…" : s;
   };
-  $("#vi-cancel").onclick = async () => {
-    try {
-      const r = await api("/business/vulnintel/sync/cancel", { method: "POST" });
-      toast(r.msg || "已发送取消信号");
-      reload();
-    } catch (e) {
-      toast(e.message, "err");
-    }
+  const stat = (label, num, sub) =>
+    '<div class="stat"><div class="stat-label">' + esc(label) + '</div><div class="stat-num">' + num + "</div>" +
+    (sub ? '<div class="stat-sub">' + sub + "</div>" : "") + "</div>";
+  const selOpt = (v, cur, label) =>
+    '<option value="' + esc(v) + '"' + (String(cur || "") === v ? " selected" : "") + ">" + esc(label) + "</option>";
+  const arrJoin = (v) => (Array.isArray(v) ? v.join(",") : String(v || ""));
+  let cache = { kbRows: [], intelRows: [] };
+
+  const buildQs = () => {
+    const qs = new URLSearchParams();
+    qs.set("page", String(ui.page));
+    qs.set("pageSize", "20");
+    if (ui.status) qs.set("status", ui.status);
+    if (ui.layer) qs.set("layer", ui.layer);
+    if (ui.product) qs.set("product", ui.product);
+    if (ui.vulnClass) qs.set("vulnClass", ui.vulnClass);
+    if (ui.quality) qs.set("minQuality", ui.quality);
+    if (ui.q) qs.set("keyword", ui.q);
+    return qs.toString();
   };
-  $("#vi-probe").onclick = async () => {
-    try {
-      $("#vi-probe-out").innerHTML = '<div class="loading">探测中…</div>';
-      const r = await api("/business/vulnintel/probe", { method: "POST", body: { source: $("#vi-probe-src").value } });
-      const d = r.data || {};
-      $("#vi-probe-out").innerHTML = '<div class="meta-row">' + badge(d.ok ? "可达" : "不可达", d.ok ? "st-completed" : "st-failed") + badge("HTTP " + (d.statusCode ?? "-"), "tier") + badge("耗时 " + (d.latencyMs ?? 0) + "ms", "tier") + "</div>" + (d.error ? '<pre class="code">' + esc(d.error) + "</pre>" : "");
-    } catch (e) {
-      $("#vi-probe-out").innerHTML = '<div class="banner banner-warn">' + esc(e.message) + "</div>";
-    }
-  };
-  const importJsonOrUrl = async (inputId, path) => {
-    const raw = $("#" + inputId).value.trim();
-    if (!raw) return toast("请输入 URL 或 JSON 数组", "err");
-    let body;
-    if (raw.startsWith("[") || raw.startsWith("{")) {
+
+  const openKbModal = (k) => {
+    const isEdit = !!k;
+    const curLayer = (k && k.layer) || "general";
+    const curStatus = (k && k.status) || "draft";
+    openModal(
+      isEdit ? "编辑知识 #" + k.knowledgeId : "新建知识",
+      '<div class="form-stack">' +
+        '<label>标题<input id="kf-title" value="' + esc(k ? k.title : "") + '"/></label>' +
+        '<label>描述<input id="kf-desc" value="' + esc(k ? k.description || "" : "") + '"/></label>' +
+        '<div class="form-row">' +
+          '<label>分层<select id="kf-layer">' + selOpt("evidence", curLayer, "证据") + selOpt("weakness", curLayer, "弱点") + selOpt("general", curLayer, "通用") + selOpt("infra", curLayer, "基础设施") + "</select></label>" +
+          '<label>状态<select id="kf-status">' + selOpt("approved", curStatus, "已采纳") + selOpt("draft", curStatus, "草稿") + selOpt("deprecated", curStatus, "已弃用") + "</select></label>" +
+          '<label>质量分(0-100)<input id="kf-quality" value="' + esc(k ? Math.round((k.qualityScore || 0) * 100) : 0) + '"/></label>' +
+        "</div>" +
+        '<div class="form-row">' +
+          '<label>产品（逗号分隔）<input id="kf-products" value="' + esc(arrJoin(k ? k.products : "")) + '"/></label>' +
+          '<label>漏洞类（逗号分隔）<input id="kf-classes" value="' + esc(arrJoin(k ? k.vulnClasses : "")) + '"/></label>' +
+          '<label>平台（逗号分隔）<input id="kf-platforms" value="' + esc(arrJoin(k ? k.platforms : "")) + '"/></label>' +
+        "</div>" +
+        '<div class="form-row">' +
+          '<label>标签（逗号分隔）<input id="kf-tags" value="' + esc(k ? k.tags || "" : "") + '"/></label>' +
+          '<label>来源 URL<input id="kf-source" value="' + esc(k ? k.source || "" : "") + '"/></label>' +
+        "</div>" +
+        '<label>命令（每行一条）<textarea id="kf-commands" rows="3">' + esc(Array.isArray(k && k.commands) ? k.commands.join("\n") : "") + "</textarea></label>" +
+        '<label>内容<textarea id="kf-content" rows="6">' + esc(k ? k.content || "" : "") + "</textarea></label>" +
+        '<div class="ops"><button class="btn btn-primary" id="kf-save">保存</button></div></div>',
+      true,
+    );
+    $("#kf-save").onclick = async () => {
       try {
-        const parsed = JSON.parse(raw);
-        body = { entries: Array.isArray(parsed) ? parsed : parsed.entries || [] };
-      } catch {
-        return toast("JSON 解析失败", "err");
+        const body = {
+          title: $("#kf-title").value.trim(),
+          description: $("#kf-desc").value.trim(),
+          content: $("#kf-content").value,
+          layer: $("#kf-layer").value,
+          status: $("#kf-status").value,
+          qualityScore: (Number($("#kf-quality").value) || 0) / 100,
+          products: $("#kf-products").value.trim(),
+          vulnClasses: $("#kf-classes").value.trim(),
+          platforms: $("#kf-platforms").value.trim(),
+          tags: $("#kf-tags").value.trim(),
+          source: $("#kf-source").value.trim(),
+          commands: $("#kf-commands").value.split("\n").map((s) => s.trim()).filter(Boolean),
+        };
+        if (isEdit) {
+          body.knowledgeId = k.knowledgeId;
+          await api("/business/knowledge", { method: "PUT", body });
+        } else {
+          await api("/business/knowledge", { method: "POST", body });
+        }
+        toast("知识已保存");
+        closeModal();
+        await render();
+      } catch (e) {
+        toast(e.message, "err");
       }
-    } else {
-      body = { url: raw };
-    }
-    try {
-      const r = await api(path, { method: "POST", body });
-      toast(r.msg || "导入完成");
-      reload();
-    } catch (e) {
-      toast(e.message, "err");
-    }
+    };
   };
-  $("#vi-epss-go").onclick = () => importJsonOrUrl("vi-epss", "/business/vulnintel/epss/import");
-  $("#vi-pocs-go").onclick = () => importJsonOrUrl("vi-pocs", "/business/vulnintel/pocs/import");
-  $("#vi-nuclei-go").onclick = async () => {
-    try {
-      const r = await api("/business/vulnintel/nuclei/sync", { method: "POST", body: { dir: $("#vi-nuclei").value.trim() } });
-      if (r.data && r.data.configured === false) {
-        toast(r.data.error || "目录不存在", "err");
+
+  async function render() {
+    const [st, intel, kb, kbs, kbf] = await Promise.all([
+      api("/business/vulnintel/status"),
+      api("/business/vulnintel/list?pageSize=30"),
+      api("/business/knowledge/list?" + buildQs()),
+      api("/business/knowledge/stats"),
+      api("/business/knowledge/facets"),
+    ]);
+    const s = st.data || {};
+    const cfg = s.config || {};
+    const cnt = s.counts || {};
+    const cov = (s.coverage && s.coverage.epss) || {};
+    const irows = intel.data || [];
+    const kbData = kb.data || {};
+    const krows = kbData.rows || [];
+    const ktotal = kbData.total != null ? kbData.total : krows.length;
+    const ks = kbs.data || {};
+    const kc = ks.counts || {};
+    const rs = ks.retrievalStats || {};
+    const kbfd = kbf.data || {};
+    const products = kbfd.products || [];
+    const classes = kbfd.vulnClasses || [];
+    const sources = s.sources || [];
+    const nuclei = s.nuclei || {};
+    const pages = Math.max(1, Math.ceil(ktotal / 20));
+    const start = ktotal ? (ui.page - 1) * 20 + 1 : 0;
+    const end = Math.min(ktotal, ui.page * 20);
+    cache = { kbRows: krows, intelRows: irows };
+
+    const kbFilters =
+      '<select id="kb-f-status">' + selOpt("", ui.status, "全部状态") + selOpt("approved", ui.status, "已采纳") + selOpt("draft", ui.status, "草稿") + selOpt("deprecated", ui.status, "已弃用") + "</select>" +
+      '<select id="kb-f-layer">' + selOpt("", ui.layer, "全部分层") + selOpt("evidence", ui.layer, "证据") + selOpt("weakness", ui.layer, "弱点") + selOpt("general", ui.layer, "通用") + selOpt("infra", ui.layer, "基础设施") + "</select>" +
+      '<select id="kb-f-product">' + selOpt("", ui.product, "全部产品") + products.map((p) => selOpt(p.value, ui.product, p.value + " (" + p.count + ")")).join("") + "</select>" +
+      '<select id="kb-f-class">' + selOpt("", ui.vulnClass, "全部漏洞类") + classes.map((c) => selOpt(c.value, ui.vulnClass, c.value + " (" + c.count + ")")).join("") + "</select>" +
+      '<select id="kb-f-quality">' + selOpt("", ui.quality, "质量不限") + selOpt("0.4", ui.quality, "质量 ≥ 40") + selOpt("0.5", ui.quality, "质量 ≥ 50") + selOpt("0.6", ui.quality, "质量 ≥ 60") + "</select>" +
+      '<input id="kb-q" value="' + esc(ui.q) + '" placeholder="搜索标题 / 描述 / 内容 / 标签"/>' +
+      '<button class="btn btn-sm btn-primary" id="kb-search">检索</button>';
+
+    el.innerHTML =
+      '<div class="stat-grid">' +
+      stat("CVE 记录", fmtNum(cnt.cves), "") +
+      stat("KEV 在野利用", fmtNum(cnt.kev), "") +
+      stat("PoC 仓库", fmtNum(cnt.pocs), "") +
+      stat("EPSS 已评分", fmtNum(cnt.epssScored), "") +
+      stat("覆盖率", pct1((cov.pct || 0) / 100), "分母 " + fmtNum(cov.total || cnt.cves || 0)) +
+      "</div>" +
+      '<div class="card"><div class="card-head"><b>漏洞情报</b><span class="hint">NVD / KEV / GHSA + EPSS / PoC / nuclei 模板</span>' +
+      '<span class="ops">' +
+      '<button class="btn btn-sm" id="vi-toggle">' + (cfg.enabled ? "同步开启" : "同步关闭") + "</button>" +
+      '<button class="btn btn-sm" id="vi-probe">测试连通性</button>' +
+      '<button class="btn btn-sm btn-primary" id="vi-sync">立即同步</button>' +
+      '<button class="btn btn-sm" id="vi-refresh">刷新</button>' +
+      "</span></div><div class=\"card-body\">" +
+      '<div class="meta-row">' +
+      (s.sync_running ? badge("同步中 · " + (s.sync_phase || "…"), "st-running") : badge("空闲", "tier")) +
+      (s.cancelling ? badge("取消信号已置位", "st-failed") : "") +
+      '<span class="hint">' + esc(s.nextTickHint || "定时同步每 6 小时一轮（启动后约 90 秒跑第一轮）") + "</span>" +
+      "</div>" +
+      '<div class="form-row" style="margin:10px 0">' +
+      '<label>开启定时同步<select id="vi-en">' + selOpt("true", cfg.enabled ? "true" : "false", "开启") + selOpt("false", cfg.enabled ? "true" : "false", "关闭") + "</select></label>" +
+      '<label>NVD API Key<input id="vi-nvd" placeholder="' + (cfg.nvd_api_key_set ? "已配置（留空保持）" : "未配置") + '"/></label>' +
+      '<label>GitHub Token<input id="vi-gh" placeholder="' + (cfg.github_token_set ? "已配置（留空保持）" : "未配置") + '"/></label>' +
+      '<label>同步专用代理<input id="vi-proxy" value="' + esc(cfg.proxy || "") + '" placeholder="http://127.0.0.1:7890"/></label>' +
+      "</div>" +
+      '<div class="form-row" style="margin:8px 0">' +
+      '<label>首次回填天数（0 = 全量）<input id="vi-backfill" value="' + esc(cfg.backfill_days ?? 0) + '"/></label>' +
+      '<label>单轮上限（分钟）<input id="vi-maxmin" value="' + esc(cfg.max_runtime_minutes ?? 30) + '"/></label>' +
+      '<label>聚合 GitHub PoC 仓库<select id="vi-poc">' + selOpt("false", cfg.poc_enabled ? "true" : "false", "关闭") + selOpt("true", cfg.poc_enabled ? "true" : "false", "开启") + "</select></label>" +
+      '<label>同步 EPSS 每日评分<select id="vi-epss-en">' + selOpt("false", cfg.epss_enabled ? "true" : "false", "关闭") + selOpt("true", cfg.epss_enabled ? "true" : "false", "开启") + "</select></label>" +
+      "</div>" +
+      '<div class="ops"><button class="btn btn-primary btn-sm" id="vi-cfg-save">保存配置</button><button class="btn btn-sm" id="vi-cancel">取消同步</button></div>' +
+      '<div id="vi-probe-out"></div>' +
+      '<h4 style="margin:14px 0 6px">同步状态</h4>' +
+      dataTable(
+        ["数据源", "最近同步", "本轮处理", "状态"],
+        sources,
+        (x) =>
+          "<tr><td><b>" + esc(SRC_LABEL[x.source] || x.source) + '</b></td><td class="mono">' + esc(x.lastSync || "—") +
+          '</td><td class="mono">' + fmtNum(x.totalSynced != null ? x.totalSynced : x.lastCount) +
+          "</td><td>" + (x.ok ? badge("正常", "st-completed") : badge(x.lastError ? "异常" : "待同步", x.lastError ? "st-failed" : "st-paused")) +
+          (x.lastError ? '<div class="sub">' + esc(x.lastError) + "</div>" : "") + "</td></tr>",
+        "暂无同步记录",
+      ) +
+      '<h4 style="margin:14px 0 6px">nuclei 模板库</h4>' +
+      '<div class="meta-row">' +
+      badge("模板 " + fmtNum(nuclei.templates || nuclei.count || 0) + " 个", "tier") +
+      badge(nuclei.is_git ? "git 仓库" : (nuclei.exists ? "本地目录" : "未安装"), nuclei.exists ? "st-completed" : "st-paused") +
+      (nuclei.updated_at ? '<span class="hint">最近更新 ' + esc(nuclei.updated_at) + "</span>" : "") +
+      "</div>" +
+      '<div class="sub" style="word-break:break-all">目录：' + esc(nuclei.dir || "") + "</div>" +
+      '<div class="hint" style="margin:4px 0 8px">' + esc(nuclei.hint || "") + "</div>" +
+      '<div class="form-grid" style="margin-top:6px"><input id="vi-nuclei" placeholder="nuclei 模板目录（可空=data/nuclei-templates）"/><button class="btn btn-sm" id="vi-nuclei-go">同步 nuclei 模板</button></div>' +
+      '<div class="form-grid" style="margin-top:6px"><input id="vi-epss" placeholder="EPSS URL（CSV/JSON）或直接粘贴 JSON entries"/><button class="btn btn-sm" id="vi-epss-go">导入 EPSS</button></div>' +
+      '<div class="form-grid" style="margin-top:6px"><input id="vi-pocs" placeholder="PoC 情报 URL 或 JSON entries"/><button class="btn btn-sm" id="vi-pocs-go">导入 PoC</button></div>' +
+      "</div></div>" +
+      '<div class="card"><div class="card-head"><b>漏洞情报（' + irows.length + '）</b><span class="hint">展示最近 30 条</span></div><div class="card-body">' +
+      dataTable(
+        ["CVE", "标题", "等级", "来源", "EPSS", "GHSA", "PoC"],
+        irows,
+        (i) =>
+          '<tr><td class="mono">' + esc(i.cve) + "</td><td>" + esc(i.title) + "</td><td>" + sevBadge(i.severity) + "</td><td>" + esc(i.source) +
+          "</td><td>" + ((i.epss ?? 0) > 0 ? Number(i.epss).toFixed(3) : "-") + '</td><td class="mono">' + esc(i.ghsa || "") + "</td><td>" +
+          (i.pocAvailable ? badge("有", "st-completed") : badge("无", "tier")) + "</td></tr>",
+      ) +
+      "</div></div>" +
+      '<div class="card"><div class="card-head"><b>知识库</b><span class="hint">' + fmtNum(ktotal) + ' 条 · 分层 · 状态 · 质量 · 采纳</span><button class="btn btn-sm btn-primary" id="kb-new">新建</button></div><div class="card-body">' +
+      '<div class="stat-grid">' +
+      stat("知识库", fmtNum(ks.total ?? ktotal), "") +
+      stat("已采纳", fmtNum(kc.approved ?? 0), "") +
+      stat("草稿", fmtNum(kc.draft ?? 0), "") +
+      stat("已弃用", fmtNum(kc.deprecated ?? 0), "") +
+      stat("近 7 天检索", fmtNum(rs.total ?? 0), "") +
+      stat("无结果率", pct1(rs.zeroResultRate ?? 0), "") +
+      stat("P95 延迟", fmtNum(rs.p95LatencyMs ?? 0) + " ms", "") +
+      stat("Actor+Task 归因率", pct1(rs.attributedRate ?? 0), "") +
+      "</div>" +
+      '<div class="form-grid" style="margin-bottom:8px">' + kbFilters + "</div>" +
+      '<div id="kb-search-out"></div>' +
+      dataTable(
+        ["标题", "分层", "状态", "来源", "产品 / 漏洞类", "质量", "采纳", "更新", "操作"],
+        krows,
+        (k) => {
+          const prods = (Array.isArray(k.products) ? k.products : []).join(",");
+          const clss = (Array.isArray(k.vulnClasses) ? k.vulnClasses : []).join(",");
+          const src = k.origin === "seed" ? "内置/知识包" : (k.origin || k.source || "");
+          return (
+            "<tr><td><b>" + esc(k.title) + "</b>" + (k.description ? '<div class="sub">' + esc(k.description) + "</div>" : "") +
+            "</td><td>" + layerBadge(k.layer) + "</td><td>" + kbStatusBadge(k.status) + "</td><td>" + esc(src) +
+            (k.source && k.origin === "seed" ? '<div class="sub mono">' + esc(shortUrl(k.source)) + "</div>" : "") +
+            "</td><td>" + (esc(prods) || "-") + (clss ? '<div class="sub">' + esc(clss) + "</div>" : "") +
+            '</td><td class="mono">' + Math.round((k.qualityScore || 0) * 100) + '</td><td class="mono">' + (k.uses ?? 0) +
+            '</td><td class="mono">' + esc((k.updateTime || "").slice(0, 16)) +
+            '</td><td class="ops"><button class="btn btn-sm" data-kbedit="' + k.knowledgeId + '">编辑</button><button class="btn btn-sm btn-danger" data-kbdel="' + k.knowledgeId + '">删除</button></td></tr>'
+          );
+        },
+        "暂无知识",
+      ) +
+      '<div class="ops" style="margin-top:8px"><button class="btn btn-sm" id="kb-prev"' + (ui.page <= 1 ? " disabled" : "") + '>上一页</button><span class="hint">' + start + "–" + end + " / " + fmtNum(ktotal) + "（" + ui.page + "/" + pages + "）</span>" +
+      '<button class="btn btn-sm" id="kb-next"' + (ui.page >= pages ? " disabled" : "") + ">下一页</button></div>" +
+      "</div></div>";
+
+    // ---------- 事件绑定 ----------
+    const viSync = async () => {
+      try {
+        const r = await api("/business/vulnintel/sync", { method: "POST", body: {} });
+        toast(r.msg || "同步已启动");
+        await render();
+      } catch (e) {
+        toast(e.message, "err");
+      }
+    };
+    if ($("#vi-sync")) $("#vi-sync").onclick = viSync;
+    if ($("#vi-toggle")) {
+      $("#vi-toggle").onclick = async () => {
+        try {
+          await api("/business/vulnintel/config", { method: "PUT", body: { items: { enabled: cfg.enabled ? "false" : "true" } } });
+          toast(cfg.enabled ? "已关闭定时同步" : "已开启定时同步");
+          await render();
+        } catch (e) { toast(e.message, "err"); }
+      };
+    }
+    if ($("#vi-refresh")) $("#vi-refresh").onclick = () => render();
+    if ($("#vi-probe")) {
+      $("#vi-probe").onclick = async () => {
+        try {
+          $("#vi-probe-out").innerHTML = '<div class="loading">探测中…</div>';
+          const r = await api("/business/vulnintel/probe", { method: "POST", body: { source: "nvd" } });
+          const d = r.data || {};
+          $("#vi-probe-out").innerHTML =
+            '<div class="meta-row">' + badge(d.ok ? "可达" : "不可达", d.ok ? "st-completed" : "st-failed") +
+            badge("HTTP " + (d.statusCode ?? "-"), "tier") + badge("耗时 " + (d.latencyMs ?? 0) + "ms", "tier") + "</div>" +
+            (d.error ? '<pre class="code">' + esc(d.error) + "</pre>" : "");
+        } catch (e) {
+          $("#vi-probe-out").innerHTML = '<div class="banner banner-warn">' + esc(e.message) + "</div>";
+        }
+      };
+    }
+    if ($("#vi-cfg-save")) {
+      $("#vi-cfg-save").onclick = async () => {
+        try {
+          const items = {
+            enabled: $("#vi-en").value,
+            poc_enabled: $("#vi-poc").value,
+            epss_enabled: $("#vi-epss-en").value,
+            backfill_days: Number($("#vi-backfill").value) || 0,
+            max_runtime_minutes: Number($("#vi-maxmin").value) || 30,
+            proxy: $("#vi-proxy").value.trim(),
+          };
+          if ($("#vi-nvd").value.trim()) items.nvd_api_key = $("#vi-nvd").value.trim();
+          if ($("#vi-gh").value.trim()) items.github_token = $("#vi-gh").value.trim();
+          const r = await api("/business/vulnintel/config", { method: "PUT", body: { items } });
+          toast(r.msg || "情报配置已保存");
+          await render();
+        } catch (e) { toast(e.message, "err"); }
+      };
+    }
+    if ($("#vi-cancel")) {
+      $("#vi-cancel").onclick = async () => {
+        try {
+          const r = await api("/business/vulnintel/sync/cancel", { method: "POST" });
+          toast(r.msg || "已发送取消信号");
+          await render();
+        } catch (e) { toast(e.message, "err"); }
+      };
+    }
+    const importJsonOrUrl = async (inputId, path) => {
+      const raw = $("#" + inputId).value.trim();
+      if (!raw) return toast("请输入 URL 或 JSON 数组", "err");
+      let body;
+      if (raw.startsWith("[") || raw.startsWith("{")) {
+        try {
+          const parsed = JSON.parse(raw);
+          body = { entries: Array.isArray(parsed) ? parsed : parsed.entries || [] };
+        } catch {
+          return toast("JSON 解析失败", "err");
+        }
       } else {
-        toast(r.msg || "同步完成");
+        body = { url: raw };
       }
-      reload();
-    } catch (e) {
-      toast(e.message, "err");
+      try {
+        const r = await api(path, { method: "POST", body });
+        toast(r.msg || "导入完成");
+        await render();
+      } catch (e) { toast(e.message, "err"); }
+    };
+    if ($("#vi-epss-go")) $("#vi-epss-go").onclick = () => importJsonOrUrl("vi-epss", "/business/vulnintel/epss/import");
+    if ($("#vi-pocs-go")) $("#vi-pocs-go").onclick = () => importJsonOrUrl("vi-pocs", "/business/vulnintel/pocs/import");
+    if ($("#vi-nuclei-go")) {
+      $("#vi-nuclei-go").onclick = async () => {
+        try {
+          toast("同步 nuclei 模板中（首次会自动克隆官方库，可能耗时较长）…");
+          const r = await api("/business/vulnintel/nuclei/sync", { method: "POST", body: { dir: $("#vi-nuclei").value.trim() } });
+          if (r.data && r.data.configured === false) {
+            toast(r.data.error || "目录不存在", "err");
+          } else {
+            toast(r.msg || "同步完成");
+          }
+          await render();
+        } catch (e) { toast(e.message, "err"); }
+      };
     }
-  };
-  $("#kb-add").onclick = async () => {
-    try {
-      await api("/business/knowledge", { method: "POST", body: { title: $("#kb-title").value.trim(), content: $("#kb-content").value, tags: $("#kb-tags").value.trim() } });
-      toast("知识已保存");
-      reload();
-    } catch (e) {
-      toast(e.message, "err");
+
+    // 知识库筛选
+    const bindFilter = (id, key) => {
+      const node = $("#" + id);
+      if (!node) return;
+      node.onchange = () => {
+        ui[key] = node.value;
+        ui.page = 1;
+        render();
+      };
+    };
+    bindFilter("kb-f-status", "status");
+    bindFilter("kb-f-layer", "layer");
+    bindFilter("kb-f-product", "product");
+    bindFilter("kb-f-class", "vulnClass");
+    bindFilter("kb-f-quality", "quality");
+    const applySearch = () => {
+      ui.q = $("#kb-q").value.trim();
+      ui.page = 1;
+      render();
+    };
+    if ($("#kb-search")) $("#kb-search").onclick = applySearch;
+    if ($("#kb-q")) {
+      $("#kb-q").onkeydown = (ev) => {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          applySearch();
+        }
+      };
     }
-  };
-  $("#kb-search").onclick = async () => {
-    try {
-      const q = $("#kb-q").value.trim();
-      if (!q) return toast("请输入检索关键词", "err");
-      const r = await api("/business/knowledge/search?q=" + encodeURIComponent(q) + "&limit=20");
-      const dd = r.data || {};
-      $("#kb-search-out").innerHTML = '<div class="meta-row" style="margin-bottom:6px">' + badge("命中 " + (dd.hits ?? 0), "tier") + '</div>' + dataTable(["ID", "标题", "标签", "得分", "内容片段"], dd.rows || [], (x) => "<tr><td>" + x.knowledgeId + "</td><td><b>" + esc(x.title) + "</b></td><td>" + esc(x.tags) + "</td><td>" + (x.score ?? 0) + '</td><td class="sub">' + esc((x.content || "").slice(0, 120)) + "</td></tr>", "无匹配知识");
-    } catch (e) { toast(e.message, "err"); }
-  };
-  el.onclick = async (ev) => {
-    const btn = ev.target.closest("button");
-    if (!btn) return;
-    const d = btn.dataset;
-    try {
-      if (d.kbedit) {
-        const k = krows.find((x) => String(x.knowledgeId) === d.kbedit);
-        if (!k) return;
-        const title = prompt("标题", k.title || "");
-        if (title === null) return;
-        const tags = prompt("标签（逗号分隔）", k.tags || "");
-        if (tags === null) return;
-        const content = prompt("内容", k.content || "");
-        if (content === null) return;
-        await api("/business/knowledge", { method: "PUT", body: { knowledgeId: k.knowledgeId, title: title.trim(), tags: tags.trim(), content } });
-        toast("知识已更新");
-        reload();
-      } else if (d.kbdel) {
-        if (!confirm("确认删除该知识条目？")) return;
-        await api("/business/knowledge/" + d.kbdel, { method: "DELETE" });
-        toast("已删除");
-        reload();
-      }
-    } catch (e) { toast(e.message, "err"); }
-  };
+    if ($("#kb-new")) $("#kb-new").onclick = () => openKbModal(null);
+    if ($("#kb-prev")) {
+      $("#kb-prev").onclick = () => {
+        if (ui.page > 1) {
+          ui.page -= 1;
+          render();
+        }
+      };
+    }
+    if ($("#kb-next")) {
+      $("#kb-next").onclick = () => {
+        if (ui.page < pages) {
+          ui.page += 1;
+          render();
+        }
+      };
+    }
+
+    el.onclick = async (ev) => {
+      const btn = ev.target.closest("button");
+      if (!btn) return;
+      const d = btn.dataset;
+      if (!d || (!d.kbedit && !d.kbdel)) return;
+      try {
+        if (d.kbedit) {
+          const k = cache.kbRows.find((x) => String(x.knowledgeId) === d.kbedit);
+          if (k) openKbModal(k);
+        } else if (d.kbdel) {
+          if (!confirm("确认删除该知识条目？")) return;
+          await api("/business/knowledge/" + d.kbdel, { method: "DELETE" });
+          toast("已删除");
+          await render();
+        }
+      } catch (e) { toast(e.message, "err"); }
+    };
+  }
+
+  await render();
 };
 }

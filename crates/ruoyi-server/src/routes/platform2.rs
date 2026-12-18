@@ -1447,17 +1447,40 @@ async fn fetch_external_intel(url: &str, source: &str) -> Result<Vec<Value>, Api
     Ok(out)
 }
 
-/// POST /business/vulnintel/sync — 导入/覆盖情报条目：
-/// - `entries`：直接提供条目数组；`source: nvd|kev|ghsa` 或 `url`：从外部情报源拉取解析；都不传则补种内置样例。
+/// POST /business/vulnintel/sync — 情报同步：
+/// - `entries`：直接提供条目数组（同步 upsert）；
+/// - `url`：从外部 URL 拉取解析（同步 upsert）；
+/// - 仅 `source`（或空）：启动**后台真实同步**（kev 全量 / nvd 分页 / ghsa / nvd_fastlane / epss），立即返回；
+/// - `source: builtin`：补种内置样例。
 pub async fn vulnintel_sync(
     State(state): State<AppState>,
     Extension(user): Extension<CurrentUser>,
     Json(body): Json<Value>,
 ) -> ApiResp {
     require(&user, "business:task:edit")?;
-    let mut upserted = 0usize;
     let source = body_str(&body, "source").to_lowercase();
     let url = body_str(&body, "url");
+    let has_entries = body
+        .get("entries")
+        .and_then(|v| v.as_array())
+        .map(|a| !a.is_empty())
+        .unwrap_or(false);
+    // 仅 source（或空）→ 后台真实同步，不阻塞 HTTP 请求（Cloudflare 100s 超时）。
+    if !has_entries && url.is_empty() && source != "builtin" {
+        let src = if source.is_empty() {
+            "all".to_string()
+        } else {
+            source.clone()
+        };
+        if !start_vulnintel_sync(&state, src.clone()) {
+            return Err(ApiError::bad_request("情报同步正在进行中，请稍候再试"));
+        }
+        return json_ok(RuoYi::ok_msg_data(
+            "同步已在后台启动（KEV 全量 + NVD 分页 + GHSA），可在同步状态区查看进度",
+            json!({ "started": true, "source": src }),
+        ));
+    }
+    let mut upserted = 0usize;
     let entries: Vec<Value> = if let Some(arr) = body.get("entries").and_then(|v| v.as_array()) {
         if !arr.is_empty() {
             arr.clone()
@@ -1604,7 +1627,585 @@ pub async fn vulnintel_sync(
     ))
 }
 
+// ==================== 漏洞情报后台真实同步 ====================
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn intel_sync_state_upsert(
+    state: &AppState,
+    source: &str,
+    ok: bool,
+    count: i64,
+    cursor: &str,
+    err: &str,
+) {
+    let now = now_string();
+    let exists = state
+        .db
+        .query_i64(
+            "SELECT COUNT(*) FROM biz_vuln_sync_state WHERE source = ?",
+            &[json!(source)],
+        )
+        .unwrap_or(0);
+    if exists > 0 {
+        let _ = state.db.execute(
+            "UPDATE biz_vuln_sync_state SET last_sync = ?, last_count = ?, last_error = ?, cursor = ?, ok = ?, total_synced = CASE WHEN ? > total_synced THEN ? ELSE total_synced END WHERE source = ?",
+            &[
+                json!(now),
+                json!(count),
+                json!(err),
+                json!(cursor),
+                json!(if ok { 1 } else { 0 }),
+                json!(count),
+                json!(count),
+                json!(source),
+            ],
+        );
+    } else {
+        let _ = state.db.insert(
+            "biz_vuln_sync_state",
+            &[
+                ("source", json!(source)),
+                ("last_sync", json!(now)),
+                ("last_url", json!("")),
+                ("last_count", json!(count)),
+                ("last_error", json!(err)),
+                ("cursor", json!(cursor)),
+                ("ok", json!(if ok { 1 } else { 0 })),
+                ("total_synced", json!(count)),
+            ],
+        );
+    }
+}
+
+/// 单条情报 upsert（按 cve 去重），返回是否写入成功。
+fn upsert_intel(state: &AppState, e: &Value) -> bool {
+    let cve = body_str(e, "cve");
+    if cve.is_empty() {
+        return false;
+    }
+    let existing = match state.db.query_one(
+        "SELECT intel_id AS id FROM biz_vuln_intel WHERE cve = ?",
+        &[json!(cve)],
+    ) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let cols = [
+        ("title", json!(body_str(e, "title"))),
+        (
+            "severity",
+            json!(if body_str(e, "severity").is_empty() {
+                "medium".to_string()
+            } else {
+                body_str(e, "severity")
+            }),
+        ),
+        ("source", json!(body_str(e, "source"))),
+        ("published", json!(body_str(e, "published"))),
+        ("summary", json!(body_str(e, "summary"))),
+        (
+            "poc_available",
+            json!(
+                e.get("pocAvailable")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            ),
+        ),
+        (
+            "epss",
+            json!(e.get("epss").and_then(|v| v.as_f64()).unwrap_or(0.0)),
+        ),
+        ("ghsa", json!(body_str(e, "ghsa"))),
+        ("poc_url", json!(body_str(e, "pocUrl"))),
+        (
+            "references_json",
+            json!(e.get("references").cloned().unwrap_or(json!([]))),
+        ),
+        ("nuclei_template", json!(body_str(e, "nucleiTemplate"))),
+        ("version_start", json!(body_str(e, "versionStart"))),
+        ("version_end", json!(body_str(e, "versionEnd"))),
+        ("cpe", json!(body_str(e, "cpe"))),
+        (
+            "cvss",
+            json!(e.get("cvss").and_then(|v| v.as_f64()).unwrap_or(0.0)),
+        ),
+    ];
+    if let Some(row) = existing {
+        state
+            .db
+            .update(
+                "biz_vuln_intel",
+                "intel_id",
+                row["id"].as_i64().unwrap_or(0),
+                &cols,
+            )
+            .is_ok()
+    } else {
+        let mut all: Vec<(&str, Value)> = vec![("cve", json!(cve))];
+        all.extend_from_slice(&cols);
+        all.push(("create_time", json!(now_string())));
+        state.db.insert("biz_vuln_intel", &all).is_ok()
+    }
+}
+
+fn build_intel_client(proxy: &str) -> Result<reqwest::Client, String> {
+    let mut b = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(120))
+        .user_agent("ruoyi-intel-sync/1.0");
+    if !proxy.trim().is_empty() {
+        if let Ok(p) = reqwest::Proxy::all(proxy.trim()) {
+            b = b.proxy(p);
+        }
+    }
+    b.build().map_err(|e| e.to_string())
+}
+
+/// 启动后台漏洞情报同步；若已在运行返回 false。
+pub fn start_vulnintel_sync(state: &AppState, source: String) -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    if state.vulnintel_running.swap(true, SeqCst) {
+        return false;
+    }
+    state.vulnintel_cancel.store(false, SeqCst);
+    state.vulnintel_started_at.store(unix_now(), SeqCst);
+    let st = state.clone();
+    tokio::spawn(async move {
+        run_vulnintel_sync(st, source).await;
+    });
+    true
+}
+
+/// 后台同步编排：KEV 全量 + NVD 分页（可续传）+ GHSA +（可选）EPSS。
+pub async fn run_vulnintel_sync(state: AppState, source: String) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let cfg = crate::routes::p1::intel_cfg(&state);
+    let max_minutes = cfg["max_runtime_minutes"]
+        .as_i64()
+        .unwrap_or(30)
+        .clamp(1, 240);
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_secs((max_minutes * 60) as u64);
+    let proxy = cfg["proxy"].as_str().unwrap_or("").to_string();
+    let backfill_days = cfg["backfill_days"].as_i64().unwrap_or(0);
+    let epss_enabled = cfg["epss_enabled"].as_bool().unwrap_or(false);
+    let api_key = state
+        .settings
+        .lock()
+        .get("biz.vulnintel.nvd_api_key")
+        .cloned()
+        .unwrap_or_default();
+    let gh_token = state
+        .settings
+        .lock()
+        .get("biz.vulnintel.github_token")
+        .cloned()
+        .unwrap_or_default();
+
+    let client = match build_intel_client(&proxy) {
+        Ok(c) => c,
+        Err(e) => {
+            state
+                .logs
+                .push("error", "vulnintel", &format!("同步客户端创建失败：{e}"));
+            state.vulnintel_running.store(false, SeqCst);
+            *state.vulnintel_phase.lock() = String::new();
+            return;
+        }
+    };
+    let sources: Vec<String> = match source.as_str() {
+        "nvd" | "kev" | "ghsa" | "nvd_fastlane" => vec![source.clone()],
+        "epss" => vec!["epss".to_string()],
+        _ => vec!["kev".to_string(), "nvd".to_string(), "ghsa".to_string()],
+    };
+    for src in &sources {
+        if state.vulnintel_cancel.load(SeqCst) {
+            break;
+        }
+        *state.vulnintel_phase.lock() = format!("同步 {src}");
+        let r: Result<(i64, String), String> = match src.as_str() {
+            "kev" => sync_kev(&state, &client).await,
+            "nvd" | "nvd_fastlane" => {
+                sync_nvd(&state, &client, &api_key, backfill_days, deadline).await
+            }
+            "ghsa" => sync_ghsa(&state, &client, &gh_token, deadline).await,
+            "epss" => sync_epss(&state, &client, deadline).await,
+            _ => Ok((0, String::new())),
+        };
+        match r {
+            Ok((count, cursor)) => {
+                intel_sync_state_upsert(&state, src, true, count, &cursor, "");
+                state
+                    .logs
+                    .push("info", "vulnintel", &format!("{src} 同步完成：{count} 条"));
+            }
+            Err(e) => {
+                intel_sync_state_upsert(&state, src, false, 0, "", &e);
+                state
+                    .logs
+                    .push("warn", "vulnintel", &format!("{src} 同步失败：{e}"));
+            }
+        }
+    }
+    if epss_enabled && !state.vulnintel_cancel.load(SeqCst) && !sources.iter().any(|s| s == "epss")
+    {
+        *state.vulnintel_phase.lock() = "导入 EPSS".to_string();
+        match sync_epss(&state, &client, deadline).await {
+            Ok((count, _)) => {
+                intel_sync_state_upsert(&state, "epss", true, count, "", "");
+                state.logs.push(
+                    "info",
+                    "vulnintel",
+                    &format!("EPSS 导入完成：更新 {count} 条"),
+                );
+            }
+            Err(e) => {
+                intel_sync_state_upsert(&state, "epss", false, 0, "", &e);
+                state
+                    .logs
+                    .push("warn", "vulnintel", &format!("EPSS 导入失败：{e}"));
+            }
+        }
+    }
+    state.vulnintel_running.store(false, SeqCst);
+    *state.vulnintel_phase.lock() = String::new();
+}
+
+async fn sync_kev(state: &AppState, client: &reqwest::Client) -> Result<(i64, String), String> {
+    use std::sync::atomic::Ordering::SeqCst;
+    let url = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json";
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("KEV 请求失败: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("KEV HTTP {}", resp.status()));
+    }
+    let v: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("KEV 解析失败: {e}"))?;
+    let arr = v
+        .get("vulnerabilities")
+        .and_then(|x| x.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut count = 0i64;
+    for item in &arr {
+        if state.vulnintel_cancel.load(SeqCst) {
+            break;
+        }
+        let e = json!({
+            "cve": item.get("cveID").and_then(|x| x.as_str()).unwrap_or(""),
+            "title": item.get("vulnerabilityName").and_then(|x| x.as_str()).unwrap_or(""),
+            "severity": "high",
+            "source": "CISA-KEV",
+            "published": item.get("dateAdded").and_then(|x| x.as_str()).unwrap_or(""),
+            "summary": item.get("shortDescription").and_then(|x| x.as_str()).unwrap_or(""),
+            "pocAvailable": true
+        });
+        if upsert_intel(state, &e) {
+            count += 1;
+        }
+    }
+    Ok((count, String::new()))
+}
+
+async fn sync_nvd(
+    state: &AppState,
+    client: &reqwest::Client,
+    api_key: &str,
+    backfill_days: i64,
+    deadline: std::time::Instant,
+) -> Result<(i64, String), String> {
+    use std::sync::atomic::Ordering::SeqCst;
+    let per_page = 2000i64;
+    // 续传：上次超时未完成时保存了 cursor（下一个 startIndex）。
+    let resume: i64 = state
+        .db
+        .query_json(
+            "SELECT cursor FROM biz_vuln_sync_state WHERE source = 'nvd'",
+            &[],
+        )
+        .ok()
+        .and_then(|v| {
+            v.first()
+                .and_then(|r| r["cursor"].as_str().map(|s| s.to_string()))
+        })
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+    let mut start = resume.max(0);
+    let mut total = 0i64;
+    let date_filter = if backfill_days > 0 {
+        let end = chrono::Utc::now();
+        let begin = end - chrono::Duration::days(backfill_days);
+        Some((
+            begin.format("%Y-%m-%dT%H:%M:%S.000Z").to_string(),
+            end.format("%Y-%m-%dT%H:%M:%S.000Z").to_string(),
+        ))
+    } else {
+        None
+    };
+    loop {
+        if state.vulnintel_cancel.load(SeqCst) || std::time::Instant::now() >= deadline {
+            break;
+        }
+        let mut url = format!(
+            "https://services.nvd.nist.gov/rest/json/cves/2.0?resultsPerPage={per_page}&startIndex={start}"
+        );
+        if let Some((b, e)) = &date_filter {
+            url.push_str(&format!("&pubStartDate={b}&pubEndDate={e}"));
+        }
+        let mut req = client.get(&url);
+        if !api_key.is_empty() {
+            req = req.header("apiKey", api_key);
+        }
+        let resp = req.send().await.map_err(|e| format!("NVD 请求失败: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("NVD HTTP {}", resp.status()));
+        }
+        let v: Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("NVD 解析失败: {e}"))?;
+        let tr = v.get("totalResults").and_then(|x| x.as_i64()).unwrap_or(0);
+        let arr = v
+            .get("vulnerabilities")
+            .and_then(|x| x.as_array())
+            .cloned()
+            .unwrap_or_default();
+        if arr.is_empty() {
+            start = 0;
+            break;
+        }
+        for item in &arr {
+            if state.vulnintel_cancel.load(SeqCst) {
+                break;
+            }
+            if let Some(cve) = item.get("cve") {
+                let id = cve.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                if id.is_empty() {
+                    continue;
+                }
+                let summary = cve
+                    .get("descriptions")
+                    .and_then(|d| d.as_array())
+                    .and_then(|a| {
+                        a.iter()
+                            .find(|x| x.get("lang").and_then(|l| l.as_str()) == Some("en"))
+                    })
+                    .and_then(|x| x.get("value").and_then(|s| s.as_str()))
+                    .unwrap_or("")
+                    .to_string();
+                let severity = cve
+                    .pointer("/metrics/cvssMetricV31/0/cvssData/baseSeverity")
+                    .or_else(|| cve.pointer("/metrics/cvssMetricV2/0/baseSeverity"))
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("medium")
+                    .to_lowercase();
+                let cvss = cve
+                    .pointer("/metrics/cvssMetricV31/0/cvssData/baseScore")
+                    .and_then(|v| v.as_f64())
+                    .or_else(|| {
+                        cve.pointer("/metrics/cvssMetricV2/0/cvssData/baseScore")
+                            .and_then(|v| v.as_f64())
+                    })
+                    .unwrap_or(0.0);
+                let published = cve
+                    .get("published")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("")
+                    .chars()
+                    .take(10)
+                    .collect::<String>();
+                let e = json!({
+                    "cve": id,
+                    "title": summary.chars().take(80).collect::<String>(),
+                    "severity": severity,
+                    "source": "NVD",
+                    "published": published,
+                    "summary": summary,
+                    "pocAvailable": false,
+                    "cvss": cvss
+                });
+                if upsert_intel(state, &e) {
+                    total += 1;
+                }
+            }
+        }
+        start += per_page;
+        if start >= tr {
+            start = 0;
+            break;
+        }
+        // NVD 限速：无 key 5 次/30s（每页间隔 6s）；有 key 50 次/30s。
+        let wait = if api_key.is_empty() { 6 } else { 1 };
+        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+    }
+    let cursor = if start > 0 {
+        start.to_string()
+    } else {
+        String::new()
+    };
+    Ok((total, cursor))
+}
+
+async fn sync_ghsa(
+    state: &AppState,
+    client: &reqwest::Client,
+    token: &str,
+    deadline: std::time::Instant,
+) -> Result<(i64, String), String> {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut page = 1i64;
+    let mut total = 0i64;
+    let mut cursor = String::new();
+    loop {
+        if state.vulnintel_cancel.load(SeqCst) || std::time::Instant::now() >= deadline {
+            break;
+        }
+        let url = format!("https://api.github.com/advisories?per_page=100&page={page}");
+        let mut req = client
+            .get(&url)
+            .header("Accept", "application/vnd.github+json");
+        if !token.is_empty() {
+            req = req.header("Authorization", format!("Bearer {token}"));
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("GHSA 请求失败: {e}"))?;
+        let code = resp.status().as_u16();
+        if code == 403 || code == 429 {
+            // 触发限速：保留 cursor，下次续传。
+            break;
+        }
+        if !resp.status().is_success() {
+            return Err(format!("GHSA HTTP {code}"));
+        }
+        let arr: Vec<Value> = resp
+            .json()
+            .await
+            .map_err(|e| format!("GHSA 解析失败: {e}"))?;
+        if arr.is_empty() {
+            cursor.clear();
+            break;
+        }
+        for item in &arr {
+            if state.vulnintel_cancel.load(SeqCst) {
+                break;
+            }
+            let ghsa_id = item.get("ghsa_id").and_then(|x| x.as_str()).unwrap_or("");
+            let cve_id = item.get("cve_id").and_then(|x| x.as_str()).unwrap_or("");
+            let id = if !cve_id.is_empty() { cve_id } else { ghsa_id };
+            if id.is_empty() {
+                continue;
+            }
+            let e = json!({
+                "cve": id,
+                "title": item.get("summary").and_then(|x| x.as_str()).unwrap_or(""),
+                "severity": item.get("severity").and_then(|x| x.as_str()).unwrap_or("medium").to_lowercase(),
+                "source": "GHSA",
+                "published": item.get("published_at").and_then(|x| x.as_str()).unwrap_or("").chars().take(10).collect::<String>(),
+                "summary": item.get("description").and_then(|x| x.as_str()).unwrap_or(""),
+                "ghsa": ghsa_id,
+                "pocAvailable": false
+            });
+            if upsert_intel(state, &e) {
+                total += 1;
+            }
+        }
+        page += 1;
+        cursor = page.to_string();
+        if arr.len() < 100 {
+            cursor.clear();
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    Ok((total, cursor))
+}
+
+async fn sync_epss(
+    state: &AppState,
+    client: &reqwest::Client,
+    deadline: std::time::Instant,
+) -> Result<(i64, String), String> {
+    use std::io::Read;
+    use std::sync::atomic::Ordering::SeqCst;
+    let url = "https://epss.empiricalsecurity.com/epss_scores-current.csv.gz";
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("EPSS 请求失败: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("EPSS HTTP {}", resp.status()));
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("EPSS 读取失败: {e}"))?;
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(&bytes[..])
+        .read_to_string(&mut text)
+        .map_err(|e| format!("EPSS 解压失败: {e}"))?;
+    let mut updated = 0i64;
+    for line in text.lines() {
+        if state.vulnintel_cancel.load(SeqCst) || std::time::Instant::now() >= deadline {
+            break;
+        }
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with("cve,") {
+            continue;
+        }
+        let parts: Vec<&str> = line.split(',').collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        let cve = parts[0].trim().trim_matches('"');
+        let score: f64 = match parts[1].trim().trim_matches('"').parse() {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        if cve.is_empty() {
+            continue;
+        }
+        let n = state
+            .db
+            .execute(
+                "UPDATE biz_vuln_intel SET epss = ? WHERE cve = ?",
+                &[json!(score), json!(cve)],
+            )
+            .unwrap_or(0);
+        if n > 0 {
+            updated += 1;
+        }
+    }
+    Ok((updated, String::new()))
+}
+
 // ==================== 知识库 ====================
+
+/// 把知识库行里的 JSON 数组字符串列还原为数组，便于前端直接消费。
+fn knowledge_parse_row(mut row: Value) -> Value {
+    if let Some(obj) = row.as_object_mut() {
+        for col in ["commands", "vulnClasses", "platforms", "products", "cveIds"] {
+            if let Some(Value::String(s)) = obj.get(col).cloned() {
+                if let Ok(v) = serde_json::from_str::<Value>(&s) {
+                    obj.insert(col.to_string(), v);
+                }
+            }
+        }
+    }
+    row
+}
 
 pub async fn knowledge_list(
     State(state): State<AppState>,
@@ -1612,6 +2213,7 @@ pub async fn knowledge_list(
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResp {
     require(&user, "business:task:query")?;
+    let started = std::time::Instant::now();
     let mut where_sql = String::from("1=1");
     let mut params: Vec<Value> = vec![];
     if let Some(t) = q.get("taskId").and_then(|v| v.parse::<i64>().ok()) {
@@ -1621,29 +2223,140 @@ pub async fn knowledge_list(
     let kw = q.get("keyword").or_else(|| q.get("q"));
     if let Some(k) = kw {
         if !k.trim().is_empty() {
-            where_sql.push_str(" AND (title LIKE ? OR content LIKE ? OR tags LIKE ?)");
-            for _ in 0..3 {
+            where_sql.push_str(
+                " AND (title LIKE ? OR description LIKE ? OR content LIKE ? OR tags LIKE ?)",
+            );
+            for _ in 0..4 {
                 params.push(json!(format!("%{}%", k.trim())));
             }
         }
     }
+    for key in ["status", "layer"] {
+        if let Some(v) = q.get(key) {
+            if !v.trim().is_empty() && v != "all" {
+                where_sql.push_str(&format!(" AND {key} = ?"));
+                params.push(json!(v.trim()));
+            }
+        }
+    }
+    if let Some(v) = q.get("product") {
+        if !v.trim().is_empty() && v != "all" {
+            where_sql.push_str(" AND products LIKE ?");
+            params.push(json!(format!("%\"{}\"%", v.trim())));
+        }
+    }
+    if let Some(v) = q.get("vulnClass").or_else(|| q.get("vuln_class")) {
+        if !v.trim().is_empty() && v != "all" {
+            where_sql.push_str(" AND vuln_classes LIKE ?");
+            params.push(json!(format!("%\"{}\"%", v.trim())));
+        }
+    }
+    if let Some(v) = q.get("minQuality").and_then(|x| x.parse::<f64>().ok()) {
+        if v > 0.0 {
+            where_sql.push_str(" AND quality_score >= ?");
+            params.push(json!(v));
+        }
+    }
+    let paged = q.contains_key("page") || q.contains_key("pageSize") || q.contains_key("page_size");
+    let page = q
+        .get("page")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let page_size = q
+        .get("pageSize")
+        .or_else(|| q.get("page_size"))
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(if paged { 20 } else { 200 })
+        .clamp(1, 200);
+    let offset = (page - 1) * page_size;
+    let total = state
+        .db
+        .query_i64(
+            &format!("SELECT COUNT(*) FROM biz_knowledge WHERE {where_sql}"),
+            &params,
+        )
+        .unwrap_or(0);
     let sql = format!(
-        "SELECT knowledge_id AS knowledgeId, task_id AS taskId, title, content, tags, source, create_time AS createTime, update_time AS updateTime FROM biz_knowledge WHERE {where_sql} ORDER BY knowledge_id DESC LIMIT 200"
+        "SELECT knowledge_id AS knowledgeId, task_id AS taskId, title, description, content, commands, tags, layer, origin, status, confidence, quality_score AS qualityScore, uses, verified_at AS verifiedAt, vuln_classes AS vulnClasses, platforms, products, cve_ids AS cveIds, source, license, created_by AS createdBy, create_time AS createTime, update_time AS updateTime FROM biz_knowledge WHERE {where_sql} ORDER BY knowledge_id DESC LIMIT ? OFFSET ?"
     );
-    let rows = state.db.query_json(&sql, &params).map_err(db_err)?;
+    let mut p2 = params.clone();
+    p2.push(json!(page_size));
+    p2.push(json!(offset));
+    let rows: Vec<Value> = state
+        .db
+        .query_json(&sql, &p2)
+        .map_err(db_err)?
+        .into_iter()
+        .map(knowledge_parse_row)
+        .collect();
     if let Some(k) = kw {
         if !k.trim().is_empty() {
             let _ = state.db.insert(
                 "biz_kb_retrieval_log",
                 &[
                     ("query", json!(k.trim())),
-                    ("hits", json!(rows.len() as i64)),
+                    ("hits", json!(total)),
+                    ("actor", json!(user.user_name)),
+                    (
+                        "task_id",
+                        json!(
+                            q.get("taskId")
+                                .and_then(|v| v.parse::<i64>().ok())
+                                .unwrap_or(0)
+                        ),
+                    ),
+                    ("latency_ms", json!(started.elapsed().as_millis() as i64)),
                     ("create_time", json!(now_string())),
                 ],
             );
         }
     }
-    json_ok(RuoYi::ok_data(Value::Array(rows)))
+    if paged {
+        json_ok(RuoYi::ok_data(json!({
+            "rows": rows,
+            "total": total,
+            "page": page,
+            "pageSize": page_size
+        })))
+    } else {
+        // 兼容旧调用方（返回数组）：未传分页参数时保持原形状。
+        json_ok(RuoYi::ok_data(Value::Array(rows)))
+    }
+}
+
+/// 把请求体中的数组/字符串统一成 JSON 数组字符串（落库格式）。
+fn body_json_arr(body: &Value, key: &str) -> String {
+    match body.get(key) {
+        Some(Value::Array(a)) => Value::Array(a.clone()).to_string(),
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                "[]".to_string()
+            } else if t.starts_with('[') {
+                serde_json::from_str::<Value>(t)
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|_| json!([t]).to_string())
+            } else {
+                json!(
+                    t.split(',')
+                        .map(|x| x.trim())
+                        .filter(|x| !x.is_empty())
+                        .collect::<Vec<_>>()
+                )
+                .to_string()
+            }
+        }
+        _ => "[]".to_string(),
+    }
+}
+
+fn body_opt_str(body: &Value, key: &str, default: &str) -> String {
+    body.get(key)
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default.to_string())
 }
 
 pub async fn knowledge_add(
@@ -1670,8 +2383,36 @@ pub async fn knowledge_add(
                     },
                 ),
                 ("title", json!(title)),
+                ("description", json!(body_str(&body, "description"))),
                 ("content", json!(body_str(&body, "content"))),
+                ("commands", json!(body_json_arr(&body, "commands"))),
                 ("tags", json!(body_str(&body, "tags"))),
+                ("layer", json!(body_opt_str(&body, "layer", "general"))),
+                ("origin", json!(body_opt_str(&body, "origin", "manual"))),
+                ("status", json!(body_opt_str(&body, "status", "draft"))),
+                (
+                    "confidence",
+                    json!(body_opt_str(&body, "confidence", "observed")),
+                ),
+                (
+                    "quality_score",
+                    json!(
+                        body.get("qualityScore")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.0)
+                    ),
+                ),
+                (
+                    "uses",
+                    json!(body.get("uses").and_then(|v| v.as_i64()).unwrap_or(0)),
+                ),
+                ("verified_at", json!(body_str(&body, "verifiedAt"))),
+                ("vuln_classes", json!(body_json_arr(&body, "vulnClasses"))),
+                ("platforms", json!(body_json_arr(&body, "platforms"))),
+                ("products", json!(body_json_arr(&body, "products"))),
+                ("cve_ids", json!(body_json_arr(&body, "cveIds"))),
+                ("license", json!(body_str(&body, "license"))),
+                ("created_by", json!(user.user_name.clone())),
                 (
                     "source",
                     json!(if body_str(&body, "source").is_empty() {
@@ -1694,18 +2435,61 @@ pub async fn knowledge_edit(
     Json(body): Json<Value>,
 ) -> ApiResp {
     require(&user, "business:task:edit")?;
+    let mut cols: Vec<(&str, Value)> = vec![
+        ("title", json!(body_str(&body, "title"))),
+        ("description", json!(body_str(&body, "description"))),
+        ("content", json!(body_str(&body, "content"))),
+        ("tags", json!(body_str(&body, "tags"))),
+        ("update_time", json!(now_string())),
+    ];
+    // 可选字段：仅在请求体明确给出时更新，避免部分编辑清空原值。
+    if body.get("commands").is_some() {
+        cols.push(("commands", json!(body_json_arr(&body, "commands"))));
+    }
+    if body.get("layer").is_some() {
+        cols.push(("layer", json!(body_opt_str(&body, "layer", "general"))));
+    }
+    if body.get("status").is_some() {
+        cols.push(("status", json!(body_opt_str(&body, "status", "approved"))));
+    }
+    if body.get("confidence").is_some() {
+        cols.push((
+            "confidence",
+            json!(body_opt_str(&body, "confidence", "observed")),
+        ));
+    }
+    if body.get("qualityScore").is_some() {
+        cols.push((
+            "quality_score",
+            json!(
+                body.get("qualityScore")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0)
+            ),
+        ));
+    }
+    if body.get("vulnClasses").is_some() {
+        cols.push(("vuln_classes", json!(body_json_arr(&body, "vulnClasses"))));
+    }
+    if body.get("platforms").is_some() {
+        cols.push(("platforms", json!(body_json_arr(&body, "platforms"))));
+    }
+    if body.get("products").is_some() {
+        cols.push(("products", json!(body_json_arr(&body, "products"))));
+    }
+    if body.get("cveIds").is_some() {
+        cols.push(("cve_ids", json!(body_json_arr(&body, "cveIds"))));
+    }
+    if body.get("source").is_some() {
+        cols.push(("source", json!(body_str(&body, "source"))));
+    }
     state
         .db
         .update(
             "biz_knowledge",
             "knowledge_id",
             body_i64(&body, "knowledgeId"),
-            &[
-                ("title", json!(body_str(&body, "title"))),
-                ("content", json!(body_str(&body, "content"))),
-                ("tags", json!(body_str(&body, "tags"))),
-                ("update_time", json!(now_string())),
-            ],
+            &cols,
         )
         .map_err(db_err)?;
     json_ok(RuoYi::ok_msg("修改成功"))
@@ -1722,6 +2506,350 @@ pub async fn knowledge_delete(
         .delete_ids("biz_knowledge", "knowledge_id", &parse_ids(&ids))
         .map_err(db_err)?;
     json_ok(RuoYi::ok_msg("删除成功"))
+}
+
+// ==================== 资产同步（ScopeSentry MCP 数据源） ====================
+
+fn assetsync_row(state: &AppState) -> Option<Value> {
+    state
+        .db
+        .query_one(
+            "SELECT source_id AS sourceId, source, mcp_url AS mcpUrl, api_key AS apiKey, enabled, last_test_at AS lastTestAt, last_test_ok AS lastTestOk, last_test_error AS lastTestError, last_sync_at AS lastSyncAt, last_sync_count AS lastSyncCount, last_sync_error AS lastSyncError FROM biz_asset_sync_source WHERE source = 'scopesentry'",
+            &[],
+        )
+        .ok()
+        .flatten()
+}
+
+pub async fn assetsync_status(
+    State(state): State<AppState>,
+    Extension(user): Extension<CurrentUser>,
+) -> ApiResp {
+    require(&user, "business:task:query")?;
+    let row = assetsync_row(&state);
+    let r = row.unwrap_or_else(|| json!({}));
+    let mcp_url = r["mcpUrl"].as_str().unwrap_or("").to_string();
+    let api_key_set = !r["apiKey"].as_str().unwrap_or("").is_empty();
+    let enabled = r["enabled"].as_i64().unwrap_or(0) != 0;
+    json_ok(RuoYi::ok_data(json!({
+        "source": "scopesentry",
+        "configured": !mcp_url.is_empty(),
+        "mcpUrl": mcp_url,
+        "apiKeySet": api_key_set,
+        "enabled": enabled,
+        "lastTestAt": r["lastTestAt"].as_str().unwrap_or(""),
+        "lastTestOk": r["lastTestOk"].as_i64().unwrap_or(0) != 0,
+        "lastTestError": r["lastTestError"].as_str().unwrap_or(""),
+        "lastSyncAt": r["lastSyncAt"].as_str().unwrap_or(""),
+        "lastSyncCount": r["lastSyncCount"].as_i64().unwrap_or(0),
+        "lastSyncError": r["lastSyncError"].as_str().unwrap_or("")
+    })))
+}
+
+pub async fn assetsync_config_put(
+    State(state): State<AppState>,
+    Extension(user): Extension<CurrentUser>,
+    Json(body): Json<Value>,
+) -> ApiResp {
+    require(&user, "business:task:edit")?;
+    let mcp_url = body_str(&body, "mcpUrl").trim().to_string();
+    let api_key_in = body_str(&body, "apiKey").trim().to_string();
+    let enabled = body
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(!mcp_url.is_empty());
+    let now = now_string();
+    if assetsync_row(&state).is_some() {
+        let _ = state.db.execute(
+            "UPDATE biz_asset_sync_source SET mcp_url = ?, enabled = ?, update_time = ? WHERE source = 'scopesentry'",
+            &[json!(mcp_url), json!(if enabled { 1 } else { 0 }), json!(now)],
+        );
+        if !api_key_in.is_empty() {
+            let _ = state.db.execute(
+                "UPDATE biz_asset_sync_source SET api_key = ? WHERE source = 'scopesentry'",
+                &[json!(api_key_in)],
+            );
+        }
+    } else {
+        let _ = state.db.insert(
+            "biz_asset_sync_source",
+            &[
+                ("source", json!("scopesentry")),
+                ("mcp_url", json!(mcp_url)),
+                ("api_key", json!(api_key_in)),
+                ("enabled", json!(if enabled { 1 } else { 0 })),
+                ("create_time", json!(now)),
+                ("update_time", json!(now)),
+            ],
+        );
+    }
+    json_ok(RuoYi::ok_msg("资产同步数据源已保存"))
+}
+
+/// 通用 MCP JSON-RPC 调用（支持 JSON 与 SSE 两种响应）。
+async fn mcp_rpc(
+    client: &reqwest::Client,
+    url: &str,
+    api_key: &str,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
+    let payload = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+    let mut req = client
+        .post(url)
+        .header("Accept", "application/json, text/event-stream")
+        .json(&payload);
+    if !api_key.is_empty() {
+        req = req.header("X-API-Key", api_key);
+    }
+    let resp = req.send().await.map_err(|e| format!("请求失败: {e}"))?;
+    let code = resp.status().as_u16();
+    let text = resp.text().await.unwrap_or_default();
+    if code >= 400 {
+        return Err(format!(
+            "HTTP {code}: {}",
+            text.chars().take(200).collect::<String>()
+        ));
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(&text) {
+        return Ok(v);
+    }
+    for line in text.lines() {
+        if let Some(rest) = line.trim().strip_prefix("data:") {
+            if let Ok(v) = serde_json::from_str::<Value>(rest.trim()) {
+                return Ok(v);
+            }
+        }
+    }
+    Err(format!(
+        "无法解析 MCP 响应: {}",
+        text.chars().take(120).collect::<String>()
+    ))
+}
+
+pub async fn assetsync_test(
+    State(state): State<AppState>,
+    Extension(user): Extension<CurrentUser>,
+) -> ApiResp {
+    require(&user, "business:task:edit")?;
+    let row = assetsync_row(&state);
+    let mcp_url = row
+        .as_ref()
+        .and_then(|r| r["mcpUrl"].as_str())
+        .unwrap_or("")
+        .to_string();
+    let api_key = row
+        .as_ref()
+        .and_then(|r| r["apiKey"].as_str())
+        .unwrap_or("")
+        .to_string();
+    if mcp_url.is_empty() {
+        return Err(ApiError::bad_request("请先填写并保存 ScopeSentry MCP 地址"));
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|e| ApiError::error(e.to_string()))?;
+    let started = std::time::Instant::now();
+    let now = now_string();
+    match mcp_rpc(&client, &mcp_url, &api_key, "tools/list", json!({})).await {
+        Ok(v) => {
+            let tools = v
+                .pointer("/result/tools")
+                .and_then(|x| x.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|t| {
+                            t.get("name")
+                                .and_then(|n| n.as_str())
+                                .map(|s| s.to_string())
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let _ = state.db.execute(
+                "UPDATE biz_asset_sync_source SET last_test_at = ?, last_test_ok = 1, last_test_error = '' WHERE source = 'scopesentry'",
+                &[json!(now)],
+            );
+            json_ok(RuoYi::ok_data(json!({
+                "ok": true,
+                "latencyMs": started.elapsed().as_millis() as i64,
+                "tools": tools,
+                "toolCount": tools.len()
+            })))
+        }
+        Err(e) => {
+            let _ = state.db.execute(
+                "UPDATE biz_asset_sync_source SET last_test_at = ?, last_test_ok = 0, last_test_error = ? WHERE source = 'scopesentry'",
+                &[json!(now), json!(e)],
+            );
+            json_ok(RuoYi::ok_data(json!({
+                "ok": false,
+                "error": e,
+                "latencyMs": started.elapsed().as_millis() as i64
+            })))
+        }
+    }
+}
+
+fn collect_assets_from_json(v: &Value, out: &mut Vec<(String, String, i64, String)>) {
+    if out.len() >= 2000 {
+        return;
+    }
+    match v {
+        Value::Array(a) => {
+            for x in a {
+                collect_assets_from_json(x, out);
+            }
+        }
+        Value::Object(o) => {
+            let host = o
+                .get("host")
+                .or_else(|| o.get("domain"))
+                .or_else(|| o.get("hostname"))
+                .or_else(|| o.get("url"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("");
+            let ip = o.get("ip").and_then(|x| x.as_str()).unwrap_or("");
+            if !host.is_empty() || !ip.is_empty() {
+                let port = o.get("port").and_then(|x| x.as_i64()).unwrap_or(0);
+                let service = o
+                    .get("service")
+                    .or_else(|| o.get("title"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                out.push((host.to_string(), ip.to_string(), port, service));
+            }
+            for (_, x) in o {
+                collect_assets_from_json(x, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub async fn assetsync_sync(
+    State(state): State<AppState>,
+    Extension(user): Extension<CurrentUser>,
+) -> ApiResp {
+    require(&user, "business:task:edit")?;
+    let row = assetsync_row(&state);
+    let mcp_url = row
+        .as_ref()
+        .and_then(|r| r["mcpUrl"].as_str())
+        .unwrap_or("")
+        .to_string();
+    let api_key = row
+        .as_ref()
+        .and_then(|r| r["apiKey"].as_str())
+        .unwrap_or("")
+        .to_string();
+    if mcp_url.is_empty() {
+        return Err(ApiError::bad_request(
+            "请先配置 ScopeSentry 数据源（MCP 地址）",
+        ));
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| ApiError::error(e.to_string()))?;
+    let now = now_string();
+    let listed = mcp_rpc(&client, &mcp_url, &api_key, "tools/list", json!({})).await;
+    let tools: Vec<Value> = match &listed {
+        Ok(v) => v
+            .pointer("/result/tools")
+            .and_then(|x| x.as_array())
+            .cloned()
+            .unwrap_or_default(),
+        Err(e) => {
+            let _ = state.db.execute(
+                "UPDATE biz_asset_sync_source SET last_sync_at = ?, last_sync_count = 0, last_sync_error = ? WHERE source = 'scopesentry'",
+                &[json!(now), json!(e)],
+            );
+            return json_ok(RuoYi::ok_data(json!({
+                "ok": false, "imported": 0, "error": e,
+                "message": "MCP 连接失败，未导入资产"
+            })));
+        }
+    };
+    let tool_names: Vec<String> = tools
+        .iter()
+        .filter_map(|t| {
+            t.get("name")
+                .and_then(|n| n.as_str())
+                .map(|s| s.to_string())
+        })
+        .collect();
+    // 找资产类工具（名字含 asset/host/domain/subdomain/ip）
+    let asset_tool = tool_names.iter().find(|n| {
+        let l = n.to_lowercase();
+        ["asset", "host", "domain", "subdomain", "ip"]
+            .iter()
+            .any(|k| l.contains(k))
+    });
+    let mut imported = 0i64;
+    let mut err = String::new();
+    if let Some(tool) = asset_tool {
+        match mcp_rpc(
+            &client,
+            &mcp_url,
+            &api_key,
+            "tools/call",
+            json!({ "name": tool, "arguments": {} }),
+        )
+        .await
+        {
+            Ok(v) => {
+                let mut items = Vec::new();
+                collect_assets_from_json(&v, &mut items);
+                for (host, ip, port, service) in items.iter().take(2000) {
+                    let exists = state
+                        .db
+                        .query_i64(
+                            "SELECT COUNT(*) FROM biz_asset WHERE host = ? AND port = ?",
+                            &[json!(host), json!(port)],
+                        )
+                        .unwrap_or(0);
+                    if exists > 0 {
+                        continue;
+                    }
+                    let _ = state.db.insert(
+                        "biz_asset",
+                        &[
+                            ("task_id", json!(0)),
+                            ("host", json!(host)),
+                            ("ip", json!(ip)),
+                            ("port", json!(port)),
+                            ("protocol", json!("http")),
+                            ("service", json!(service)),
+                            ("fingerprint", json!("")),
+                            ("source", json!("scopesentry")),
+                            ("status", json!("active")),
+                            ("in_scope", json!(1)),
+                            ("create_time", json!(now_string())),
+                            ("update_time", json!(now_string())),
+                        ],
+                    );
+                    imported += 1;
+                }
+            }
+            Err(e) => err = e,
+        }
+    } else {
+        err = "MCP 已连接，但未发现资产类工具".to_string();
+    }
+    let _ = state.db.execute(
+        "UPDATE biz_asset_sync_source SET last_sync_at = ?, last_sync_count = ?, last_sync_error = ? WHERE source = 'scopesentry'",
+        &[json!(now), json!(imported), json!(err)],
+    );
+    json_ok(RuoYi::ok_data(json!({
+        "ok": err.is_empty(),
+        "imported": imported,
+        "tools": tool_names,
+        "error": err,
+        "message": format!("资产同步完成：导入 {imported} 条")
+    })))
 }
 
 // ==================== 任务模板 / 归档 ====================
@@ -2778,20 +3906,34 @@ pub async fn knowledge_search(
             json!({ "query": "", "hits": 0, "rows": [] }),
         ));
     }
+    let started = std::time::Instant::now();
     let like = format!("%{query}%");
-    let rows = state
+    let rows: Vec<Value> = state
         .db
         .query_json(
-            "SELECT knowledge_id AS knowledgeId, task_id AS taskId, title, content, tags, source, create_time AS createTime, update_time AS updateTime, (CASE WHEN title ILIKE ? THEN 3 ELSE 0 END + CASE WHEN tags ILIKE ? THEN 2 ELSE 0 END + CASE WHEN content ILIKE ? THEN 1 ELSE 0 END + CASE WHEN to_tsvector('simple', COALESCE(title,'') || ' ' || COALESCE(content,'')) @@ plainto_tsquery('simple', ?) THEN 2 ELSE 0 END) AS score FROM biz_knowledge WHERE title ILIKE ? OR tags ILIKE ? OR content ILIKE ? OR to_tsvector('simple', COALESCE(title,'') || ' ' || COALESCE(content,'')) @@ plainto_tsquery('simple', ?) ORDER BY score DESC, knowledge_id DESC LIMIT ?",
-            &[json!(like), json!(like), json!(like), json!(query), json!(like), json!(like), json!(like), json!(query), json!(limit)],
+            "SELECT knowledge_id AS knowledgeId, task_id AS taskId, title, description, content, commands, tags, layer, status, confidence, quality_score AS qualityScore, uses, vuln_classes AS vulnClasses, platforms, products, source, create_time AS createTime, update_time AS updateTime, (CASE WHEN title ILIKE ? THEN 3 ELSE 0 END + CASE WHEN tags ILIKE ? THEN 2 ELSE 0 END + CASE WHEN description ILIKE ? OR content ILIKE ? THEN 1 ELSE 0 END + CASE WHEN to_tsvector('simple', COALESCE(title,'') || ' ' || COALESCE(content,'')) @@ plainto_tsquery('simple', ?) THEN 2 ELSE 0 END) AS score FROM biz_knowledge WHERE title ILIKE ? OR tags ILIKE ? OR description ILIKE ? OR content ILIKE ? OR to_tsvector('simple', COALESCE(title,'') || ' ' || COALESCE(content,'')) @@ plainto_tsquery('simple', ?) ORDER BY score DESC, knowledge_id DESC LIMIT ?",
+            &[json!(like), json!(like), json!(like), json!(like), json!(query), json!(like), json!(like), json!(like), json!(like), json!(query), json!(limit)],
         )
-        .map_err(db_err)?;
+        .map_err(db_err)?
+        .into_iter()
+        .map(knowledge_parse_row)
+        .collect();
     let hits = rows.len();
     let _ = state.db.insert(
         "biz_kb_retrieval_log",
         &[
             ("query", json!(query)),
             ("hits", json!(hits as i64)),
+            ("actor", json!(user.user_name)),
+            (
+                "task_id",
+                json!(
+                    q.get("taskId")
+                        .and_then(|v| v.parse::<i64>().ok())
+                        .unwrap_or(0)
+                ),
+            ),
+            ("latency_ms", json!(started.elapsed().as_millis() as i64)),
             ("create_time", json!(now_string())),
         ],
     );

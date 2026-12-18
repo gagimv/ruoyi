@@ -149,6 +149,7 @@ pub async fn tick(state: &AppState) {
     auto_retention(state);
     enrich_assets(state, 5).await;
     auto_intel_sync(state);
+    auto_vulnintel_sync(state);
     check_alerts(state);
 }
 
@@ -460,6 +461,77 @@ pub fn auto_intel_sync(state: &AppState) -> bool {
         &format!("内置情报定时同步：{} 条，新增 {added} 条", items.len()),
     );
     true
+}
+
+/// 漏洞情报定时真实同步（对齐原版：每 6 小时一轮，启动后尽快跑第一轮）。
+/// 仅当 `RUOYI_AUTO_INTEL_SYNC=true` 时启用（部署环境设置；测试环境默认关闭，避免真实外网请求）。
+pub fn auto_vulnintel_sync(state: &AppState) {
+    let auto = std::env::var("RUOYI_AUTO_INTEL_SYNC")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if !auto {
+        return;
+    }
+    // nuclei 模板：目录已克隆但尚未入库时自动索引一次（约 1 万+ 个 yaml）。
+    let nuclei_dir = state.config.data_dir.join("nuclei-templates");
+    if nuclei_dir.is_dir() {
+        let cnt = state
+            .db
+            .query_i64("SELECT COUNT(*) FROM biz_nuclei_template", &[])
+            .unwrap_or(0);
+        if cnt == 0 {
+            let n = crate::routes::p1::index_nuclei_dir(state, &nuclei_dir);
+            if n > 0 {
+                state
+                    .logs
+                    .push("info", "scheduler", &format!("nuclei 模板自动索引：{n} 个"));
+            }
+        }
+    }
+    let enabled = state
+        .settings
+        .lock()
+        .get("biz.vulnintel.enabled")
+        .map(|v| v != "false")
+        .unwrap_or(true);
+    if !enabled || state.vulnintel_running.load(Ordering::SeqCst) {
+        return;
+    }
+    // 失败后至少间隔 5 分钟再重试，避免每 tick 反复打外网。
+    let recent_any = (chrono::Local::now() - chrono::Duration::minutes(5))
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+    let any_recent = state
+        .db
+        .query_i64(
+            "SELECT COUNT(*) FROM biz_vuln_sync_state WHERE last_sync > ?",
+            &[json!(recent_any)],
+        )
+        .unwrap_or(0);
+    if any_recent > 0 {
+        return;
+    }
+    // 6 小时内有成功同步则跳过。
+    let cutoff_6h = (chrono::Local::now() - chrono::Duration::hours(6))
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+    let recent_ok = state
+        .db
+        .query_i64(
+            "SELECT COUNT(*) FROM biz_vuln_sync_state WHERE ok = 1 AND last_sync > ?",
+            &[json!(cutoff_6h)],
+        )
+        .unwrap_or(0);
+    if recent_ok > 0 {
+        return;
+    }
+    if crate::routes::platform2::start_vulnintel_sync(state, "all".to_string()) {
+        state.logs.push(
+            "info",
+            "scheduler",
+            "漏洞情报定时同步已启动（KEV 全量 / NVD 分页 / GHSA）",
+        );
+    }
 }
 
 #[allow(dead_code)]

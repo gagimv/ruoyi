@@ -5,7 +5,7 @@ use ruoyi_core::crypto::{hash_password, sha256_hex};
 use ruoyi_core::time::now_string;
 use ruoyi_domain::report::generate_report;
 use ruoyi_domain::{Finding, Goal, Task, fingerprint};
-use serde_json::json;
+use serde_json::{Value, json};
 
 pub fn seed_all(db: &Db) -> Result<(), StoreError> {
     seed_system(db)?;
@@ -73,6 +73,64 @@ fn seed_ext(db: &Db) -> Result<(), StoreError> {
                     ("summary", json!(it.summary)),
                     ("poc_available", json!(it.poc_available)),
                     ("create_time", json!(now_string())),
+                ],
+            )?;
+        }
+    }
+    // 内置知识包（151 条真实安全知识）幂等补种：仅当知识库为空时写入，不覆盖用户新增。
+    if db.count("biz_knowledge", "", &[])? == 0 {
+        for k in ruoyi_domain::builtin_knowledge() {
+            let s = |f: &str| k.get(f).and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let arr = |f: &str| -> String {
+                match k.get(f) {
+                    Some(Value::Array(a)) => Value::Array(a.clone()).to_string(),
+                    _ => "[]".to_string(),
+                }
+            };
+            let tags = k
+                .get("tags")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .unwrap_or_default();
+            db.insert(
+                "biz_knowledge",
+                &[
+                    ("title", json!(s("title"))),
+                    ("description", json!(s("description"))),
+                    ("content", json!(s("detail"))),
+                    ("commands", json!(arr("commands"))),
+                    ("tags", json!(tags)),
+                    ("layer", json!(s("layer"))),
+                    ("origin", json!(s("origin"))),
+                    ("status", json!(s("status"))),
+                    ("confidence", json!(s("confidence"))),
+                    ("source", json!(s("source"))),
+                    (
+                        "uses",
+                        json!(k.get("uses").and_then(|v| v.as_i64()).unwrap_or(0)),
+                    ),
+                    (
+                        "quality_score",
+                        json!(
+                            k.get("quality_score")
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(0.0)
+                        ),
+                    ),
+                    ("verified_at", json!(s("verified_at"))),
+                    ("vuln_classes", json!(arr("vuln_classes"))),
+                    ("platforms", json!(arr("platforms"))),
+                    ("products", json!(arr("products"))),
+                    ("cve_ids", json!(arr("cve_ids"))),
+                    ("license", json!(s("license"))),
+                    ("created_by", json!(s("created_by"))),
+                    ("create_time", json!(s("created_at"))),
+                    ("update_time", json!(s("updated_at"))),
                 ],
             )?;
         }

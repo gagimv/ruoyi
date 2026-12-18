@@ -937,6 +937,23 @@ pub fn build_router(state: AppState) -> Router {
             "/business/knowledge/search",
             get(routes::platform2::knowledge_search),
         )
+        // ---------- 资产同步（ScopeSentry 数据源）----------
+        .route(
+            "/business/assetsync/status",
+            get(routes::platform2::assetsync_status),
+        )
+        .route(
+            "/business/assetsync/config",
+            put(routes::platform2::assetsync_config_put),
+        )
+        .route(
+            "/business/assetsync/test",
+            post(routes::platform2::assetsync_test),
+        )
+        .route(
+            "/business/assetsync/sync",
+            post(routes::platform2::assetsync_sync),
+        )
         // ---------- 任务模板 / 归档 ----------
         .route(
             "/business/task-template/list",
