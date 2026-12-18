@@ -1,0 +1,613 @@
+//! 服务运行态：数据库、配置、验证码、登录会话、Agent 总线与运行期锁。
+
+use parking_lot::Mutex;
+use ruoyi_core::config::AppConfig;
+use ruoyi_harness::AgentBus;
+use ruoyi_store::db::{Db, StoreError, decode_model};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+use std::time::Instant;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub db: Arc<Db>,
+    pub config: Arc<AppConfig>,
+    pub captcha: Arc<CaptchaStore>,
+    pub tokens: Arc<TokenStore>,
+    pub bus: Arc<AgentBus>,
+    pub started_at: Instant,
+    pub started_time: String,
+    /// 正在运行的任务 ID 集合（防止同一任务并发运行）
+    pub running_tasks: Arc<Mutex<std::collections::HashSet<i64>>>,
+    /// 运行计数器（供缓存监控展示）
+    pub counters: Arc<Counters>,
+    /// 自主任务引擎注册表（后台 planner/worker 调度）
+    pub engine: Arc<EngineRegistry>,
+    /// LLM 多通道池运行态（轮询 / 熔断冷却）
+    pub llm_pool: Arc<LlmPoolState>,
+    /// MFA 二次验证挑战票据（短时有效）
+    pub mfa: Arc<MfaChallenges>,
+    /// MITM 记录代理运行态（CA、叶证书缓存、监听句柄）
+    pub mitm: Arc<MitmState>,
+    /// 回连 listener 注册表
+    pub listeners: Arc<ListenerRegistry>,
+    /// mihomo（Clash）子进程句柄
+    pub mihomo: Arc<MihomoProc>,
+    /// 遥测指标（请求计数/延迟/错误 + 可选 OTLP 导出）
+    pub telemetry: Arc<crate::telemetry::Metrics>,
+    /// Program Profile 限速（task_id -> 上次请求毫秒时间戳）
+    pub rate_limit: Arc<Mutex<HashMap<i64, i64>>>,
+    /// Program Profile 并发（task_id -> 当前在途请求数）
+    pub inflight: Arc<Mutex<HashMap<i64, usize>>>,
+    /// 实时日志环形缓冲（供 /business/logs/recent 与前端轮询）
+    pub logs: Arc<LogRing>,
+    /// MCP 启动健康检查是否已触发
+    pub mcp_health_started: Arc<AtomicBool>,
+    /// 宿主环境体检缓存（30 秒）
+    pub hostenv_cache: Arc<Mutex<Option<(Instant, serde_json::Value)>>>,
+    /// SSH 隧道子进程（egress_id -> 进程与元数据）
+    pub tunnels: Arc<Mutex<HashMap<i64, TunnelEntry>>>,
+    /// 对话流式输出停止标记（task_id -> cancel flag）
+    pub chat_jobs: Arc<Mutex<HashMap<i64, Arc<AtomicBool>>>>,
+    /// 运行期系统配置覆盖（sys_config 键值快照，设置页保存后即时更新）
+    pub settings: Arc<Mutex<HashMap<String, String>>>,
+    /// 漏洞情报同步取消标记
+    pub vulnintel_cancel: Arc<AtomicBool>,
+    /// 引擎并发队列（等待空闲槽位的任务 ID，FIFO）
+    pub engine_queue: Arc<Mutex<Vec<i64>>>,
+    /// 当前实例标识（任务租约 lease_owner，用于跨实例接棒恢复判定）
+    pub instance_id: String,
+    /// 后台调度循环是否已启动
+    pub scheduler_started: Arc<AtomicBool>,
+    /// 登录失败限速（key=user 或 ip:ip，value=最近失败时间戳列表）
+    pub login_rl: Arc<Mutex<HashMap<String, Vec<i64>>>>,
+    /// OIDC 登录 state → 过期时间戳
+    pub oidc_states: Arc<Mutex<HashMap<String, i64>>>,
+    /// OIDC discovery 缓存（过期时间戳, 文档）
+    pub oidc_disc: Arc<Mutex<Option<(i64, serde_json::Value)>>>,
+}
+
+pub struct TunnelEntry {
+    pub child: tokio::process::Child,
+    pub meta: serde_json::Value,
+}
+
+impl AppState {
+    /// 尝试占用一个任务级并发槽位；超过 `max_concurrent` 返回 false。
+    pub fn try_acquire_slot(&self, task_id: i64, max_concurrent: i64) -> bool {
+        if max_concurrent <= 0 {
+            return true;
+        }
+        let mut map = self.inflight.lock();
+        let cur = map.get(&task_id).copied().unwrap_or(0);
+        if cur as i64 >= max_concurrent {
+            return false;
+        }
+        map.insert(task_id, cur + 1);
+        true
+    }
+
+    pub fn release_slot(&self, task_id: i64) {
+        let mut map = self.inflight.lock();
+        if let Some(v) = map.get_mut(&task_id) {
+            if *v > 0 {
+                *v -= 1;
+            }
+        }
+    }
+
+    pub fn new(db: Db, config: AppConfig) -> Self {
+        let tier = ruoyi_babeltele::Tier::parse(&config.babeltele_tier)
+            .unwrap_or(ruoyi_babeltele::Tier::L2);
+        let otel_endpoint = config.otel_endpoint.clone();
+        let db = Arc::new(db);
+        let tokens = Arc::new(TokenStore::new(db.clone()));
+        let mut settings_map: HashMap<String, String> = HashMap::new();
+        if let Ok(rows) = db.query_json(
+            "SELECT config_key AS k, config_value AS v FROM sys_config",
+            &[],
+        ) {
+            for r in rows {
+                if let (Some(k), Some(v)) = (r["k"].as_str(), r["v"].as_str()) {
+                    settings_map.insert(k.to_string(), crate::secret::decrypt(&config, v));
+                }
+            }
+        }
+        Self {
+            db,
+            config: Arc::new(config),
+            captcha: Arc::new(CaptchaStore::default()),
+            tokens,
+            bus: Arc::new(AgentBus::new(tier)),
+            started_at: Instant::now(),
+            started_time: ruoyi_core::time::now_string(),
+            running_tasks: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            counters: Arc::new(Counters::default()),
+            engine: Arc::new(EngineRegistry::new()),
+            llm_pool: Arc::new(LlmPoolState::new()),
+            mfa: Arc::new(MfaChallenges::default()),
+            mitm: Arc::new(MitmState::new()),
+            listeners: Arc::new(ListenerRegistry::default()),
+            mihomo: Arc::new(MihomoProc::default()),
+            telemetry: Arc::new(crate::telemetry::Metrics::new(otel_endpoint)),
+            rate_limit: Arc::new(Mutex::new(HashMap::new())),
+            inflight: Arc::new(Mutex::new(HashMap::new())),
+            logs: Arc::new(LogRing::default()),
+            mcp_health_started: Arc::new(AtomicBool::new(false)),
+            hostenv_cache: Arc::new(Mutex::new(None)),
+            tunnels: Arc::new(Mutex::new(HashMap::new())),
+            chat_jobs: Arc::new(Mutex::new(HashMap::new())),
+            settings: Arc::new(Mutex::new(settings_map)),
+            vulnintel_cancel: Arc::new(AtomicBool::new(false)),
+            engine_queue: Arc::new(Mutex::new(Vec::new())),
+            instance_id: format!("inst-{}", uuid::Uuid::new_v4().simple()),
+            scheduler_started: Arc::new(AtomicBool::new(false)),
+            login_rl: Arc::new(Mutex::new(HashMap::new())),
+            oidc_states: Arc::new(Mutex::new(HashMap::new())),
+            oidc_disc: Arc::new(Mutex::new(None)),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Counters {
+    pub logins: AtomicU64,
+    pub requests: AtomicU64,
+    pub task_runs: AtomicU64,
+}
+
+/// 实时日志环形缓冲（最多 500 条）。
+#[derive(Default)]
+pub struct LogRing {
+    inner: Mutex<std::collections::VecDeque<serde_json::Value>>,
+    pending: Mutex<std::collections::VecDeque<serde_json::Value>>,
+    seq: AtomicU64,
+}
+
+impl LogRing {
+    pub fn push(&self, level: &str, target: &str, message: &str) {
+        let seq = self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let entry = serde_json::json!({
+            "seq": seq,
+            "level": level,
+            "target": target,
+            "message": message,
+            "time": ruoyi_core::time::now_string(),
+        });
+        {
+            let mut q = self.inner.lock();
+            q.push_back(entry.clone());
+            while q.len() > 500 {
+                q.pop_front();
+            }
+        }
+        let mut p = self.pending.lock();
+        p.push_back(entry);
+        while p.len() > 4000 {
+            p.pop_front();
+        }
+    }
+    /// 取出最多 `max` 条尚未落库的日志（供调度循环批量持久化）。
+    pub fn drain_pending(&self, max: usize) -> Vec<serde_json::Value> {
+        let mut p = self.pending.lock();
+        let n = p.len().min(max);
+        p.drain(..n).collect()
+    }
+    pub fn pending_len(&self) -> usize {
+        self.pending.lock().len()
+    }
+    pub fn list(&self, since: u64, limit: usize) -> Vec<serde_json::Value> {
+        let q = self.inner.lock();
+        let mut out: Vec<serde_json::Value> = q
+            .iter()
+            .filter(|v| v["seq"].as_u64().unwrap_or(0) > since)
+            .cloned()
+            .collect();
+        if out.len() > limit {
+            out = out.split_off(out.len() - limit);
+        }
+        out
+    }
+    pub fn last_seq(&self) -> u64 {
+        self.seq.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+// ==================== MITM 记录代理运行态 ====================
+
+pub struct RunningProxy {
+    pub addr: String,
+    pub stop: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+pub struct MitmState {
+    pub ca_pem: Mutex<Option<String>>,
+    pub ca_key_pem: Mutex<Option<String>>,
+    /// host -> (leaf_cert_pem, leaf_key_pem)
+    pub leaf_cache: Mutex<HashMap<String, (String, String)>>,
+    pub running: Mutex<Option<RunningProxy>>,
+}
+
+impl MitmState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+// ==================== 回连 listener 注册表 ====================
+
+#[derive(Clone)]
+pub struct ListenerHandle {
+    pub port: u16,
+    pub stop: Arc<AtomicBool>,
+    /// direct | manual | ssh
+    pub mode: String,
+    /// 解析后的回连地址（manual/ssh 模式由配置/跳板解析）
+    pub callback: String,
+}
+
+#[derive(Default)]
+pub struct ListenerRegistry {
+    inner: Mutex<HashMap<String, ListenerHandle>>,
+}
+
+impl ListenerRegistry {
+    pub fn insert(&self, name: &str, handle: ListenerHandle) {
+        self.inner.lock().insert(name.to_string(), handle);
+    }
+    pub fn get(&self, name: &str) -> Option<ListenerHandle> {
+        self.inner.lock().get(name).cloned()
+    }
+    pub fn remove(&self, name: &str) -> Option<ListenerHandle> {
+        self.inner.lock().remove(name)
+    }
+    pub fn list(&self) -> Vec<(String, ListenerHandle)> {
+        self.inner
+            .lock()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+}
+
+// ==================== mihomo 子进程 ====================
+
+#[derive(Default)]
+pub struct MihomoProc {
+    pub child: Mutex<Option<tokio::process::Child>>,
+}
+
+// ==================== 自主任务引擎注册表 ====================
+
+/// 单个任务的后台运行控制句柄。
+#[derive(Clone)]
+pub struct EngineHandle {
+    pub stop: Arc<AtomicBool>,
+    pub pause: Arc<AtomicBool>,
+    pub phase: Arc<Mutex<String>>,
+}
+
+#[derive(Default)]
+pub struct EngineRegistry {
+    inner: Mutex<HashMap<i64, EngineHandle>>,
+}
+
+impl EngineRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 尝试启动任务：若该任务已在运行则返回错误。
+    pub fn try_start(&self, task_id: i64) -> Result<EngineHandle, String> {
+        let mut map = self.inner.lock();
+        // 清理已结束（stop 被置位且不在运行）的句柄由引擎结束时 remove；这里直接判断存在性
+        if map.contains_key(&task_id) {
+            return Err("任务引擎已在运行中".into());
+        }
+        let handle = EngineHandle {
+            stop: Arc::new(AtomicBool::new(false)),
+            pause: Arc::new(AtomicBool::new(false)),
+            phase: Arc::new(Mutex::new("starting".into())),
+        };
+        map.insert(task_id, handle.clone());
+        Ok(handle)
+    }
+
+    pub fn get(&self, task_id: i64) -> Option<EngineHandle> {
+        self.inner.lock().get(&task_id).cloned()
+    }
+
+    pub fn remove(&self, task_id: i64) {
+        self.inner.lock().remove(&task_id);
+    }
+
+    pub fn running_count(&self) -> usize {
+        self.inner.lock().len()
+    }
+
+    pub fn running_ids(&self) -> Vec<i64> {
+        self.inner.lock().keys().copied().collect()
+    }
+
+    pub fn stop(&self, task_id: i64) -> bool {
+        if let Some(h) = self.inner.lock().get(&task_id) {
+            h.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            h.pause.store(false, std::sync::atomic::Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_pause(&self, task_id: i64, paused: bool) -> bool {
+        if let Some(h) = self.inner.lock().get(&task_id) {
+            h.pause.store(paused, std::sync::atomic::Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+// ==================== LLM 多通道池运行态 ====================
+
+#[derive(Default)]
+pub struct LlmPoolState {
+    pub rr: AtomicUsize,
+    /// profile_id -> (连续失败次数, 冷却截止时间戳)
+    pub fail: Mutex<HashMap<i64, (u32, i64)>>,
+}
+
+impl LlmPoolState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn next_start(&self, len: usize) -> usize {
+        if len == 0 {
+            0
+        } else {
+            self.rr.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % len
+        }
+    }
+    pub fn is_cooling(&self, profile_id: i64) -> bool {
+        let map = self.fail.lock();
+        map.get(&profile_id)
+            .map(|(_, until)| *until > ruoyi_core::time::now_ts())
+            .unwrap_or(false)
+    }
+    pub fn record_success(&self, profile_id: i64) {
+        self.fail.lock().remove(&profile_id);
+    }
+    /// 返回是否触发熔断冷却（连续失败 >= 3 次冷却 60 秒）。
+    pub fn record_failure(&self, profile_id: i64) -> bool {
+        let mut map = self.fail.lock();
+        let entry = map.entry(profile_id).or_insert((0, 0));
+        entry.0 += 1;
+        if entry.0 >= 3 {
+            entry.1 = ruoyi_core::time::now_ts() + 60;
+            entry.0 = 0;
+            return true;
+        }
+        false
+    }
+    pub fn reset(&self) {
+        self.fail.lock().clear();
+        self.rr.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+// ==================== MFA 挑战票据 ====================
+
+#[derive(Default)]
+pub struct MfaChallenges {
+    inner: Mutex<HashMap<String, (i64, i64)>>,
+}
+
+impl MfaChallenges {
+    pub fn issue(&self, user_id: i64) -> String {
+        let token = format!("mfa-{}", uuid::Uuid::new_v4().simple());
+        let expire = ruoyi_core::time::now_ts() + 300;
+        self.inner.lock().insert(token.clone(), (user_id, expire));
+        token
+    }
+    pub fn take(&self, token: &str) -> Option<i64> {
+        let now = ruoyi_core::time::now_ts();
+        let mut map = self.inner.lock();
+        map.retain(|_, (_, exp)| *exp > now);
+        map.remove(token).map(|(uid, _)| uid)
+    }
+}
+
+/// 图形验证码存储：uuid -> (code, expire_ts)。
+#[derive(Default)]
+pub struct CaptchaStore {
+    inner: Mutex<HashMap<String, (String, i64)>>,
+}
+
+impl CaptchaStore {
+    pub fn issue(&self, code: &str) -> String {
+        let uuid = uuid::Uuid::new_v4().simple().to_string();
+        let expire = ruoyi_core::time::now_ts() + 300;
+        self.inner
+            .lock()
+            .insert(uuid.clone(), (code.to_string(), expire));
+        uuid
+    }
+
+    pub fn verify(&self, uuid: &str, code: &str) -> bool {
+        let now = ruoyi_core::time::now_ts();
+        let mut map = self.inner.lock();
+        map.retain(|_, (_, exp)| *exp > now);
+        match map.remove(uuid.trim()) {
+            Some((expected, exp)) if exp > now => expected.eq_ignore_ascii_case(code.trim()),
+            _ => false,
+        }
+    }
+
+    pub fn keys(&self) -> Vec<String> {
+        let now = ruoyi_core::time::now_ts();
+        let mut map = self.inner.lock();
+        map.retain(|_, (_, exp)| *exp > now);
+        map.keys().cloned().collect()
+    }
+
+    pub fn value(&self, key: &str) -> Option<String> {
+        self.inner.lock().get(key).map(|(c, _)| c.clone())
+    }
+
+    pub fn clear(&self) {
+        self.inner.lock().clear();
+    }
+
+    pub fn remove(&self, key: &str) -> bool {
+        self.inner.lock().remove(key).is_some()
+    }
+}
+
+/// 登录会话信息（对应若依 `login_tokens:<tokenId>` 缓存）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionInfo {
+    pub token_id: String,
+    pub user_id: i64,
+    pub user_name: String,
+    pub nick_name: String,
+    pub dept_id: i64,
+    pub dept_name: String,
+    pub ipaddr: String,
+    pub login_location: String,
+    pub browser: String,
+    pub os: String,
+    pub login_time: String,
+    pub expire_at: i64,
+    #[serde(skip_serializing)]
+    pub token: String,
+}
+
+/// 登录会话存储：落 PostgreSQL `sys_session` 表，后端在 GitHub Actions 接棒/重启后
+/// 前端持有的 JWT 仍然有效（无需重新登录）。
+pub struct TokenStore {
+    db: Arc<Db>,
+}
+
+const SESSION_COLS: &str = "token_id AS tokenId, user_id AS userId, user_name AS userName, nick_name AS nickName, dept_id AS deptId, dept_name AS deptName, ipaddr, login_location AS loginLocation, browser, os, login_time AS loginTime, expire_at AS expireAt, token";
+
+impl TokenStore {
+    pub fn new(db: Arc<Db>) -> Self {
+        Self { db }
+    }
+
+    pub fn insert(&self, session: SessionInfo) -> Result<(), StoreError> {
+        // 同一 token_id 覆盖写入
+        let _ = self.db.delete_where(
+            "sys_session",
+            "token_id = ?",
+            &[serde_json::json!(session.token_id)],
+        );
+        self.db.insert(
+            "sys_session",
+            &[
+                ("token_id", serde_json::json!(session.token_id)),
+                ("user_id", serde_json::json!(session.user_id)),
+                ("user_name", serde_json::json!(session.user_name)),
+                ("nick_name", serde_json::json!(session.nick_name)),
+                ("dept_id", serde_json::json!(session.dept_id)),
+                ("dept_name", serde_json::json!(session.dept_name)),
+                ("ipaddr", serde_json::json!(session.ipaddr)),
+                ("login_location", serde_json::json!(session.login_location)),
+                ("browser", serde_json::json!(session.browser)),
+                ("os", serde_json::json!(session.os)),
+                ("login_time", serde_json::json!(session.login_time)),
+                ("expire_at", serde_json::json!(session.expire_at)),
+                ("token", serde_json::json!(session.token)),
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn decode(row: serde_json::Value) -> Option<SessionInfo> {
+        decode_model::<SessionInfo>(row, &[]).ok()
+    }
+
+    pub fn get(&self, token_id: &str) -> Option<SessionInfo> {
+        let now = ruoyi_core::time::now_ts();
+        let _ = self
+            .db
+            .delete_where("sys_session", "expire_at <= ?", &[serde_json::json!(now)]);
+        let row = self
+            .db
+            .query_one(
+                &format!(
+                    "SELECT {SESSION_COLS} FROM sys_session WHERE token_id = ? AND expire_at > ?"
+                ),
+                &[serde_json::json!(token_id), serde_json::json!(now)],
+            )
+            .ok()
+            .flatten()?;
+        Self::decode(row)
+    }
+
+    pub fn remove(&self, token_id: &str) -> Option<SessionInfo> {
+        let existing = self.get(token_id);
+        let _ = self.db.delete_where(
+            "sys_session",
+            "token_id = ?",
+            &[serde_json::json!(token_id)],
+        );
+        existing
+    }
+
+    pub fn remove_by_user(&self, user_id: i64) -> usize {
+        let n = self
+            .db
+            .query_i64(
+                "SELECT COUNT(*) FROM sys_session WHERE user_id = ?",
+                &[serde_json::json!(user_id)],
+            )
+            .unwrap_or(0) as usize;
+        let _ = self
+            .db
+            .delete_where("sys_session", "user_id = ?", &[serde_json::json!(user_id)]);
+        n
+    }
+
+    pub fn list(&self) -> Vec<SessionInfo> {
+        let now = ruoyi_core::time::now_ts();
+        let _ = self
+            .db
+            .delete_where("sys_session", "expire_at <= ?", &[serde_json::json!(now)]);
+        let rows = self
+            .db
+            .query_json(&format!("SELECT {SESSION_COLS} FROM sys_session WHERE expire_at > ? ORDER BY login_time DESC"), &[serde_json::json!(now)])
+            .unwrap_or_default();
+        rows.into_iter().filter_map(Self::decode).collect()
+    }
+
+    pub fn keys(&self) -> Vec<String> {
+        self.list().into_iter().map(|s| s.token_id).collect()
+    }
+
+    pub fn clean_expired(&self) -> usize {
+        let now = ruoyi_core::time::now_ts();
+        let n = self
+            .db
+            .query_i64(
+                "SELECT COUNT(*) FROM sys_session WHERE expire_at <= ?",
+                &[serde_json::json!(now)],
+            )
+            .unwrap_or(0) as usize;
+        let _ = self
+            .db
+            .delete_where("sys_session", "expire_at <= ?", &[serde_json::json!(now)]);
+        n
+    }
+
+    pub fn clear(&self) -> usize {
+        let n = self.db.count("sys_session", "", &[]).unwrap_or(0) as usize;
+        let _ = self.db.delete_where("sys_session", "1=1", &[]);
+        n
+    }
+}

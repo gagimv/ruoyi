@@ -1,0 +1,10 @@
+/target
+/target.truncated-old
+**/*.db
+**/*.db-wal
+**/*.db-shm
+/data
+/.e2e
+/.demo-work
+.env
+*.log

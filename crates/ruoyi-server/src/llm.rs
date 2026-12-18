@@ -1,0 +1,588 @@
+//! LLM 多通道池（对齐 Pojun `llmpool` / `llmquota` / `llmrec` / 角色路由 / 成本治理）：
+//! 角色路由 + 优先级轮询 + 失败重试 + 熔断冷却 + 配额 + 成本定价 + 原始请求/响应记录；Mock 通道离线可用。
+
+use crate::state::AppState;
+use crate::util::db_err;
+use ruoyi_core::response::ApiError;
+use ruoyi_core::time::now_string;
+use ruoyi_harness::{
+    MockProvider, ModelProvider, ModelRequest, ModelResponse, OpenAiCompatProvider,
+    TranscriptMessage,
+};
+use serde_json::{Value, json};
+
+#[derive(Debug, Clone)]
+pub struct PoolProfile {
+    pub profile_id: i64,
+    pub profile_name: String,
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub role: String,
+    pub is_default: bool,
+    pub priority: i64,
+    pub quota_limit: i64,
+    pub quota_used: i64,
+    pub retry_max: i64,
+    pub context_window: i64,
+}
+
+pub fn load_pool(state: &AppState) -> Result<Vec<PoolProfile>, ApiError> {
+    let rows = state
+        .db
+        .query_json(
+            "SELECT profile_id AS profileId, profile_name AS profileName, base_url AS baseUrl, api_key AS apiKey, model, role, is_default AS isDefault, priority, quota_limit AS quotaLimit, quota_used AS quotaUsed, retry_max AS retryMax, context_window AS contextWindow FROM biz_llm_profile WHERE status = '0' ORDER BY priority DESC, is_default DESC, profile_id ASC",
+            &[],
+        )
+        .map_err(db_err)?;
+    Ok(rows
+        .into_iter()
+        .map(|r| PoolProfile {
+            profile_id: r["profileId"].as_i64().unwrap_or(0),
+            profile_name: r["profileName"].as_str().unwrap_or("").to_string(),
+            base_url: r["baseUrl"].as_str().unwrap_or("").to_string(),
+            api_key: crate::secret::decrypt(&state.config, r["apiKey"].as_str().unwrap_or("")),
+            model: r["model"].as_str().unwrap_or("").to_string(),
+            role: r["role"].as_str().unwrap_or("").to_string(),
+            is_default: r["isDefault"].as_i64().unwrap_or(0) != 0,
+            priority: r["priority"].as_i64().unwrap_or(0),
+            quota_limit: r["quotaLimit"].as_i64().unwrap_or(0),
+            quota_used: r["quotaUsed"].as_i64().unwrap_or(0),
+            retry_max: r["retryMax"].as_i64().unwrap_or(2).clamp(0, 5),
+            context_window: r["contextWindow"].as_i64().unwrap_or(0),
+        })
+        .collect())
+}
+
+/// 是否存在真实（非 Mock）可用的 LLM 通道。
+pub fn has_real_llm(state: &AppState) -> bool {
+    load_pool(state)
+        .map(|ps| ps.iter().any(|p| !p.base_url.trim().is_empty()))
+        .unwrap_or(false)
+}
+
+/// 按模型定价表估算成本（USD）；未配置定价按 0 计。
+pub fn model_cost(
+    state: &AppState,
+    model: &str,
+    prompt_tokens: i64,
+    completion_tokens: i64,
+) -> f64 {
+    let row = state
+        .db
+        .query_one(
+            "SELECT input_per_m AS i, output_per_m AS o FROM biz_model_price WHERE model = ?",
+            &[json!(model)],
+        )
+        .ok()
+        .flatten();
+    let (input_per_m, output_per_m) = row
+        .map(|r| {
+            (
+                r["i"].as_f64().unwrap_or(0.0),
+                r["o"].as_f64().unwrap_or(0.0),
+            )
+        })
+        .unwrap_or((0.0, 0.0));
+    let cost = prompt_tokens.max(0) as f64 / 1_000_000.0 * input_per_m
+        + completion_tokens.max(0) as f64 / 1_000_000.0 * output_per_m;
+    (cost * 1_000_000.0).round() / 1_000_000.0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_call(
+    state: &AppState,
+    task_id: i64,
+    agent: &str,
+    role: &str,
+    p: &PoolProfile,
+    status: &str,
+    error: &str,
+    prompt_tokens: i64,
+    completion_tokens: i64,
+    total_tokens: i64,
+    latency_ms: i64,
+    request_json: &str,
+    response_json: &str,
+) {
+    let cost = if status == "success" {
+        model_cost(state, &p.model, prompt_tokens, completion_tokens)
+    } else {
+        0.0
+    };
+    let _ = state.db.insert(
+        "biz_llm_call",
+        &[
+            ("task_id", json!(task_id)),
+            ("agent", json!(agent)),
+            ("profile_id", json!(p.profile_id)),
+            ("profile_name", json!(p.profile_name)),
+            ("model", json!(p.model)),
+            ("status", json!(status)),
+            ("error", json!(error)),
+            ("prompt_tokens", json!(prompt_tokens)),
+            ("completion_tokens", json!(completion_tokens)),
+            ("total_tokens", json!(total_tokens)),
+            ("latency_ms", json!(latency_ms)),
+            ("cost_usd", json!(cost)),
+            ("role", json!(role)),
+            (
+                "request_json",
+                json!(crate::context::truncate_bytes(request_json, 4000)),
+            ),
+            (
+                "response_json",
+                json!(crate::context::truncate_bytes(response_json, 4000)),
+            ),
+            ("create_time", json!(now_string())),
+        ],
+    );
+}
+
+fn request_summary(req: &ModelRequest) -> String {
+    let msgs: Vec<String> = req
+        .messages
+        .iter()
+        .rev()
+        .take(6)
+        .rev()
+        .map(|m| {
+            format!(
+                "{}: {}",
+                m.role,
+                crate::context::truncate_bytes(&m.content, 600)
+            )
+        })
+        .collect();
+    json!({
+        "model": req.model,
+        "system": crate::context::truncate_bytes(&req.system, 800),
+        "messages": msgs,
+        "toolsCount": req.tools.len(),
+        "tools": req.tools.iter().filter_map(|t| t.pointer("/function/name").and_then(|v| v.as_str())).collect::<Vec<_>>()
+    })
+    .to_string()
+}
+
+fn response_summary(resp: &ModelResponse) -> String {
+    json!({
+        "content": crate::context::truncate_bytes(&resp.content, 1500),
+        "toolCalls": resp.tool_calls.iter().map(|c| json!({"name": c.name, "arguments": crate::context::truncate_bytes(&c.arguments.to_string(), 400)})).collect::<Vec<_>>(),
+        "usage": resp.usage,
+        "finishReason": resp.finish_reason
+    })
+    .to_string()
+}
+
+/// 按角色挑选候选通道：优先 role 匹配的通道，其次 role 为空的通用通道；都无匹配时回退全部。
+fn role_candidates(profiles: &[PoolProfile], agent: &str) -> Vec<PoolProfile> {
+    let base = agent.split('-').next().unwrap_or(agent).to_lowercase();
+    let exact: Vec<PoolProfile> = profiles
+        .iter()
+        .filter(|p| !p.role.is_empty() && p.role.eq_ignore_ascii_case(&base))
+        .cloned()
+        .collect();
+    if exact.is_empty() {
+        return profiles.to_vec();
+    }
+    let mut out = exact;
+    for p in profiles {
+        if p.role.is_empty() && !out.iter().any(|c| c.profile_id == p.profile_id) {
+            out.push(p.clone());
+        }
+    }
+    out
+}
+
+/// 每日 LLM 预算（USD，0=不限制），配置键 `biz.llm.daily_budget_usd`。
+pub fn daily_budget_usd(state: &AppState) -> f64 {
+    state
+        .settings
+        .lock()
+        .get("biz.llm.daily_budget_usd")
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(0.0)
+        .max(0.0)
+}
+
+/// 今日累计 LLM 成本（USD，按 biz_llm_call.cost_usd 汇总）。
+pub fn today_cost_usd(state: &AppState) -> f64 {
+    let today = ruoyi_core::time::today_string();
+    state
+        .db
+        .query_one(
+            "SELECT COALESCE(SUM(cost_usd),0) AS c FROM biz_llm_call WHERE create_time LIKE ?",
+            &[json!(format!("{today}%"))],
+        )
+        .ok()
+        .flatten()
+        .and_then(|r| r["c"].as_f64())
+        .unwrap_or(0.0)
+}
+
+/// 预算硬闸：配置了每日预算且今日已用尽时拒绝新的模型调用（429）。
+pub fn ensure_llm_budget(state: &AppState) -> Result<(), ApiError> {
+    let budget = daily_budget_usd(state);
+    if budget > 0.0 {
+        let spent = today_cost_usd(state);
+        if spent >= budget {
+            return Err(ApiError::new(
+                429,
+                format!(
+                    "LLM 每日预算已用尽（已用 ${spent:.4} / 预算 ${budget:.4}），请调整 biz.llm.daily_budget_usd 或明日再试"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 通过通道池调用模型：按角色路由 + 优先级/轮询顺序尝试，跳过冷却中或配额耗尽的通道。
+pub async fn complete_with_pool(
+    state: &AppState,
+    task_id: i64,
+    agent: &str,
+    req: ModelRequest,
+) -> Result<ModelResponse, ApiError> {
+    ensure_llm_budget(state)?;
+    let profiles = load_pool(state)?;
+    if profiles.is_empty() {
+        return Err(ApiError::error(
+            "未配置可用的 LLM 通道（请检查 biz_llm_profile）",
+        ));
+    }
+    let role = agent.split('-').next().unwrap_or(agent).to_lowercase();
+    let mut candidates = role_candidates(&profiles, agent);
+    // 任务级 LLM 绑定：任务指定了 profile 且可用时优先使用
+    let task_profile = state
+        .db
+        .query_i64(
+            "SELECT llm_profile_id FROM biz_task WHERE task_id = ?",
+            &[json!(task_id)],
+        )
+        .unwrap_or(0);
+    if task_profile > 0 {
+        if let Some(p) = profiles.iter().find(|p| p.profile_id == task_profile) {
+            if !candidates.iter().any(|c| c.profile_id == p.profile_id) {
+                candidates.insert(0, p.clone());
+            } else {
+                let idx = candidates
+                    .iter()
+                    .position(|c| c.profile_id == p.profile_id)
+                    .unwrap_or(0);
+                let item = candidates.remove(idx);
+                candidates.insert(0, item);
+            }
+        }
+    }
+    let n = candidates.len();
+    let start = state.llm_pool.next_start(n);
+    let mut ordered = candidates;
+    ordered.rotate_left(start);
+    let req_json = request_summary(&req);
+    let mut last_err = String::from("所有 LLM 通道均不可用");
+    for p in ordered {
+        if state.llm_pool.is_cooling(p.profile_id) {
+            last_err = format!("通道「{}」熔断冷却中", p.profile_name);
+            continue;
+        }
+        if p.quota_limit > 0 && p.quota_used >= p.quota_limit {
+            last_err = format!(
+                "通道「{}」配额已用尽（{}/{}）",
+                p.profile_name, p.quota_used, p.quota_limit
+            );
+            continue;
+        }
+        if p.base_url.trim().is_empty() {
+            // Mock 通道：离线确定性模型
+            let provider = MockProvider::default_pentest_script().with_model(&p.model);
+            let started = std::time::Instant::now();
+            match provider.complete(req.clone()).await {
+                Ok(resp) => {
+                    let _ = state
+                        .db
+                        .execute("UPDATE biz_llm_profile SET quota_used = quota_used + 1 WHERE profile_id = ?", &[json!(p.profile_id)]);
+                    record_call(
+                        state,
+                        task_id,
+                        agent,
+                        &role,
+                        &p,
+                        "success",
+                        "",
+                        resp.usage.prompt_tokens as i64,
+                        resp.usage.completion_tokens as i64,
+                        resp.usage.total_tokens as i64,
+                        started.elapsed().as_millis() as i64,
+                        &req_json,
+                        &response_summary(&resp),
+                    );
+                    state.llm_pool.record_success(p.profile_id);
+                    return Ok(resp);
+                }
+                Err(e) => {
+                    last_err = format!("通道「{}」调用失败：{e}", p.profile_name);
+                    record_call(
+                        state,
+                        task_id,
+                        agent,
+                        &role,
+                        &p,
+                        "failed",
+                        &e,
+                        0,
+                        0,
+                        0,
+                        started.elapsed().as_millis() as i64,
+                        &req_json,
+                        "",
+                    );
+                    continue;
+                }
+            }
+        }
+        let provider = OpenAiCompatProvider::new(&p.base_url, &p.api_key, &p.model);
+        let attempts = p.retry_max.max(0) + 1;
+        let mut profile_failed = false;
+        for attempt in 0..attempts {
+            let started = std::time::Instant::now();
+            match provider.complete(req.clone()).await {
+                Ok(mut resp) => {
+                    // 拒答守卫：模型把授权内安全验证误判为高风险并直接拒答时，追加授权与产出说明重试（最多 2 次）
+                    let guard_on = state
+                        .settings
+                        .lock()
+                        .get("biz.llmguard.enabled")
+                        .map(|v| v != "false")
+                        .unwrap_or(true);
+                    if guard_on
+                        && resp.tool_calls.is_empty()
+                        && crate::llmguard::is_refusal(&resp.content)
+                    {
+                        let mut req2 = req.clone();
+                        for gi in 1..=2usize {
+                            req2.messages
+                                .push(TranscriptMessage::assistant(resp.content.clone(), vec![]));
+                            req2.messages.push(TranscriptMessage::user(
+                                crate::llmguard::hint(gi).to_string(),
+                            ));
+                            match provider.complete(req2.clone()).await {
+                                Ok(r2) => {
+                                    resp = r2;
+                                    if resp.tool_calls.is_empty()
+                                        && crate::llmguard::is_refusal(&resp.content)
+                                        && gi < 2
+                                    {
+                                        continue;
+                                    }
+                                    break;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        crate::engine::record_activity(
+                            state,
+                            task_id,
+                            "llmguard_retry",
+                            agent,
+                            &format!(
+                                "模型回复被判定为拒答，已追加授权说明重试（最终仍拒答={}）",
+                                crate::llmguard::is_refusal(&resp.content)
+                            ),
+                            json!({ "profile": p.profile_name, "role": role }),
+                        );
+                    }
+                    let _ = state
+                        .db
+                        .execute("UPDATE biz_llm_profile SET quota_used = quota_used + 1 WHERE profile_id = ?", &[json!(p.profile_id)]);
+                    record_call(
+                        state,
+                        task_id,
+                        agent,
+                        &role,
+                        &p,
+                        "success",
+                        "",
+                        resp.usage.prompt_tokens as i64,
+                        resp.usage.completion_tokens as i64,
+                        resp.usage.total_tokens as i64,
+                        started.elapsed().as_millis() as i64,
+                        &req_json,
+                        &response_summary(&resp),
+                    );
+                    state.llm_pool.record_success(p.profile_id);
+                    return Ok(resp);
+                }
+                Err(e) => {
+                    last_err = format!(
+                        "通道「{}」第 {} 次调用失败：{e}",
+                        p.profile_name,
+                        attempt + 1
+                    );
+                    record_call(
+                        state,
+                        task_id,
+                        agent,
+                        &role,
+                        &p,
+                        "failed",
+                        &e,
+                        0,
+                        0,
+                        0,
+                        started.elapsed().as_millis() as i64,
+                        &req_json,
+                        "",
+                    );
+                    if attempt + 1 >= attempts {
+                        profile_failed = true;
+                    }
+                }
+            }
+        }
+        if profile_failed {
+            let cooled = state.llm_pool.record_failure(p.profile_id);
+            let _ = state.db.execute(
+                "UPDATE biz_llm_profile SET fail_count = fail_count + 1 WHERE profile_id = ?",
+                &[json!(p.profile_id)],
+            );
+            if cooled {
+                last_err = format!("{last_err}；该通道连续失败已触发熔断冷却 60 秒");
+            }
+        }
+    }
+    Err(ApiError::error(format!("LLM 通道池全部失败：{last_err}")))
+}
+
+/// 通道池运行态 + 各通道状态（供 `/business/llm/pool/status`）。
+pub fn pool_status(state: &AppState) -> Result<Value, ApiError> {
+    let profiles = load_pool(state)?;
+    let now = ruoyi_core::time::now_ts();
+    let list: Vec<Value> = profiles
+        .iter()
+        .map(|p| {
+            let cooling = state.llm_pool.is_cooling(p.profile_id);
+            let quota_exhausted = p.quota_limit > 0 && p.quota_used >= p.quota_limit;
+            json!({
+                "profileId": p.profile_id,
+                "profileName": p.profile_name,
+                "model": p.model,
+                "role": p.role,
+                "mock": p.base_url.trim().is_empty(),
+                "priority": p.priority,
+                "isDefault": p.is_default,
+                "quotaLimit": p.quota_limit,
+                "quotaUsed": p.quota_used,
+                "quotaExhausted": quota_exhausted,
+                "cooling": cooling,
+                "retryMax": p.retry_max,
+                "contextWindow": p.context_window,
+                "available": !cooling && !quota_exhausted
+            })
+        })
+        .collect();
+    let calls = state
+        .db
+        .query_one(
+            "SELECT COUNT(*) AS calls, COALESCE(SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END),0)::BIGINT AS success, COALESCE(SUM(total_tokens),0)::BIGINT AS totalTokens, COALESCE(SUM(cost_usd),0) AS costUsd FROM biz_llm_call",
+            &[],
+        )
+        .map_err(db_err)?
+        .unwrap_or_else(|| json!({}));
+    let by_role = state
+        .db
+        .query_json("SELECT COALESCE(NULLIF(role,''),'general') AS role, COUNT(*)::BIGINT AS calls, COALESCE(SUM(total_tokens),0)::BIGINT AS tokens, COALESCE(SUM(cost_usd),0) AS costUsd FROM biz_llm_call GROUP BY COALESCE(NULLIF(role,''),'general') ORDER BY calls DESC", &[])
+        .unwrap_or_default();
+    Ok(json!({
+        "profiles": list,
+        "roundRobinCursor": state.llm_pool.rr.load(std::sync::atomic::Ordering::Relaxed),
+        "now": now,
+        "calls": calls,
+        "byRole": by_role,
+        "strategy": "角色路由（planner/worker/mainagent/judge/reporter）+ priority DESC + default DESC，轮询起点递增；单通道连续失败 3 次熔断 60 秒；支持配额、重试与按模型定价统计成本"
+    }))
+}
+
+/// 流式对话补全（供 `/business/llm/chat/stream` SSE）：优先真实通道流式转发增量，无真实通道时 Mock 分片输出。
+pub async fn chat_stream(
+    state: &AppState,
+    agent: &str,
+    req: ModelRequest,
+    tx: tokio::sync::mpsc::Sender<String>,
+) -> Result<ModelResponse, ApiError> {
+    ensure_llm_budget(state)?;
+    let profiles = load_pool(state)?;
+    let chosen = profiles.into_iter().find(|p| {
+        !state.llm_pool.is_cooling(p.profile_id)
+            && (p.quota_limit == 0 || p.quota_used < p.quota_limit)
+            && !p.base_url.trim().is_empty()
+    });
+    let started = std::time::Instant::now();
+    if let Some(p) = chosen {
+        let provider = OpenAiCompatProvider::new(&p.base_url, &p.api_key, &p.model);
+        let req_json = request_summary(&req);
+        match provider.complete_stream(req.clone(), tx.clone()).await {
+            Ok(resp) => {
+                let _ = state.db.execute(
+                    "UPDATE biz_llm_profile SET quota_used = quota_used + 1 WHERE profile_id = ?",
+                    &[json!(p.profile_id)],
+                );
+                record_call(
+                    state,
+                    0,
+                    agent,
+                    "chat",
+                    &p,
+                    "success",
+                    "",
+                    resp.usage.prompt_tokens as i64,
+                    resp.usage.completion_tokens as i64,
+                    resp.usage.total_tokens as i64,
+                    started.elapsed().as_millis() as i64,
+                    &req_json,
+                    &response_summary(&resp),
+                );
+                state.llm_pool.record_success(p.profile_id);
+                return Ok(resp);
+            }
+            Err(e) => {
+                record_call(
+                    state,
+                    0,
+                    agent,
+                    "chat",
+                    &p,
+                    "failed",
+                    &e,
+                    0,
+                    0,
+                    0,
+                    started.elapsed().as_millis() as i64,
+                    &req_json,
+                    "",
+                );
+                return Err(ApiError::error(format!("LLM 流式调用失败: {e}")));
+            }
+        }
+    }
+    // Mock 流式：确定性分片输出
+    let text = format!(
+        "（Mock 流式回复）已收到 {} 条消息。当前未配置真实 LLM 通道，展示分片流式输出；配置 biz_llm_profile 的 base_url/api_key 后将透传真实模型的 SSE 增量。",
+        req.messages.len()
+    );
+    let chars: Vec<char> = text.chars().collect();
+    for chunk in chars.chunks(18) {
+        let s: String = chunk.iter().collect();
+        if tx.send(s).await.is_err() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(12)).await;
+    }
+    let usage = ruoyi_harness::Usage::new(20 + req.messages.len() as u64 * 8, 40);
+    Ok(ModelResponse {
+        content: text,
+        tool_calls: vec![],
+        usage,
+        finish_reason: "stop".into(),
+    })
+}
