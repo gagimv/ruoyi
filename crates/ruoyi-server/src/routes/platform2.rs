@@ -1317,9 +1317,28 @@ pub async fn vulnintel_list(
             params.push(json!(s.trim()));
         }
     }
-    let sql = format!(
+    // 分页：未传 pageSize/page/limit 时保持旧行为（返回全部，兼容既有调用方）；
+    // 传入时下推 LIMIT/OFFSET，避免情报库被真实同步撑大后一次拉全量把浏览器拖死。
+    let page_size = q
+        .get("pageSize")
+        .or_else(|| q.get("page_size"))
+        .or_else(|| q.get("limit"))
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|v| *v > 0)
+        .map(|v| v.clamp(1, 500));
+    let page = q
+        .get("page")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let mut sql = format!(
         "SELECT intel_id AS intelId, cve, title, severity, source, published, summary, poc_available AS pocAvailable, epss, ghsa, poc_url AS pocUrl, nuclei_template AS nucleiTemplate, create_time AS createTime FROM biz_vuln_intel WHERE {where_sql} ORDER BY CASE severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4 WHEN 'medium' THEN 3 ELSE 2 END DESC, intel_id DESC"
     );
+    if let Some(ps) = page_size {
+        sql.push_str(" LIMIT ? OFFSET ?");
+        params.push(json!(ps));
+        params.push(json!((page - 1) * ps));
+    }
     let rows = state.db.query_json(&sql, &params).map_err(db_err)?;
     let rows: Vec<Value> = rows
         .into_iter()

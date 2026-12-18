@@ -207,7 +207,8 @@ views.intel = async (el) => {
     const cfg = s.config || {};
     const cnt = s.counts || {};
     const cov = (s.coverage && s.coverage.epss) || {};
-    const irows = intel.data || [];
+    // 只渲染最近 30 条（后端按 pageSize=30 分页；这里再兜底截断，防止旧版后端返回全量）。
+    const irows = (Array.isArray(intel.data) ? intel.data : []).slice(0, 30);
     const kbData = kb.data || {};
     const krows = kbData.rows || [];
     const ktotal = kbData.total != null ? kbData.total : krows.length;

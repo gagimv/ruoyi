@@ -1140,6 +1140,16 @@ async fn docx_finding_lifecycle_and_platform_modules() {
             .iter()
             .any(|i| i["cve"] == "CVE-2021-44228")
     );
+    // 分页下推：pageSize 限制返回条数（防止真实情报库很大时全量返回拖死前端）
+    let (_, intel_page) = call(
+        &app,
+        Method::GET,
+        "/business/vulnintel/list?page=1&pageSize=2",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(intel_page["data"].as_array().unwrap().len(), 2);
     let (_, sync) = call(&app, Method::POST, "/business/vulnintel/sync", Some(&token), Some(json!({"entries": [{"cve": "CVE-TEST-0001", "title": "测试情报", "severity": "high", "summary": "测试摘要", "pocAvailable": true}]}))).await;
     assert_eq!(sync["data"]["upserted"], 1);
     let (_, intel2) = call(

@@ -2434,7 +2434,7 @@ views.sync = async (el) => {
       '<p class="hint">ScopeSentry / FOFA 测绘：资产批量导入见「资产管理」；外部平台数据可通过资产同步或资产导入接口批量入库后参与指纹反查。</p>' +
       dataTable(
         ["CVE", "标题", "等级", "来源", "EPSS", "PoC"],
-        ma.data || [],
+        (Array.isArray(ma.data) ? ma.data : []).slice(0, 20),
         (i) =>
           '<tr><td class="mono">' + esc(i.cve) + "</td><td>" + esc(i.title) + "</td><td>" + sevBadge(i.severity) + "</td><td>" + esc(i.source) +
           "</td><td>" + ((i.epss ?? 0) > 0 ? Number(i.epss).toFixed(3) : "-") + "</td><td>" +
