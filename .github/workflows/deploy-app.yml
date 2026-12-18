@@ -152,7 +152,7 @@ jobs:
           TUNNEL_TOKEN: ${{ secrets.TUNNEL_TOKEN }}
         run: |
           set -euo pipefail
-          echo "::add-mask::${TUNNEL_TOKEN:-}"
+          [ -n "${TUNNEL_TOKEN:-}" ] && echo "::add-mask::${TUNNEL_TOKEN}"
           if [ -n "${TUNNEL_TOKEN:-}" ]; then
             echo "模式：固定 Tunnel（TUNNEL_TOKEN）"
             nohup cloudflared tunnel --no-autoupdate run --token "${TUNNEL_TOKEN}" \
@@ -179,11 +179,18 @@ jobs:
           done
           [ "${ok}" -eq 1 ] || { echo "::warning::tunnel 未在 120s 内报告就绪，继续服务"; }
           if [ -n "${url}" ]; then
-            echo "::add-mask::${url}"
             echo "PUBLIC_URL=${url}" >> "$GITHUB_ENV"
-            echo "## ruoyi 公网入口" >> "$GITHUB_STEP_SUMMARY"
-            echo "${url}" >> "$GITHUB_STEP_SUMMARY"
-            echo "✓ 公网入口：${url}"
+            # 临时公网域名不是凭据，就是要给人访问的入口，不做 mask（mask 会显示成 ***）。
+            echo "## ruoyi 公网入口（点击即可访问）" >> "$GITHUB_STEP_SUMMARY"
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "**${url}**" >> "$GITHUB_STEP_SUMMARY"
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "每次接棒轮会换一个新域名；如需固定域名，配置 TUNNEL_TOKEN secret。" >> "$GITHUB_STEP_SUMMARY"
+            echo ""
+            echo "=========================================================="
+            echo "  ✓ 公网入口：${url}"
+            echo "  在本次 run 页面的 Summary 面板也能看到（可点击）"
+            echo "=========================================================="
           elif [ -z "${TUNNEL_TOKEN:-}" ]; then
             echo "## ruoyi 公网入口" >> "$GITHUB_STEP_SUMMARY"
             echo "Quick Tunnel 域名见本次 run 日志（grep trycloudflare.com）。" >> "$GITHUB_STEP_SUMMARY"
@@ -243,7 +250,7 @@ jobs:
           TUNNEL_TOKEN: ${{ secrets.TUNNEL_TOKEN }}
         run: |
           set -uo pipefail
-          echo "::add-mask::${TUNNEL_TOKEN:-}"
+          [ -n "${TUNNEL_TOKEN:-}" ] && echo "::add-mask::${TUNNEL_TOKEN}"
           MY_ID=${GITHUB_RUN_ID}
           RETIRE_COUNT=0
 
