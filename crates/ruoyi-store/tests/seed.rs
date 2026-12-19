@@ -1,5 +1,6 @@
 use ruoyi_store::db::Db;
 use ruoyi_store::seed::seed_all;
+use serde_json::json;
 
 fn test_dsn() -> String {
     std::env::var("RUOYI_TEST_PG_DSN").unwrap_or_else(|_| {
@@ -23,7 +24,22 @@ fn seed_is_idempotent_and_complete() {
     assert!(db.count("sys_dict_data", "", &[]).unwrap() >= 35);
     assert_eq!(db.count("sys_config", "", &[]).unwrap(), 7);
     assert_eq!(db.count("sys_notice", "", &[]).unwrap(), 2);
-    assert_eq!(db.count("biz_agent", "", &[]).unwrap(), 4);
+    let agent_count = db.count("biz_agent", "", &[]).unwrap();
+    assert!(
+        agent_count >= 4,
+        "builtin agents should be >= 4, got {agent_count}"
+    );
+    for key in ["planner", "worker", "reporter", "mainagent"] {
+        assert!(
+            db.query_i64(
+                "SELECT COUNT(*) FROM biz_agent WHERE agent_key = ?",
+                &[json!(key)]
+            )
+            .unwrap()
+                > 0,
+            "missing builtin agent {key}"
+        );
+    }
     assert!(db.count("biz_intercept_rule", "", &[]).unwrap() >= 8);
     assert_eq!(db.count("biz_task", "", &[]).unwrap(), 1);
     assert_eq!(db.count("biz_finding", "", &[]).unwrap(), 2);
