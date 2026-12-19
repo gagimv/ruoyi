@@ -513,6 +513,33 @@ async fn system_crud_and_monitor_endpoints_work() {
     .await;
     assert!(lgin["total"].as_i64().unwrap() > 0);
 
+    // 系统监控响应脱敏：IP / 端口数字全部替换为 *
+    let no_digit = |v: &str| !v.chars().any(|c| c.is_ascii_digit());
+    for row in online["rows"].as_array().unwrap() {
+        let ip = row["ipaddr"].as_str().unwrap_or("");
+        assert!(no_digit(ip), "online ipaddr not masked: {row}");
+    }
+    for row in oper["rows"].as_array().unwrap() {
+        let ip = row["operIp"].as_str().unwrap_or("");
+        assert!(no_digit(ip), "operlog operIp not masked: {row}");
+    }
+    for row in lgin["rows"].as_array().unwrap() {
+        let ip = row["ipaddr"].as_str().unwrap_or("");
+        assert!(no_digit(ip), "logininfor ipaddr not masked: {row}");
+    }
+    let srv_text = srv.to_string();
+    for leaked in ["127.0.0.1", "0.0.0.0", "8080", "5432"] {
+        assert!(
+            !srv_text.contains(leaked),
+            "server response leaks {leaked}: {srv_text}"
+        );
+    }
+    let computer_ip = srv["sys"]["computerIp"].as_str().unwrap_or("");
+    assert!(no_digit(computer_ip), "computerIp not masked: {srv}");
+    let (_, cache) = call(&app, Method::GET, "/monitor/cache", Some(&token), None).await;
+    let tcp_port = cache["info"]["tcp_port"].to_string();
+    assert!(no_digit(&tcp_port), "cache tcp_port not masked: {cache}");
+
     // 代码生成：列出数据库表 -> 导入 -> 预览
     let (_, db_tables) = call(
         &app,

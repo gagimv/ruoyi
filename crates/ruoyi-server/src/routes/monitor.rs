@@ -9,12 +9,96 @@ use axum::http::Method;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
+use regex::Regex;
 use ruoyi_core::query::PageQuery;
 use ruoyi_core::response::{ApiError, RuoYi};
 use ruoyi_store::db::parse_ids;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::sync::OnceLock;
 use std::time::Instant;
+
+// ==================== 系统监控响应脱敏：IP / 端口一律以 * 代替 ====================
+
+fn mask_digits(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_ascii_digit() { '*' } else { c })
+        .collect()
+}
+
+/// 把文本中的 IPv4 / 域名+端口 / 凭据段脱敏：数字全部替换成 `*`。
+fn mask_ip_port_text(s: &str) -> String {
+    static RE_HOST_PORT: OnceLock<Regex> = OnceLock::new();
+    static RE_IPV4: OnceLock<Regex> = OnceLock::new();
+    static RE_CRED: OnceLock<Regex> = OnceLock::new();
+    let re_hp = RE_HOST_PORT.get_or_init(|| {
+        Regex::new(
+            r"(?:(?:\d{1,3}\.){3}\d{1,3}|(?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+|localhost):(\d{1,5})",
+        )
+        .unwrap()
+    });
+    let re_ip = RE_IPV4.get_or_init(|| Regex::new(r"\b\d{1,3}(?:\.\d{1,3}){3}\b").unwrap());
+    let re_cred = RE_CRED.get_or_init(|| Regex::new(r"://[^/\s@]+@").unwrap());
+    let out = re_hp
+        .replace_all(s, |caps: &regex::Captures| mask_digits(&caps[0]))
+        .to_string();
+    let out = re_ip
+        .replace_all(&out, |caps: &regex::Captures| mask_digits(&caps[0]))
+        .to_string();
+    re_cred.replace_all(&out, "://***@").to_string()
+}
+
+/// 递归脱敏系统监控响应：已知 IP/端口字段直接打码，其余字符串按模式扫描。
+fn sanitize_monitor_value(v: &mut Value, key: &str) {
+    match v {
+        Value::String(s) => {
+            if matches!(
+                key,
+                "ipaddr"
+                    | "operIp"
+                    | "computerIp"
+                    | "loginLocation"
+                    | "operLocation"
+                    | "ip"
+                    | "remoteAddr"
+                    | "remote_addr"
+            ) {
+                *s = mask_digits(s);
+            } else if matches!(key, "home" | "userDir" | "dirName" | "computerName") {
+                *s = "*".into();
+            } else if key.is_empty()
+                && (s.starts_with('/') || s.contains('\\') || s.as_bytes().get(1) == Some(&b':'))
+            {
+                *s = "*".into();
+            } else {
+                *s = mask_ip_port_text(s);
+            }
+        }
+        Value::Number(n) => {
+            if matches!(key, "tcp_port" | "tcpPort" | "port") {
+                let len = n.to_string().len().max(1);
+                *v = Value::String("*".repeat(len));
+            }
+        }
+        Value::Array(items) => {
+            for it in items.iter_mut() {
+                sanitize_monitor_value(it, "");
+            }
+        }
+        Value::Object(map) => {
+            for (k, val) in map.iter_mut() {
+                sanitize_monitor_value(val, k);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn sanitize_rows(rows: &mut [Value]) {
+    for r in rows.iter_mut() {
+        sanitize_monitor_value(r, "");
+    }
+}
 
 // ==================== 操作日志中间件 ====================
 pub async fn oper_log_middleware(
@@ -77,7 +161,7 @@ fn title_for(path: &str) -> &'static str {
         (Some("monitor"), Some("cache")) => "缓存监控",
         (Some("tool"), Some("gen")) => "代码生成",
         (Some("common"), _) => "文件管理",
-        (Some("business"), Some("task")) => "渗透任务",
+        (Some("business"), Some("task")) => "任务管理",
         (Some("business"), Some("goal")) => "任务目标",
         (Some("business"), Some("intent")) => "探索意图",
         (Some("business"), Some("asset")) => "资产管理",
@@ -114,7 +198,8 @@ pub async fn operlog_list(
 ) -> ApiResp {
     require(&user, "monitor:operlog:list")?;
     let page = PageQuery::from_map(&q);
-    let (rows, total) = state.db.list_oper_logs(&page).map_err(db_err)?;
+    let (mut rows, total) = state.db.list_oper_logs(&page).map_err(db_err)?;
+    sanitize_rows(&mut rows);
     json_ok(RuoYi::table(Value::Array(rows), total))
 }
 
@@ -156,8 +241,8 @@ pub async fn operlog_export(
                 r["title"].as_str().unwrap_or("").into(),
                 r["requestMethod"].as_str().unwrap_or("").into(),
                 r["operName"].as_str().unwrap_or("").into(),
-                r["operUrl"].as_str().unwrap_or("").into(),
-                r["operIp"].as_str().unwrap_or("").into(),
+                mask_ip_port_text(r["operUrl"].as_str().unwrap_or("")),
+                mask_digits(r["operIp"].as_str().unwrap_or("")),
                 r["status"].to_string(),
                 r["operTime"].as_str().unwrap_or("").into(),
             ]
@@ -187,7 +272,8 @@ pub async fn logininfor_list(
 ) -> ApiResp {
     require(&user, "monitor:logininfor:list")?;
     let page = PageQuery::from_map(&q);
-    let (rows, total) = state.db.list_login_infos(&page).map_err(db_err)?;
+    let (mut rows, total) = state.db.list_login_infos(&page).map_err(db_err)?;
+    sanitize_rows(&mut rows);
     json_ok(RuoYi::table(Value::Array(rows), total))
 }
 
@@ -227,7 +313,7 @@ pub async fn logininfor_export(
             vec![
                 r["infoId"].to_string(),
                 r["userName"].as_str().unwrap_or("").into(),
-                r["ipaddr"].as_str().unwrap_or("").into(),
+                mask_digits(r["ipaddr"].as_str().unwrap_or("")),
                 r["browser"].as_str().unwrap_or("").into(),
                 r["os"].as_str().unwrap_or("").into(),
                 r["status"].as_str().unwrap_or("").into(),
@@ -278,14 +364,23 @@ pub async fn online_list(
     require(&user, "monitor:online:list")?;
     let filter_name = q.get("userName").cloned().unwrap_or_default();
     let filter_ip = q.get("ipaddr").cloned().unwrap_or_default();
-    let rows: Vec<Value> = state
+    let mut rows: Vec<Value> = state
         .tokens
         .list()
         .into_iter()
         .filter(|s| filter_name.is_empty() || s.user_name.contains(&filter_name))
-        .filter(|s| filter_ip.is_empty() || s.ipaddr.contains(&filter_ip))
         .map(|s| serde_json::to_value(s).unwrap_or(Value::Null))
         .collect();
+    // 先脱敏再按脱敏后的 IP 过滤，避免用 ipaddr 查询参数做逐位探测还原真实 IP
+    sanitize_rows(&mut rows);
+    if !filter_ip.is_empty() {
+        rows.retain(|r| {
+            r["ipaddr"]
+                .as_str()
+                .map(|ip| ip.contains(&filter_ip))
+                .unwrap_or(false)
+        });
+    }
     let total = rows.len() as i64;
     json_ok(RuoYi::table(Value::Array(rows), total))
 }
@@ -458,7 +553,7 @@ pub async fn server_info(
         })
         .map(|(r, t)| (r.len(), t))
         .unwrap_or((0, 0));
-    let info = json!({
+    let mut info = json!({
         "cpu": { "cpuNum": cpus, "total": cpus * 100, "sys": 0, "used": 0, "wait": 0, "free": cpus * 100 },
         "mem": { "total": 0, "used": 0, "free": 0, "usage": 0.0 },
         "jvm": {
@@ -488,6 +583,7 @@ pub async fn server_info(
             "usage": 0.0
         }]
     });
+    sanitize_monitor_value(&mut info, "");
     json_ok(RuoYi::ok_extra(info))
 }
 
@@ -510,7 +606,7 @@ pub async fn cache_info(
     let dicts = state.db.count("sys_dict_type", "", &[]).unwrap_or(0);
     let captchas = state.captcha.keys().len() as i64;
     let babel = state.bus.stats();
-    let info = json!({
+    let mut info = json!({
         "info": {
             "redis_version": "ruoyi-inmemory/1.0",
             "redis_mode": "standalone(rust in-memory)",
@@ -532,6 +628,7 @@ pub async fn cache_info(
             "used_memory_human": format!("{} keys", sessions + configs + dicts + captchas)
         }
     });
+    sanitize_monitor_value(&mut info, "");
     json_ok(RuoYi::ok_extra(info))
 }
 
