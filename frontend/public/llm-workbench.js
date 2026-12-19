@@ -63,6 +63,9 @@ export function registerLlmViews(ctx) {
       apiKey: "",
       keyHint: profile?.apiKeyHint || "",
       presetIdStore: profile?.presetId || "",
+      userAgent: profile?.userAgent || "",
+      sessionHeaderKey: profile?.sessionHeaderKey || "",
+      stripHistoryThinking: !!profile?.stripHistoryThinking,
       maxTokens: String(profile?.maxTokens ?? 0),
       maxTokensField: profile?.maxTokensField || "",
       thinkingType: profile?.thinkingType || "",
@@ -77,13 +80,16 @@ export function registerLlmViews(ctx) {
       saveAndActivate: true,
       models: [],
       modelsSource: "",
+      modelError: "",
+      loadingModels: false,
       testing: false,
       probeResult: null,
       urlHint: null,
     };
     const activePreset = () => presets.find((p) => p.id === f.presetId);
-    // 统一重绘：重绘内容后自动重新绑定卡片/chips/搜索/Key 显隐
-    const refresh = () => { humanUI.rerender(); rebind(); };
+    // 统一重绘：先同步 DOM 值，避免异步回调（URL 失焦归一 / 拉取模型 / 元数据推断）
+    // 重绘时把用户刚输入的内容清空
+    const refresh = () => { syncFromDom(); humanUI.rerender(); rebind(); };
 
     function pickPreset(p) {
       f.presetId = p.id;
@@ -96,29 +102,57 @@ export function registerLlmViews(ctx) {
       f.thinkingType = p.thinking_type || "";
       f.reasoningEffort = p.reasoning_effort || "";
       if (!f.name.trim() || presets.some((x) => x.name === f.name.trim())) f.name = p.name;
-      f.models = (p.models || []).map((m) => m.id);
-      f.modelsSource = "preset";
+      f.userAgent = p.user_agent || "";
+      f.sessionHeaderKey = p.session_header_key || "";
+      f.stripHistoryThinking = !!p.strip_history_thinking;
+      if (p.context_window_k) f.contextWindow = String(p.context_window_k);
+      // 与 Pojun 一致：换厂商后清空旧列表，由「拉取模型」在线拉取 / 失败回退预置
+      f.models = [];
+      f.modelsSource = "";
+      f.modelError = "";
       f.urlHint = null;
       refresh();
     }
 
     async function loadModels() {
+      if (f.loadingModels) return;
       if (!f.baseUrl.trim() && !f.presetIdStore) { toast("先选厂商或填写 Base URL", "err"); return; }
+      f.loadingModels = true;
+      f.modelError = "";
+      refresh();
       try {
         const r = await api("/business/llm/models", {
           method: "POST",
-          body: { format: f.format, baseUrl: f.baseUrl, apiKey: f.apiKey, presetId: f.presetIdStore },
+          body: {
+            format: f.format,
+            baseUrl: f.baseUrl,
+            apiKey: f.apiKey,
+            presetId: f.presetIdStore,
+            proxy: f.proxy,
+            userAgent: f.userAgent,
+            profileId: isNew ? 0 : (profile?.profileId || 0),
+          },
         });
         const d = r.data || {};
         if (d.models && d.models.length) {
           f.models = d.models;
           f.modelsSource = d.source || "fetched";
-          toast(d.source === "preset" ? "已显示厂商预置模型" : `已加载 ${d.models.length} 个模型`);
-          refresh();
+          if (d.source === "preset") {
+            f.modelError = d.note || "在线拉取失败，已显示厂商预置模型";
+            toast(d.note || "已显示厂商预置模型", "warn");
+          } else {
+            toast(`已加载 ${d.models.length} 个模型`);
+          }
         } else {
-          toast(d.error || "未获取到模型，可直接手填", "err");
+          f.modelError = d.error || "未获取到模型，可直接手填";
+          toast("加载模型失败：" + f.modelError, "err");
         }
-      } catch (e) { toast("加载模型失败：" + e.message, "err"); }
+      } catch (e) {
+        f.modelError = e.message;
+        toast("加载模型失败：" + e.message, "err");
+      }
+      f.loadingModels = false;
+      refresh();
     }
 
     async function inferMeta(model) {
@@ -155,7 +189,12 @@ export function registerLlmViews(ctx) {
       try {
         const r = await api("/business/llm/probe", {
           method: "POST",
-          body: { format: f.format, baseUrl: f.baseUrl, apiKey: f.apiKey, model: f.model },
+          body: {
+            format: f.format, baseUrl: f.baseUrl, apiKey: f.apiKey, model: f.model,
+            proxy: f.proxy, userAgent: f.userAgent,
+            sessionHeaderKey: f.sessionHeaderKey, stripHistoryThinking: f.stripHistoryThinking,
+            profileId: isNew ? 0 : (profile?.profileId || 0),
+          },
         });
         f.probeResult = r.data || null;
         if (f.probeResult?.ok && f.probeResult.suggestion) {
@@ -187,9 +226,9 @@ export function registerLlmViews(ctx) {
         maxTokensField: f.maxTokensField,
         thinkingType: f.thinkingType,
         reasoningEffort: f.reasoningEffort,
-        sessionHeaderKey: "",
-        userAgent: "",
-        stripHistoryThinking: false,
+        sessionHeaderKey: f.sessionHeaderKey,
+        userAgent: f.userAgent,
+        stripHistoryThinking: f.stripHistoryThinking,
         visionMode: f.visionMode,
         vision: f.vision,
         visionSource: f.visionSource,
@@ -263,12 +302,13 @@ export function registerLlmViews(ctx) {
           ' <button type="button" class="btn btn-sm" data-hu="gostep1" style="margin-left:8px">更换</button>' +
           (ap.auth_note ? '<div class="hu-hint" style="margin-top:4px">' + esc(ap.auth_note) + "</div>" : "") + "</div>" : "") +
         field("名称", '<input class="hu-input" id="f-name" placeholder="例如：OpenAI 生产 / DeepSeek 主力" value="' + esc(f.name) + '"/>', "", true) +
-        keyField("f-key", "", f.keyHint ? `已存 Key（${f.keyHint}），留空保持不变` : "粘贴厂商控制台的 Key") +
+        keyField("f-key", f.apiKey, f.keyHint ? `已存 Key（${f.keyHint}），留空保持不变` : "粘贴厂商控制台的 Key") +
         ((!ap || pNeedsBase(ap)) ? field("Base URL", '<input class="hu-input mono" id="f-base" placeholder="https://api.openai.com/v1" value="' + esc(f.baseUrl) + '"/>', "以厂商文档为准；失焦自动补全", true) : "") +
         (f.urlHint?.note ? '<p class="hu-hint">' + esc(f.urlHint.note) + "</p>" : "") +
         (f.urlHint?.suggested_format && f.urlHint.suggested_format !== f.format
           ? '<p class="hu-hint">建议改用 ' + esc(FORMAT_LABEL[f.urlHint.suggested_format]) + ' <button type="button" class="btn btn-sm" data-hu="applyfmt">应用建议</button></p>' : "") +
         field("代理（可选）", '<input class="hu-input mono" id="f-proxy" placeholder="http://127.0.0.1:8080 · socks5://…" value="' + esc(f.proxy) + '"/>', "仅 LLM 出站请求走此代理，留空直连") +
+        field("User-Agent（可选）", '<input class="hu-input mono" id="f-ua" placeholder="部分网关按客户端 UA 放行，留空使用默认" value="' + esc(f.userAgent) + '"/>') +
         field("协议", '<select class="hu-input" id="f-format">' +
           ["openai", "anthropic", "openai-responses"].map((x) =>
             '<option value="' + x + '"' + (f.format === x ? " selected" : "") + ">" + FORMAT_LABEL[x] + "</option>").join("") +
@@ -282,8 +322,9 @@ export function registerLlmViews(ctx) {
       return (
         steps(["选厂商", "填凭据", "选模型"], 3) +
         field("模型", '<div class="input-wrap"><input class="hu-input mono" id="f-model" placeholder="从列表选择或手填模型 ID" value="' + esc(f.model) + '"/>' +
-          '<button type="button" class="btn btn-sm" data-hu="loadmodels">拉取模型</button></div>', "", true) +
-        (f.models.length ? '<div class="hu-hint">常用模型：' +
+          '<button type="button" class="btn btn-sm" data-hu="loadmodels"' + (f.loadingModels ? " disabled" : "") + '>' + (f.loadingModels ? "拉取中…" : "拉取模型") + '</button></div>',
+          f.modelError ? '<span style="color:var(--danger)">' + esc(f.modelError) + "</span>" : "在线拉取可用模型；失败时回退厂商预置清单", true) +
+        (f.models.length ? '<div class="hu-hint">' + (f.modelsSource === "preset" ? "厂商预置模型：" : "已拉取模型：") +
           f.models.slice(0, 25).map((m) => '<button type="button" class="hu-chip" data-hu-model="' + esc(m) + '" style="margin:2px">' + esc(m) + "</button>").join("") + "</div>" : "") +
         '<div class="hu-grid-2">' +
         field("上下文窗口（K，可选）", '<input class="hu-input" id="f-cw" inputmode="numeric" value="' + esc(f.contextWindow === "0" ? "" : f.contextWindow) + '"/>', "自动识别，可手动覆盖") +
@@ -325,6 +366,7 @@ export function registerLlmViews(ctx) {
           field("思考强度", '<select class="hu-input" id="f-effort"><option value="">不发送</option>' +
             ["low", "medium", "high", "xhigh", "max"].map((x) => '<option value="' + x + '"' + (f.reasoningEffort === x ? " selected" : "") + ">" + x + "</option>").join("") + "</select>") +
           field("视觉", '<select class="hu-input" id="f-vision"><option value="">自动</option><option value="on"' + (f.visionMode === "on" ? " selected" : "") + '>支持</option><option value="off"' + (f.visionMode === "off" ? " selected" : "") + '>仅文本</option></select>') +
+          field("User-Agent（可选）", '<input class="hu-input mono" id="f-ua" value="' + esc(f.userAgent) + '"/>') +
           field("状态", '<select class="hu-input" id="f-status"><option value="0"' + (f.status === "0" ? " selected" : "") + '>正常</option><option value="1"' + (f.status === "1" ? " selected" : "") + '>停用</option></select>') +
           field("备注", '<input class="hu-input" id="f-remark" value="' + esc(f.remark) + '"/>')) +
         (f.probeResult ? '<div class="hu-hint">探测：' + esc((f.probeResult.attempts || []).map((a) => `${a.provider} ${a.base_url} · ${a.ok ? "ok" : a.error}`).join("\n")) + "</div>" : "")
@@ -338,6 +380,7 @@ export function registerLlmViews(ctx) {
       set("proxy", "f-proxy"); set("format", "f-format"); set("maxTokens", "f-maxtokens");
       set("maxTokensField", "f-mtf"); set("reasoningEffort", "f-effort");
       set("visionMode", "f-vision"); set("status", "f-status"); set("remark", "f-remark");
+      set("userAgent", "f-ua");
       if (v("f-key")) f.apiKey = v("f-key");
       const act = $("#f-activate"); if (act) f.saveAndActivate = act.checked;
     }

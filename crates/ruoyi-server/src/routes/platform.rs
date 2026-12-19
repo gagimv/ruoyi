@@ -133,7 +133,8 @@ pub async fn llm_get(
 ) -> ApiResp {
     match state.db.get_llm_profile(profile_id).map_err(db_err)? {
         Some(mut p) => {
-            p.api_key = mask_key(&p.api_key);
+            let plain = crate::secret::decrypt(&state.config, &p.api_key);
+            p.api_key = mask_key(&plain);
             json_ok(RuoYi::ok_data(p))
         }
         None => Err(ApiError::not_found("LLM 通道不存在")),

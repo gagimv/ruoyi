@@ -160,7 +160,7 @@ pub fn model_meta(model: &str, format: &str) -> Value {
     out
 }
 
-fn normalize_format(format: &str) -> &str {
+pub fn normalize_format(format: &str) -> &str {
     match format {
         "anthropic" => "anthropic",
         "openai-responses" => "openai-responses",
@@ -219,6 +219,9 @@ pub fn normalize_base_url(format: &str, raw: &str) -> Value {
         if !trimmed {
             break;
         }
+    }
+    if path_changed {
+        append_note(&mut out, "已去掉完整端点后缀");
     }
     let fmt = normalize_format(format);
     let (scheme_end, rest) = match s.find("://") {
@@ -304,34 +307,294 @@ fn append_note(out: &mut Value, note: &str) {
 
 /// 协议建议（需用户确认才切换）：根据模型名与地址形状推断。
 pub fn protocol_hint(format: &str, base_url: &str, model: &str) -> (String, String) {
-    let m = model.to_lowercase();
-    let u = base_url.to_lowercase();
     let fmt = normalize_format(format);
-    if m.starts_with("claude-") && fmt != "anthropic" {
+    let raw = base_url.trim();
+    let lower_url = raw.to_lowercase();
+    // 拆出 host / path（不依赖 URL 库）
+    let (host, path) = match lower_url.find("://") {
+        Some(p) => {
+            let rest = &lower_url[p + 3..];
+            match rest.find('/') {
+                Some(i) => (
+                    rest[..i].split(':').next().unwrap_or("").to_string(),
+                    rest[i..].trim_end_matches('/').to_string(),
+                ),
+                None => (
+                    rest.split(':').next().unwrap_or("").to_string(),
+                    String::new(),
+                ),
+            }
+        }
+        None => (String::new(), lower_url.trim_end_matches('/').to_string()),
+    };
+    if path.contains("/compatible-mode") && fmt != "openai" {
+        return ("openai".into(), "该地址是 OpenAI 兼容模式端点".into());
+    }
+    if path.ends_with("/anthropic") && fmt != "anthropic" {
         return (
             "anthropic".into(),
-            "Claude 系模型走 Anthropic 协议（x-api-key 头）".into(),
+            "该地址以 /anthropic 结尾，通常走 Anthropic 协议".into(),
         );
     }
-    if m.contains("gpt-5")
-        && (m.contains("codex") || m.contains("responses"))
-        && fmt != "openai-responses"
+    if host == "api.anthropic.com" && fmt != "anthropic" {
+        return ("anthropic".into(), "这是 Anthropic 官方地址".into());
+    }
+    if host.contains("dashscope.aliyuncs.com") && fmt != "openai" {
+        return ("openai".into(), "百炼兼容模式走 OpenAI 协议".into());
+    }
+    let m = model.trim().to_lowercase();
+    if m.starts_with("claude") && fmt != "anthropic" {
+        return ("anthropic".into(), "模型名以 claude 开头".into());
+    }
+    if (m.starts_with("gpt-") || m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4"))
+        && fmt == "anthropic"
     {
-        return (
-            "openai-responses".into(),
-            "Codex / Responses 系模型走 OpenAI Responses 协议".into(),
-        );
-    }
-    if u.contains("/zen/go") && fmt != "anthropic" {
-        return (
-            "anthropic".into(),
-            "OpenCode Zen Go 入口统一走 Anthropic 协议".into(),
-        );
-    }
-    if m.starts_with("gpt-") && fmt == "anthropic" {
-        return ("openai".into(), "GPT 系模型通常走 OpenAI 兼容协议".into());
+        return ("openai".into(), "该模型通常走 OpenAI 协议".into());
     }
     (String::new(), String::new())
+}
+
+/// 按协议补全默认 Base URL（与 Pojun fetchProviderModels / defaultModelBase 一致）。
+pub fn default_base_url(format: &str, base: &str) -> String {
+    let b = base.trim();
+    if !b.is_empty() {
+        return b.to_string();
+    }
+    match normalize_format(format) {
+        "anthropic" => "https://api.anthropic.com".into(),
+        _ => "https://api.openai.com/v1".into(),
+    }
+}
+
+/// 协议对应的地址候选（首个是归一结果，其次补 /v1 变体），用于连通探测。
+pub fn base_candidates(format: &str, raw: &str) -> Vec<String> {
+    let fmt = normalize_format(format);
+    let norm = normalize_base_url(fmt, raw);
+    let normalized = norm
+        .get("normalized")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim_end_matches('/')
+        .to_string();
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |s: &str| {
+        let t = s.trim().trim_end_matches('/').to_string();
+        if !t.is_empty() && !out.contains(&t) {
+            out.push(t);
+        }
+    };
+    add(&normalized);
+    if normalized.is_empty() {
+        return out;
+    }
+    let path = match normalized.find("://") {
+        Some(p) => {
+            let rest = &normalized[p + 3..];
+            match rest.find('/') {
+                Some(i) => &rest[i..],
+                None => "",
+            }
+        }
+        None => "",
+    };
+    if fmt == "anthropic" {
+        if !path.to_lowercase().ends_with("/v1") {
+            add(&format!("{normalized}/v1"));
+        }
+    } else if !versioned_path(path) {
+        add(&format!("{normalized}/v1"));
+    }
+    out
+}
+
+/// 一次模型列表拉取的结果。
+pub struct ModelFetchResult {
+    pub models: Vec<String>,
+    pub status_code: i64,
+    pub error: String,
+    pub reachable: bool,
+}
+
+fn build_llm_client(proxy: &str, timeout_secs: u64) -> Result<reqwest::Client, String> {
+    let mut builder =
+        reqwest::Client::builder().timeout(std::time::Duration::from_secs(timeout_secs));
+    let p = proxy.trim();
+    if !p.is_empty() {
+        let proxy = reqwest::Proxy::all(p).map_err(|e| format!("非法代理地址 {p}: {e}"))?;
+        builder = builder.proxy(proxy);
+    }
+    builder
+        .build()
+        .map_err(|e| format!("构建 HTTP 客户端失败: {e}"))
+}
+
+fn parse_model_ids(text: &str) -> Result<Vec<String>, String> {
+    let parsed: Value = serde_json::from_str(text).map_err(|e| format!("解析响应失败: {e}"))?;
+    Ok(parsed
+        .get("data")
+        .and_then(|d| d.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| {
+                    m.get("id")
+                        .and_then(|x| x.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string())
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+async fn fetch_candidates(
+    candidates: Vec<(String, bool)>,
+    api_key: &str,
+    proxy: &str,
+    user_agent: &str,
+) -> ModelFetchResult {
+    let client = match build_llm_client(proxy, 30) {
+        Ok(c) => c,
+        Err(e) => {
+            return ModelFetchResult {
+                models: vec![],
+                status_code: 0,
+                error: e,
+                reachable: false,
+            };
+        }
+    };
+    let mut last_code = 0i64;
+    let mut last_err = String::new();
+    let mut reachable = false;
+    let mut empty_ok = false;
+    for (url, anthropic) in candidates {
+        let mut req = client.get(&url);
+        if anthropic {
+            req = req
+                .header("x-api-key", api_key)
+                .header("anthropic-version", "2023-06-01");
+        } else {
+            req = req.header("Authorization", format!("Bearer {api_key}"));
+        }
+        if !user_agent.trim().is_empty() {
+            req = req.header("User-Agent", user_agent.trim());
+        }
+        match req.send().await {
+            Ok(resp) => {
+                reachable = true;
+                let code = resp.status().as_u16() as i64;
+                last_code = code;
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                if status.is_success() {
+                    match parse_model_ids(&text) {
+                        Ok(models) if !models.is_empty() => {
+                            return ModelFetchResult {
+                                models,
+                                status_code: code,
+                                error: String::new(),
+                                reachable: true,
+                            };
+                        }
+                        Ok(_) => empty_ok = true,
+                        Err(e) => last_err = e,
+                    }
+                } else {
+                    let snippet: String = text.chars().take(512).collect();
+                    last_err = format!("API 返回 {code}: {snippet}");
+                }
+            }
+            Err(e) => {
+                last_err = format!("请求失败: {e}");
+            }
+        }
+    }
+    if empty_ok && last_err.is_empty() {
+        last_err = "all candidates returned empty lists".into();
+    }
+    ModelFetchResult {
+        models: vec![],
+        status_code: last_code,
+        error: last_err,
+        reachable,
+    }
+}
+
+/// 在线拉取模型列表：按协议尝试候选端点，返回首个非空列表（对齐 Pojun fetchProviderModels）。
+pub async fn fetch_models(
+    format: &str,
+    base_url: &str,
+    api_key: &str,
+    proxy: &str,
+    user_agent: &str,
+) -> ModelFetchResult {
+    let fmt = normalize_format(format);
+    let mut b = base_url.trim().trim_end_matches('/').to_string();
+    let mut candidates: Vec<(String, bool)> = Vec::new();
+    if fmt == "anthropic" {
+        if b.is_empty() {
+            b = "https://api.anthropic.com".into();
+        }
+        if let Some(x) = b.strip_suffix("/v1/messages") {
+            b = x.trim_end_matches('/').to_string();
+        }
+        candidates.push((format!("{b}/v1/models"), true));
+        // Anthropic 兼容第三方常把模型列表放在 OpenAI 路径
+        if let Some(root) = b.strip_suffix("/anthropic") {
+            let root = root.trim_end_matches('/');
+            candidates.push((format!("{root}/models"), false));
+            candidates.push((format!("{root}/v1/models"), false));
+        }
+    } else {
+        if b.is_empty() {
+            b = "https://api.openai.com/v1".into();
+        }
+        if let Some(x) = b.strip_suffix("/chat/completions") {
+            b = x.trim_end_matches('/').to_string();
+        }
+        if let Some(x) = b.strip_suffix("/responses") {
+            b = x.trim_end_matches('/').to_string();
+        }
+        candidates.push((format!("{b}/models"), false));
+    }
+    fetch_candidates(candidates, api_key, proxy, user_agent).await
+}
+
+/// 在指定 Base URL 上拉一次模型列表（探测专用，与 fetch_models 同候选逻辑）。
+pub async fn fetch_models_at(
+    format: &str,
+    base_url: &str,
+    api_key: &str,
+    proxy: &str,
+    user_agent: &str,
+) -> ModelFetchResult {
+    let fmt = normalize_format(format);
+    let b = base_url.trim().trim_end_matches('/').to_string();
+    let mut candidates: Vec<(String, bool)> = Vec::new();
+    if fmt == "anthropic" {
+        candidates.push((format!("{b}/v1/models"), true));
+        if let Some(root) = b.strip_suffix("/anthropic") {
+            let root = root.trim_end_matches('/');
+            candidates.push((format!("{root}/models"), false));
+            candidates.push((format!("{root}/v1/models"), false));
+        }
+    } else {
+        candidates.push((format!("{b}/models"), false));
+    }
+    fetch_candidates(candidates, api_key, proxy, user_agent).await
+}
+
+/// 错误文本脱敏：绝不回显 API Key，并截断过长内容。
+pub fn sanitize_error(s: &str, api_key: &str) -> String {
+    let mut out = s.trim().to_string();
+    let key = api_key.trim();
+    if !key.is_empty() {
+        out = out.replace(key, "***");
+    }
+    if out.chars().count() > 300 {
+        out = out.chars().take(300).collect::<String>() + "…";
+    }
+    out
 }
 
 /// URL 失焦提示（纯本地计算，不发网络请求）。
