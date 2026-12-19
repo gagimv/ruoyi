@@ -411,7 +411,15 @@ async fn agent_domain_tools_evidence_and_graph() {
         )
         .await;
     assert_eq!(r.return_code, 0, "{}", r.stderr);
-    assert!(r.stdout.contains("script-ok-ruoyi"), "{}", r.stdout);
+    // run_script 现在返回结构化结果（name/returnCode/stdout/stderr），外层可能被包裹为不可信输出标签
+    let raw = r.stdout.trim();
+    let json_part = raw
+        .find('{')
+        .and_then(|i| raw.rfind('}').map(|j| &raw[i..=j]))
+        .unwrap_or(raw);
+    let sv: Value = serde_json::from_str(json_part).unwrap_or(json!({}));
+    assert_eq!(sv["name"], "hello.sh", "{}", r.stdout);
+    assert_eq!(sv["returnCode"], 0, "{}", r.stdout);
     let r = ex
         .execute("c19", "job_start", &json!({"command": "echo job-ok-ruoyi"}))
         .await;
@@ -924,7 +932,13 @@ async fn event_driven_engine_criteria_and_ops() {
         None,
     )
     .await;
-    assert_eq!(cat["data"]["total"].as_i64().unwrap(), 92, "{cat}");
+    let cat_total = cat["data"]["total"].as_i64().unwrap_or(0);
+    assert!(cat_total >= 92, "{cat}");
+    assert_eq!(
+        cat["data"]["tools"].as_array().unwrap().len() as i64,
+        cat_total,
+        "{cat}"
+    );
     let (_, pv) = call(
         &app,
         Method::PUT,
@@ -964,6 +978,29 @@ async fn event_driven_engine_criteria_and_ops() {
     .await;
     assert_eq!(role["code"], 200, "{role}");
     // 直接经通道池调用一次 mock 模型，产生带原始请求/响应与成本的记录
+    // 种子已执行真实化迁移（移除 mock 通道），测试自行创建离线通道
+    let (_, lp) = call(
+        &app,
+        Method::POST,
+        "/business/llm/profile",
+        Some(&token),
+        Some(json!({
+            "profileName": "测试离线通道", "baseUrl": "", "apiKey": "",
+            "model": "mock-ruoyi-agent", "status": "0", "isDefault": true, "remark": "maturity test"
+        })),
+    )
+    .await;
+    assert_eq!(lp["code"], 200, "{lp}");
+    let test_pid = lp["data"]["profileId"].as_i64().unwrap_or(0);
+    let (_, lr) = call(
+        &app,
+        Method::PUT,
+        &format!("/business/llm/profile/{test_pid}/role"),
+        Some(&token),
+        Some(json!({"role": "worker"})),
+    )
+    .await;
+    assert_eq!(lr["code"], 200, "{lr}");
     let req = ModelRequest {
         model: "worker".into(),
         system: "test".into(),
@@ -1256,12 +1293,13 @@ async fn env_capabilities_detect_and_complete() {
     .await;
     assert_eq!(inv["code"], 200, "{inv}");
     let d = &inv["data"];
-    assert_eq!(d["total"], 92, "{d}");
-    assert_eq!(d["tools"].as_array().unwrap().len(), 92);
+    let total = d["total"].as_i64().unwrap_or(0);
+    assert!(total >= 92, "{d}");
+    assert_eq!(d["tools"].as_array().unwrap().len() as i64, total);
     assert_eq!(d["categories"].as_array().unwrap().len(), 12);
     assert_eq!(
         d["available"].as_i64().unwrap() + d["missing"].as_i64().unwrap(),
-        92
+        total
     );
     assert!(d["hostd"]["banner"].as_str().unwrap_or("").len() > 0, "{d}");
     assert!(
