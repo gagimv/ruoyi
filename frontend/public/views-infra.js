@@ -54,7 +54,7 @@ views.proxy = async (el) => {
     '<div class="meta-row">' + badge("代理地址 " + (mitm.proxyUrl || "-"), "tier") + badge("CA " + (mitm.caReady ? "就绪" : "未生成"), mitm.caReady ? "st-completed" : "tier") + badge("叶证书缓存 " + (mitm.leafCacheSize ?? 0), "tier") + "</div>" +
     '<div class="form-grid" style="margin:8px 0"><input id="mitm-port" value="0" placeholder="端口（0=随机）"/><button class="btn btn-primary" id="mitm-start">启动代理</button><button class="btn" id="mitm-stop">停止</button><button class="btn" id="mitm-ca">下载 CA 证书</button></div>' +
     '<p class="hint">客户端信任 ruoyi MITM CA 后，HTTPS 流量可被解密并落库到「流量与回放」（source=mitm_https / mitm_http）。</p></div></div></div>' +
-    '<div class="card"><div class="card-head"><b>SSH 跳板出口（' + egress.length + '）</b><span class="hint">任务出口回执在「渗透任务」详情或 GET /business/task/{id}/egress 查看</span></div><div class="card-body">' +
+    '<div class="card"><div class="card-head"><b>SSH 跳板出口（' + egress.length + '）</b><span class="hint">任务出口回执在「任务管理」详情或 GET /business/task/{id}/egress 查看</span></div><div class="card-body">' +
     '<div class="form-grid" style="margin-bottom:8px"><input id="eg-name" placeholder="名称"/><input id="eg-host" placeholder="主机"/><input id="eg-port" value="22" placeholder="端口"/><input id="eg-user" placeholder="用户名"/><input id="eg-secret" type="password" placeholder="口令/密钥"/><button class="btn btn-primary" id="eg-add">新增</button></div>' +
     dataTable(["ID", "名称", "地址", "用户", "认证", "状态", "当前", "操作"], egress, (g) =>
       "<tr><td>" + g.egressId + "</td><td><b>" + esc(g.name) + '</b></td><td class="mono">' + esc(g.host) + ":" + g.port + "</td><td>" + esc(g.username) + "</td><td>" + esc(g.authType) + "</td><td>" + stateLabel(g.status) + "</td><td>" + (g.active ? badge("当前出口", "st-completed") : "-") +

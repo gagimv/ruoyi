@@ -1,4 +1,4 @@
-// 新建渗透任务向导（对齐 Pojun TaskTemplateControls + 分步表单）：
+// 新建任务向导（对齐 Pojun TaskTemplateControls + 分步表单）：
 // 第 1 步选模板一键填充描述/目标/分类 → 第 2 步确认目标与 Agent 模式 → 第 3 步核对并创建。
 // @ts-check
 
@@ -141,7 +141,7 @@ export function createTaskWizard({ humanUI, api, esc, toast, navigate, openWorkb
     };
 
     humanUI.openSheet({
-      title: "新建渗透任务",
+      title: "新建任务",
       description: "选模板一键填充，再确认目标；高级参数保持默认即可开跑。",
       width: "min(680px, 96vw)",
       render: () => (f.step === 1 ? renderStep1() : f.step === 2 ? renderStep2() : renderStep3()),

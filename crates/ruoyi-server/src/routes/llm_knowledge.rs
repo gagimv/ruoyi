@@ -7,6 +7,8 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use ruoyi_core::response::RuoYi;
+
 use crate::auth::CurrentUser;
 use crate::llm_knowledge as k;
 use crate::state::AppState;
@@ -18,7 +20,7 @@ pub async fn llm_presets(
     Extension(_user): Extension<CurrentUser>,
 ) -> ApiResp {
     let _ = state;
-    json_ok(json!({ "presets": k::presets() }))
+    json_ok(RuoYi::ok_data(json!({ "presets": k::presets() })))
 }
 
 /// GET /business/llm/model-meta?model=xxx&format=openai
@@ -30,7 +32,7 @@ pub async fn llm_model_meta(
     let _ = state;
     let model = q.get("model").cloned().unwrap_or_default();
     let format = q.get("format").cloned().unwrap_or_else(|| "openai".into());
-    json_ok(k::model_meta(&model, &format))
+    json_ok(RuoYi::ok_data(k::model_meta(&model, &format)))
 }
 
 /// POST /business/llm/url-hint — 纯本地归一与协议建议
@@ -43,7 +45,7 @@ pub async fn llm_url_hint(
     let format = body_str(&body, "format");
     let base = body_str(&body, "baseUrl").replace("\\/", "/");
     let model = body_str(&body, "model");
-    json_ok(k::url_hint(&format, &base, &model))
+    json_ok(RuoYi::ok_data(k::url_hint(&format, &base, &model)))
 }
 
 fn build_client() -> reqwest::Client {
@@ -128,15 +130,19 @@ pub async fn llm_models(
     }
 
     if let Some(models) = result {
-        return json_ok(json!({ "ok": true, "models": models, "source": "fetched" }));
+        return json_ok(RuoYi::ok_data(
+            json!({ "ok": true, "models": models, "source": "fetched" }),
+        ));
     }
     let fallback = k::preset_models(&preset_id);
     if !fallback.is_empty() {
-        json_ok(
+        json_ok(RuoYi::ok_data(
             json!({ "ok": true, "models": fallback, "source": "preset", "note": format!("在线拉取失败（{}），已显示预置模型", last_err) }),
-        )
+        ))
     } else {
-        json_ok(json!({ "ok": false, "models": [], "error": last_err }))
+        json_ok(RuoYi::ok_data(
+            json!({ "ok": false, "models": [], "error": last_err }),
+        ))
     }
 }
 
@@ -156,14 +162,14 @@ pub async fn llm_check(
         .and_then(|v| v.as_str())
         .unwrap_or(&base);
     if effective.is_empty() {
-        return json_ok(
+        return json_ok(RuoYi::ok_data(
             json!({ "ok": false, "status_class": "missing_key", "error_human": "未配置 Base URL" }),
-        );
+        ));
     }
     if key.is_empty() {
-        return json_ok(
+        return json_ok(RuoYi::ok_data(
             json!({ "ok": false, "status_class": "missing_key", "error_human": "未填 API Key，无法调用" }),
-        );
+        ));
     }
     let client = build_client();
     let url = models_endpoint(&format, effective);
@@ -189,14 +195,14 @@ pub async fn llm_check(
                             .collect()
                     })
                     .unwrap_or_default();
-                json_ok(
+                json_ok(RuoYi::ok_data(
                     json!({ "ok": true, "status_class": "ok", "models": models, "latency_ms": started.elapsed().as_millis() as i64 }),
-                )
+                ))
             } else {
                 let (class, human) = k::humanize_check_error(Some(code), "");
-                json_ok(
+                json_ok(RuoYi::ok_data(
                     json!({ "ok": false, "status_class": class, "error_human": human, "status_code": code, "latency_ms": started.elapsed().as_millis() as i64 }),
-                )
+                ))
             }
         }
         Err(e) => {
@@ -205,9 +211,9 @@ pub async fn llm_check(
                 msg = format!("连接超时：{msg}");
             }
             let (class, human) = k::humanize_check_error(None, &msg);
-            json_ok(
+            json_ok(RuoYi::ok_data(
                 json!({ "ok": false, "status_class": class, "error_human": human, "error": msg, "latency_ms": started.elapsed().as_millis() as i64 }),
-            )
+            ))
         }
     }
 }
@@ -302,12 +308,12 @@ pub async fn llm_probe(
         })
     });
     let ok = best.is_some();
-    json_ok(json!({
+    json_ok(RuoYi::ok_data(json!({
         "ok": ok,
         "normalized": normalized,
         "best": best.unwrap_or_else(|| json!({ "provider": format, "base_url": base, "latency_ms": 0, "reply": "" })),
         "attempts": attempts,
         "suggestion": suggestion,
         "model": model,
-    }))
+    })))
 }

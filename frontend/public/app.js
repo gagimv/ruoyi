@@ -306,22 +306,33 @@ function showLogin(msg = "") {
   state.user = null;
   $("#modal-root").innerHTML = "";
   $("#app").innerHTML =
-    '<div class="login-wrap"><div class="login-card">' +
-    '<div class="login-top"><div class="login-brand"><div class="logo">若</div><div><h1>ruoyi 若依</h1><p>AI 自主渗透测试平台 · 控制台</p></div></div>' +
-    '<button class="icon-btn" id="login-theme" title="切换主题">' + (state.theme === "dark" ? "☀" : "☾") + "</button></div>" +
-    '<div class="login-tip">Cloudflare Workers 前端 · GitHub Actions 后端 · Cloudflare Tunnel · PostgreSQL</div>' +
-    '<form id="login-form" class="login-form" novalidate>' +
-    '<label>' + t("login.username", "用户名") + '<input id="login-username" autocomplete="username" value="admin" placeholder="admin" aria-required="true" aria-describedby="login-user-err"/><span class="field-error" id="login-user-err" role="alert"></span></label>' +
-    '<label>' + t("login.password", "密码") + '<span class="input-wrap"><input id="login-password" type="password" autocomplete="current-password" value="admin123" placeholder="admin123" aria-required="true" aria-describedby="login-pass-err"/><button type="button" class="icon-btn" id="login-pw-toggle" aria-label="显示或隐藏密码">◉</button></span><span class="field-error" id="login-pass-err" role="alert"></span></label>' +
-    '<div id="captcha-row" class="captcha-row" style="display:none"><label>验证码<input id="login-code" maxlength="4" placeholder="4 位验证码" /></label><img id="captcha-img" alt="验证码" title="点击刷新" /></div>' +
-    '<div id="mfa-row" class="captcha-row" style="display:none"><label>MFA 验证码 / 恢复码<input id="mfa-code" placeholder="6 位 TOTP 或恢复码" /></label></div>' +
-    '<button class="btn btn-primary btn-block" type="submit" id="login-btn">登 录</button>' +
-    '<div id="login-msg" class="login-msg">' + esc(msg) + "</div>" +
-    "</form>" +
-    '<div id="login-providers" class="login-providers" style="display:none"></div>' +
-    '<div id="init-box" style="display:none" class="login-init"><b>首次初始化</b><p class="hint">设置管理员密码（至少 8 位）完成初始化</p><div class="form-grid"><input id="init-pass" type="password" placeholder="新管理员密码"/><button class="btn btn-primary" id="init-btn">初始化</button></div></div>' +
-    '<div class="login-foot">默认账号 admin / admin123（建议首次登录后修改密码并启用 MFA）</div>' +
-    "</div></div>";
+    '<div class="ry-login-page">' +
+      '<div class="ry-login-panel">' +
+        '<div class="ry-login-info">' +
+          '<div class="ry-login-logo"><img src="/ruoyi.png" alt="若依"/></div>' +
+          '<h4>欢迎使用 <strong>若依 后台管理系统</strong></h4>' +
+          '<ul class="ry-login-features">' +
+            '<li>SpringBoot</li><li>Mybatis</li><li>Shiro</li><li>Thymeleaf</li><li>Bootstrap</li>' +
+          '</ul>' +
+          '<div class="ry-login-copy">Copyright &copy; 2018-2026 ruoyi.vip All Rights Reserved.</div>' +
+        '</div>' +
+        '<div class="ry-login-form-wrap">' +
+          '<button class="icon-btn ry-login-theme" id="login-theme" title="切换主题">' + (state.theme === "dark" ? "☀" : "☾") + "</button>" +
+          '<form id="login-form" class="login-form" novalidate>' +
+            '<h4 class="ry-login-title">登录：</h4>' +
+            '<p class="ry-login-sub">你若不离不弃，我必生死相依</p>' +
+            '<label>' + t("login.username", "用户名") + '<input id="login-username" autocomplete="username" value="admin" placeholder="用户名" aria-required="true" aria-describedby="login-user-err"/><span class="field-error" id="login-user-err" role="alert"></span></label>' +
+            '<label>' + t("login.password", "密码") + '<span class="input-wrap"><input id="login-password" type="password" autocomplete="current-password" value="admin123" placeholder="密码" aria-required="true" aria-describedby="login-pass-err"/><button type="button" class="icon-btn" id="login-pw-toggle" aria-label="显示或隐藏密码">◉</button></span><span class="field-error" id="login-pass-err" role="alert"></span></label>' +
+            '<div id="captcha-row" class="captcha-row" style="display:none"><label>验证码<input id="login-code" maxlength="5" placeholder="验证码" /></label><img id="captcha-img" alt="验证码" title="点击刷新" /></div>' +
+            '<div id="mfa-row" class="captcha-row" style="display:none"><label>MFA 验证码 / 恢复码<input id="mfa-code" placeholder="6 位 TOTP 或恢复码" /></label></div>' +
+            '<button class="btn btn-primary btn-block" type="submit" id="login-btn">登 录</button>' +
+            '<div id="login-msg" class="login-msg">' + esc(msg) + "</div>" +
+          '</form>' +
+          '<div id="login-providers" class="login-providers" style="display:none"></div>' +
+          '<div id="init-box" style="display:none" class="login-init"><b>首次初始化</b><p class="hint">设置管理员密码（至少 8 位）完成初始化</p><div class="form-grid"><input id="init-pass" type="password" placeholder="新管理员密码"/><button class="btn btn-primary" id="init-btn">初始化</button></div></div>' +
+        '</div>' +
+      '</div>' +
+    '</div>';
   $("#login-theme").onclick = () => {
     state.theme = state.theme === "dark" ? "light" : "dark";
     localStorage.setItem("ruoyi_theme", state.theme);
@@ -523,10 +534,10 @@ async function enterApp() {
 const NAV = [
   { group: "工作台", items: [{ key: "dashboard", title: "仪表盘", icon: "◈" }, { key: "workbench", title: "任务工作台", icon: "▣", perm: "business:task:query" }] },
   {
-    group: "若依渗透",
+    group: "业务管理",
     items: [
-      { key: "tasks", title: "渗透任务", icon: "⚑", perm: "business:task:list" },
-      { key: "findings", title: "漏洞管理", icon: "◉", perm: "business:finding:list" },
+      { key: "tasks", title: "任务管理", icon: "⚑", perm: "business:task:list" },
+      { key: "findings", title: "问题管理", icon: "◉", perm: "business:finding:list" },
       { key: "assets", title: "资产管理", icon: "▤", perm: "business:asset:list" },
       { key: "scopes", title: "范围管理", icon: "◎", perm: "business:scope:list" },
       { key: "intercept", title: "拦截规则", icon: "⛨", perm: "business:intercept:list" },
@@ -547,19 +558,19 @@ const NAV = [
       { key: "templates", title: "任务模板", icon: "▤", perm: "business:task:list" },
       { key: "skills", title: "技能与 MCP", icon: "✦", perm: "business:agent:list" },
       { key: "llm", title: "LLM 通道池", icon: "⚡", perm: "business:task:query" },
-      { key: "intel", title: "情报与知识库", icon: "◈", perm: "business:task:query" },
+      { key: "intel", title: "知识库", icon: "◈", perm: "business:task:query" },
       { key: "eval", title: "评测自检", icon: "✔", perm: "business:task:query" },
-      { key: "lateral", title: "横向移动工作台", icon: "⇥", perm: "business:task:query" },
+      { key: "lateral", title: "资源调度", icon: "⇥", perm: "business:task:query" },
       { key: "proxy", title: "代理池与出口", icon: "◍", perm: "business:task:query" },
-      { key: "redteam", title: "回连与 C2", icon: "☍", perm: "business:task:query" },
+      { key: "redteam", title: "连接管理", icon: "☍", perm: "business:task:query" },
       { key: "ops", title: "证书 / 宿主 / 更新", icon: "⛭", perm: "business:task:query" },
       { key: "commands", title: "命令审计", icon: "≡", perm: "business:task:query" },
       { key: "logs", title: "实时日志", icon: "≋", perm: "business:task:query" },
       { key: "workspace", title: "工作空间", icon: "▤", perm: "business:task:query" },
-      { key: "webshells", title: "WebShell 台账", icon: "⌗", perm: "business:task:query" },
+      { key: "webshells", title: "会话台账", icon: "⌗", perm: "business:task:query" },
       { key: "tools", title: "宿主环境", icon: "⚒", perm: "business:task:query" },
       { key: "toolmgr", title: "工具管理", icon: "⚙", perm: "business:task:query" },
-      { key: "sync", title: "情报同步与测绘", icon: "⇅", perm: "business:task:query" },
+      { key: "sync", title: "数据同步", icon: "⇅", perm: "business:task:query" },
       { key: "settings", title: "系统设置", icon: "⚙", perm: "business:task:query" },
       { key: "help", title: "帮助", icon: "？", perm: "business:task:query" },
     ],
@@ -598,12 +609,12 @@ function renderShell() {
   const displayName = state.user.nickName || state.user.userName;
   $("#app").innerHTML =
     '<div class="layout' + (state.sidebarCollapsed ? " collapsed" : "") + '">' +
-    '<aside class="sidebar"><div class="brand"><div class="brand-logo">若</div><div class="brand-text"><div class="brand-name">ruoyi 若依</div><div class="brand-sub">AI 自主渗透测试平台</div></div>' +
+    '<aside class="sidebar"><div class="brand"><img class="brand-logo-img" src="/ruoyi.png" alt="若依"/><div class="brand-text"><div class="brand-name">若依 后台管理</div><div class="brand-sub">RuoYi Admin System</div></div>' +
     '<button class="icon-btn sidebar-collapse" id="btn-collapse" title="折叠侧边栏" aria-label="折叠或展开侧边栏" aria-expanded="true">☰</button></div>' +
     '<nav class="nav" aria-label="主导航">' + groupsHtml + "</nav>" +
     '<div class="sidebar-foot">Workers 前端 · Actions 后端<br/>Cloudflare Tunnel · PostgreSQL</div></aside>' +
     '<div class="main"><header class="topbar"><div class="topbar-left"><span class="crumb" id="crumb">仪表盘</span></div>' +
-    '<div class="topbar-search"><span class="search-ico">⌕</span><input id="global-search" placeholder="搜索任务 / 漏洞 / 资产 / 会话…（Ctrl+K）" aria-label="全局搜索" autocomplete="off"/></div>' +
+    '<div class="topbar-search"><span class="search-ico">⌕</span><input id="global-search" placeholder="搜索任务 / 问题 / 资源 / 会话…（Ctrl+K）" aria-label="全局搜索" autocomplete="off"/></div>' +
     '<div class="topbar-right">' +
     '<button class="icon-btn" id="btn-update" title="检查更新" aria-label="检查更新" style="display:none">↻<span class="dot"></span></button>' +
     '<button class="icon-btn" id="btn-theme" title="切换主题" aria-label="切换明暗主题">' + (state.theme === "dark" ? "☀" : "☾") + "</button>" +
@@ -719,7 +730,7 @@ function renderShell() {
 function openSearchModal(initial = "") {
   openModal(
     "全局搜索",
-    '<div class="search-modal"><input id="gs-input" placeholder="输入关键词：任务 / 漏洞 / 资产 / 会话 / 报告" value="' + esc(initial) + '" autofocus/><div id="gs-results" class="search-results"></div></div>',
+    '<div class="search-modal"><input id="gs-input" placeholder="输入关键词：任务 / 问题 / 资源 / 会话 / 报告" value="' + esc(initial) + '" autofocus/><div id="gs-results" class="search-results"></div></div>',
     true,
   );
   const run = async (q) => {
@@ -734,7 +745,7 @@ function openSearchModal(initial = "") {
       const sec = (title, rows, render) => (rows && rows.length ? '<div class="search-sec"><div class="search-sec-title">' + title + "（" + rows.length + '）</div>' + rows.map(render).join("") + "</div>" : "");
       const html =
         sec("任务", d.tasks, (x) => '<div class="search-item" data-go="workbench?task=' + x.id + '"><b>' + esc(x.title) + "</b><span>" + esc(x.subtitle || "") + " · " + esc(x.extra || "") + "</span></div>") +
-        sec("漏洞", d.findings, (x) => '<div class="search-item" data-go="findings?finding=' + x.id + '"><b>' + sevBadge(x.subtitle || "info") + " " + esc(x.title) + "</b><span>任务 #" + esc(x.extra) + "</span></div>") +
+        sec("问题", d.findings, (x) => '<div class="search-item" data-go="findings?finding=' + x.id + '"><b>' + sevBadge(x.subtitle || "info") + " " + esc(x.title) + "</b><span>任务 #" + esc(x.extra) + "</span></div>") +
         sec("资产", d.assets, (x) => '<div class="search-item" data-go="assets?q=asset_id%3D' + x.id + '"><b class="mono">' + esc(x.title) + "</b><span>" + esc(x.subtitle || "") + " · 任务 #" + esc(x.extra) + "</span></div>") +
         sec("会话", d.conversations, (x) => '<div class="search-item" data-go="chat?conv=' + x.id + '"><b>' + esc(x.title) + "</b><span>" + esc(x.extra || "") + "</span></div>") +
         sec("报告", d.reports, (x) => '<div class="search-item" data-go="reports"><b>' + esc(x.title) + "</b><span>" + esc(x.subtitle || "") + "</span></div>");
@@ -987,8 +998,8 @@ views.dashboard = async (el) => {
   const f = d.findings || {};
   el.innerHTML =
     '<div class="stat-grid">' +
-    '<div class="stat link-card" role="button" tabindex="0" data-go="tasks" aria-label="打开渗透任务"><div class="stat-label">渗透任务</div><div class="stat-num">' + (d.tasks?.total ?? 0) + '</div><div class="stat-sub">运行中 ' + (d.tasks?.running ?? 0) + " · 已完成 " + (d.tasks?.completed ?? 0) + "</div></div>" +
-    '<div class="stat link-card" role="button" tabindex="0" data-go="findings" aria-label="打开漏洞管理"><div class="stat-label">确认漏洞</div><div class="stat-num">' + (f.total ?? 0) + '</div><div class="stat-sub">严重 ' + (f.critical ?? 0) + " · 高危 " + (f.high ?? 0) + " · 中危 " + (f.medium ?? 0) + " · 低危 " + (f.low ?? 0) + "</div></div>" +
+    '<div class="stat link-card" role="button" tabindex="0" data-go="tasks" aria-label="打开任务管理"><div class="stat-label">任务管理</div><div class="stat-num">' + (d.tasks?.total ?? 0) + '</div><div class="stat-sub">运行中 ' + (d.tasks?.running ?? 0) + " · 已完成 " + (d.tasks?.completed ?? 0) + "</div></div>" +
+    '<div class="stat link-card" role="button" tabindex="0" data-go="findings" aria-label="打开问题管理"><div class="stat-label">已确认问题</div><div class="stat-num">' + (f.total ?? 0) + '</div><div class="stat-sub">严重 ' + (f.critical ?? 0) + " · 高危 " + (f.high ?? 0) + " · 中危 " + (f.medium ?? 0) + " · 低危 " + (f.low ?? 0) + "</div></div>" +
     '<div class="stat link-card" role="button" tabindex="0" data-go="assets" aria-label="打开资产管理"><div class="stat-label">资产 / 报告</div><div class="stat-num">' + (d.assets?.active ?? 0) + " <small>/ " + (d.reports ?? 0) + '</small></div><div class="stat-sub">隔离资产 ' + (d.assets?.quarantined ?? 0) + "</div></div>" +
     '<div class="stat"><div class="stat-label">Harness 节省 Token</div><div class="stat-num">' + (h.savedTokens ?? 0) + '</div><div class="stat-sub">GDR/CCS 替换 ' + (h.fastSubs ?? 0) + " 次 · 节省率 " + (((h.savingRatio ?? 0) * 100).toFixed(1)) + "%</div></div>" +
     '<div class="stat"><div class="stat-label">BabelTele 消息</div><div class="stat-num">' + (bus.sent ?? 0) + '</div><div class="stat-sub">Agent ' + (bus.agentMessages ?? 0) + " · 报告 " + (bus.reportMessages ?? 0) + " · 详情 " + (bus.findingMessages ?? 0) + "</div></div>" +
@@ -1052,7 +1063,7 @@ async function openTaskBatchCreate() {
   };
 }
 
-// ---------------- 渗透任务（列表 + 批量控制 + 工作台入口） ----------------
+// ---------------- 任务管理（列表 + 批量控制 + 工作台入口） ----------------
 views.tasks = async (el, params = {}) => {
   const [res, arch, catRes] = await Promise.all([api("/business/task/list?pageSize=200"), api("/business/task/archives").catch(() => ({ data: [] })), api("/business/task/categories").catch(() => ({ data: [] }))]);
   const cats = Array.isArray(catRes.data) ? catRes.data : [];
@@ -1277,7 +1288,7 @@ views.workbench = async (el, params = {}) => {
     const list = await api("/business/task/list?pageSize=1");
     const first = (list.rows || [])[0];
     if (!first) {
-      el.innerHTML = '<div class="card"><div class="card-body"><div class="empty">还没有任务，请先到「渗透任务」创建一个。</div><button class="btn btn-primary" onclick="location.hash=\'#/tasks\'">前往任务列表</button></div></div>';
+      el.innerHTML = '<div class="card"><div class="card-body"><div class="empty">还没有任务，请先到「任务管理」创建一个。</div><button class="btn btn-primary" onclick="location.hash=\'#/tasks\'">前往任务列表</button></div></div>';
       return;
     }
     tid = first.taskId;
@@ -1286,7 +1297,7 @@ views.workbench = async (el, params = {}) => {
   const tabs = [
     ["overview", "概览"],
     ["assets", "资产与范围"],
-    ["findings", "漏洞"],
+    ["findings", "问题"],
     ["artifacts", "证据附件"],
     ["traffic", "流量"],
     ["coverage", "覆盖图"],
@@ -2695,12 +2706,12 @@ views.toolmgr = async (el) => {
 views.help = async (el) => {
   const steps = [
     ["1. 配 LLM", "去配置", "在「LLM 通道池」新建通道（Base URL / Key / 模型）并点「激活」；平台已停用离线 Mock，未配置真实通道时任务引擎会拒绝启动。", "llm"],
-    ["2. 建任务", "去建任务", "在「渗透任务」新建任务：写清目标、授权目标与验收标准；可按任务分类归档，范围管理确定授权边界。", "tasks"],
+    ["2. 建任务", "去建任务", "在「任务管理」新建任务：写清目标、授权目标与验收标准；可按任务分类归档，范围管理确定授权边界。", "tasks"],
     ["3. 自主推进", "打开任务", "打开任务工作台启动引擎：Planner 派意图、Worker 执行，证据 / 流量 / 命令全程留痕；需要纠偏时用「引擎与活动」或任务工作台。", "workbench"],
     ["4. 复核与报告", "看漏洞", "在「漏洞管理」复核证据与复测，在「报告管理」生成 Markdown / Word / HTML / PDF 报告并保留版本。", "findings"],
   ];
   const map = [
-    ["任务与执行", "渗透任务、任务工作台、引擎与活动、任务模板、审批队列", "tasks"],
+    ["任务与执行", "任务管理、任务工作台、引擎与活动、任务模板、审批队列", "tasks"],
     ["资产与范围", "资产管理（含企业资产范围）、范围管理、资产拦截、DNS 补全 / DSL 搜索", "assets"],
     ["漏洞与报告", "漏洞管理（列表 / 去重分组 / 资产树）、报告管理（多格式 + 版本）", "findings"],
     ["出口与代理", "代理池、Clash 节点、SSH 跳板、严格出口", "proxy"],
@@ -2710,7 +2721,7 @@ views.help = async (el) => {
     ["系统与权限", "用户 / 角色 / 字典 / 参数 / 公告 / 在线用户 / 操作日志 / 登录日志 / 服务监控", "users"],
   ];
   el.innerHTML =
-    '<div class="card"><div class="card-head"><b>快速开始与帮助</b><span class="hint">ruoyi 若依 = AI 自主渗透测试平台：Planner / Worker 多 Agent 推进，证据与流量全程留痕。仅限书面授权的测试范围。</span></div><div class="card-body">' +
+    '<div class="card"><div class="card-head"><b>快速开始与帮助</b><span class="hint">ruoyi 若依 = 后台管理系统：Planner / Worker 多 Agent 推进，任务与流程全程留痕。</span></div><div class="card-body">' +
     steps.map(([title, btn, desc, go]) =>
       '<div class="card" style="margin-bottom:8px"><div class="card-head"><b>' + esc(title) + '</b><button class="btn btn-sm" data-gohelp="' + go + '">' + esc(btn) + '</button></div><div class="card-body">' + esc(desc) + "</div></div>",
     ).join("") +

@@ -173,7 +173,7 @@ async fn auth_flow_matches_ruoyi_style() {
     assert_eq!(info["roles"], json!(["admin"]));
     assert_eq!(info["permissions"], json!(["*:*:*"]));
 
-    // getRouters：动态路由树（系统管理/系统监控/系统工具/若依渗透）
+    // getRouters：动态路由树（系统管理/系统监控/系统工具/业务管理）
     let (_, routers) = call(&app, Method::GET, "/getRouters", Some(&token), None).await;
     assert_eq!(routers["code"], 200);
     let arr = routers["data"].as_array().unwrap();
@@ -183,10 +183,10 @@ async fn auth_flow_matches_ruoyi_style() {
         .map(|r| r["meta"]["title"].as_str().unwrap())
         .collect();
     assert!(titles.contains(&"系统管理"));
-    assert!(titles.contains(&"若依渗透"));
+    assert!(titles.contains(&"业务管理"));
     let biz = arr
         .iter()
-        .find(|r| r["meta"]["title"] == "若依渗透")
+        .find(|r| r["meta"]["title"] == "业务管理")
         .unwrap();
     assert_eq!(biz["path"], "/business");
     assert_eq!(biz["component"], "Layout");
@@ -582,7 +582,7 @@ async fn business_pipeline_runs_harness_and_babeltele() {
             "target": "http://127.0.0.1:8080",
             "goal": "验证 /api/users 是否存在水平越权并登记证据",
             "mode": "mock",
-            "category": "Web 渗透"
+            "category": "Web 应用"
         })),
     )
     .await;

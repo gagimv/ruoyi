@@ -20,7 +20,7 @@ use std::path::PathBuf;
 #[command(
     name = "ruoyi",
     version,
-    about = "ruoyi（若依）— Rust 重构的 AI 自主渗透测试平台（HarnessMM EDG/GDR/CCS + FreeHand 极简运行时 + BabelTele 强制通信）"
+    about = "ruoyi（若依）— Rust 重构的后台管理系统（HarnessMM EDG/GDR/CCS + FreeHand 极简运行时 + BabelTele 通信）"
 )]
 struct Cli {
     #[command(subcommand)]

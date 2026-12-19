@@ -175,8 +175,8 @@ fn seed_ext(db: &Db) -> Result<(), StoreError> {
         let now = now_string();
         let cats: &[(&str, i64, &str)] = &[
             ("默认", 0, "默认分类"),
-            ("Web 渗透", 10, "Web 应用渗透"),
-            ("内网渗透", 20, "内网横向"),
+            ("Web 应用", 10, "Web 应用管理"),
+            ("内网管理", 20, "内网主机管理"),
             ("移动端", 30, "APP 逆向与接口"),
             ("小程序", 40, "微信小程序"),
             ("资产测绘", 50, "纯侦察与资产盘点"),
@@ -349,7 +349,7 @@ fn seed_system(db: &Db) -> Result<(), StoreError> {
         &[("user_id", json!(2)), ("post_id", json!(4))],
     )?;
 
-    // 菜单（若依标准 + 若依渗透业务扩展）
+    // 菜单（若依标准 + 业务扩展）
     // (menu_id, name, parent, order, path, component, menu_type, perms, icon)
     let menus: &[(i64, &str, i64, i64, &str, &str, &str, &str, &str)] = &[
         (1, "系统管理", 0, 1, "system", "", "M", "", "system"),
@@ -520,10 +520,10 @@ fn seed_system(db: &Db) -> Result<(), StoreError> {
             "tool:gen:list",
             "code",
         ),
-        (4, "若依渗透", 0, 4, "business", "", "M", "", "bug"),
+        (4, "业务管理", 0, 4, "business", "", "M", "", "bug"),
         (
             200,
-            "渗透任务",
+            "任务管理",
             4,
             1,
             "task",
@@ -1900,7 +1900,7 @@ fn seed_system(db: &Db) -> Result<(), StoreError> {
         "sys_notice",
         &[
             ("notice_id", json!(2)),
-            ("notice_title", json!("关于授权渗透测试范围管理的公告")),
+            ("notice_title", json!("关于授权范围管理的公告")),
             ("notice_type", json!("1")),
             ("notice_content", json!("<p>Agent 申请的范围默认进入待审批状态，须由运营者在「范围管理」中批准后方可对目标发起请求；未批准范围一律按越界拦截。</p>")),
             ("status", json!("0")),
@@ -2864,7 +2864,7 @@ fn seed_business(db: &Db) -> Result<(), StoreError> {
         goal: "对授权演示目标进行越权测试，确认 /api/users 是否存在水平越权并登记可复现证据".into(),
         status: "completed".into(),
         mode: "llm".into(),
-        category: "Web 渗透".into(),
+        category: "Web 应用".into(),
         babel_tier: "BT-L2".into(),
         tokens_used: 2040,
         saved_tokens: 3480,
