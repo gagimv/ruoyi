@@ -9,6 +9,8 @@ pub struct Task {
     pub task_name: String,
     pub target: String,
     pub goal: String,
+    /// 任务描述 / 测试对象与背景（可含上传附件绝对路径）
+    pub description: String,
     /// pending | running | paused | completed | failed | stopped
     pub status: String,
     /// mock | llm

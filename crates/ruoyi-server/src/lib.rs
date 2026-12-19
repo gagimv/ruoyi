@@ -387,6 +387,11 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/business/task", post(routes::business::task_add))
         .route("/business/task", put(routes::business::task_edit))
+        .route(
+            "/business/task/upload",
+            post(routes::business::task_upload)
+                .layer(axum::extract::DefaultBodyLimit::max(128 * 1024 * 1024)),
+        )
         .route("/business/task/{task_id}/run", post(routes::run::task_run))
         .route(
             "/business/task/{task_id}/report",

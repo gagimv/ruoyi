@@ -782,6 +782,7 @@ CREATE INDEX IF NOT EXISTS idx_biz_llm_call_task ON biz_llm_call(task_id);
 
 /// 幂等列迁移（针对已存在的旧库补充新列）。
 pub const MIGRATIONS_SQL: &str = r#"
+ALTER TABLE biz_task ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT '';
 ALTER TABLE biz_task ADD COLUMN IF NOT EXISTS archived BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE biz_task ADD COLUMN IF NOT EXISTS archive_time TEXT NOT NULL DEFAULT '';
 ALTER TABLE biz_task ADD COLUMN IF NOT EXISTS dept_id BIGINT NOT NULL DEFAULT 0;

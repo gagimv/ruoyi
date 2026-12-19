@@ -2870,6 +2870,7 @@ fn seed_business(db: &Db) -> Result<(), StoreError> {
         task_name: "示例：用户接口越权测试（授权演示）".into(),
         target: "http://127.0.0.1:8080".into(),
         goal: "对授权演示目标进行越权测试，确认 /api/users 是否存在水平越权并登记可复现证据".into(),
+        description: "演示任务：用户接口越权测试背景与授权范围说明".into(),
         status: "completed".into(),
         mode: "llm".into(),
         category: "Web 应用".into(),

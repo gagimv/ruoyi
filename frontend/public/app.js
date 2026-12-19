@@ -2725,7 +2725,7 @@ registerAdminViews({ views, api, esc, dataTable, badge, toast, openModal, closeM
   openArtifactDataModal = artifactMod.openArtifactDataModal;
   const humanUI = createHumanUI({ $, esc, toast });
   // 新建任务改为模板引导 + 三步向导（对齐 Pojun）
-  const taskWizard = createTaskWizard({ humanUI, api, esc, toast, navigate, openWorkbench });
+  const taskWizard = createTaskWizard({ humanUI, api, apiMultipart, esc, toast, navigate, openWorkbench });
   openTaskQuickCreate = taskWizard.openTaskQuickCreate;
   const ctx = { humanUI, formatMessage, tf, shouldSubmitOnKey, $$, $, CHANNEL_LABEL, CHAT_SEND_MODE_OPTIONS, LOCALES, NAV, SEV_LABEL, STATUS_LABEL, api, apiMultipart, apiStream, applyTheme, badge, bindExchangeActions, chatSendModeHint, classifyArtifact, clearSession, closeModal, coverageGraphSvg, dataTable, downloadWithAuth, enterApp, esc, exchangeHtml, fmtSizeBytes, fmtTime, getChatSendMode, hasPerm, headersTable, loadCaptcha, lookup, mdLite, navigate, normalizeLang, openArtifactDataModal, openArtifactPreviewModal, openChangePasswordModal, openFindingDetail, openMfaModal, openModal, openProfileModal, openRevokeModal, openSearchModal, openTaskBatchCreate, openTaskQuickCreate, openTrafficExchangeModal, openWorkbench, parseHash, prettyBody, progressBar, registerAgentsViews, registerArtifactViewer, registerChatViews, registerFindingsViews, registerInfraViews, registerIntelViews, registerMonitorViews, registerSettingsViews, registerTrafficViews, renderShell, setChatSendMode, sevBadge, showLogin, state, statusBadge, subscribeChatSendMode, t, toast, tr, uiKey, views };
   registerAdminViews(ctx);

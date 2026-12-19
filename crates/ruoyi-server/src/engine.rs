@@ -482,6 +482,9 @@ async fn plan_round(
     if !hint_text.is_empty() {
         goal_text = format!("{goal_text}；人工纠偏：{hint_text}");
     }
+    if !task.description.trim().is_empty() {
+        goal_text = format!("{goal_text}\n任务描述：\n{}", task.description.trim());
+    }
     let use_llm = task.mode == "llm" && has_real_llm(state);
     let summaries: Vec<String> = if use_llm {
         let unmet: Vec<String> = gate
@@ -493,6 +496,7 @@ async fn plan_round(
         vars.insert("task_name".to_string(), task.task_name.clone());
         vars.insert("task_goal".to_string(), task.goal.clone());
         vars.insert("task_target".to_string(), task.target.clone());
+        vars.insert("task_description".to_string(), task.description.clone());
         vars.insert("date".to_string(), ruoyi_core::time::today_string());
         let planner_prompt = format!(
             "{}\n{}",
@@ -895,7 +899,7 @@ async fn execute_intent(
         .collect();
     let ctx_index = build_index(state, task_id);
     let ctx_summary = build_summary(state, task_id);
-    let goal_text = format!(
+    let mut goal_text = format!(
         "{}（意图：{}；目标：{}）\n{}",
         if constraints.is_empty() {
             task.goal.clone()
@@ -910,10 +914,14 @@ async fn execute_intent(
             format!("{ctx_index}\n{ctx_summary}")
         }
     );
+    if !task.description.trim().is_empty() {
+        goal_text = format!("{goal_text}\n任务描述：\n{}", task.description.trim());
+    }
     let mut vars = std::collections::HashMap::new();
     vars.insert("task_name".to_string(), task.task_name.clone());
     vars.insert("task_goal".to_string(), task.goal.clone());
     vars.insert("task_target".to_string(), task.target.clone());
+    vars.insert("task_description".to_string(), task.description.clone());
     vars.insert("date".to_string(), ruoyi_core::time::today_string());
     let (agent_key, agent_reason) = select_agent_for_intent(state, task, &intent);
     if agent_key != "worker" {

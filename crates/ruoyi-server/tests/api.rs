@@ -1359,6 +1359,107 @@ async fn upload_download_roundtrip() {
 }
 
 #[tokio::test]
+async fn task_attachment_upload_moves_into_workspace() {
+    let _guard = lock_tests();
+    let (state, dir) = test_state();
+    let app = build_router(state.clone());
+    let token = login(&app, "admin", "admin123").await;
+
+    let boundary = "RUOYIATTACHBOUNDARY";
+    let body = format!(
+        "--{b}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"notes.txt\"\r\nContent-Type: text/plain\r\n\r\nattachment-body-123\r\n--{b}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"second.log\"\r\nContent-Type: text/plain\r\n\r\nsecond-file\r\n--{b}--\r\n",
+        b = boundary
+    );
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/business/task/upload?scope=staging&id=draft-test-1")
+        .header("Authorization", format!("Bearer {token}"))
+        .header(
+            "Content-Type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(Body::from(body))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let v: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(v["code"], 200, "{v}");
+    let atts = v["data"]["attachments"].as_array().unwrap();
+    assert_eq!(atts.len(), 2, "{v}");
+    let abs1 = atts[0]["abs"].as_str().unwrap().to_string();
+    let abs2 = atts[1]["abs"].as_str().unwrap().to_string();
+    assert!(abs1.contains("draft-test-1"), "{abs1}");
+    assert!(abs1.ends_with("notes.txt"), "{abs1}");
+    assert!(std::path::Path::new(&abs1).is_file());
+    assert!(std::path::Path::new(&abs2).is_file());
+
+    let desc = format!(
+        "测试描述\n\n【上传文件（绝对路径）】 worker 可用 Read/Bash 按路径打开：\n- {abs1}（19 B）\n- {abs2}（11 B）\n"
+    );
+    let (_, created) = call(
+        &app,
+        Method::POST,
+        "/business/task",
+        Some(&token),
+        Some(json!({
+            "taskName": "附件任务",
+            "target": "http://127.0.0.1:8080",
+            "goal": "验证附件迁移",
+            "description": desc,
+            "uploadDraftId": "draft-test-1",
+            "mode": "llm"
+        })),
+    )
+    .await;
+    assert_eq!(created["code"], 200, "{created}");
+    let tid = created["data"]["taskId"].as_i64().unwrap();
+    let (_, task) = call(
+        &app,
+        Method::GET,
+        &format!("/business/task/{tid}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    let saved = task["data"]["task"]["description"].as_str().unwrap_or("");
+    assert!(
+        saved.contains(&format!("tasks/{tid}/uploads/notes.txt"))
+            || saved.contains(&format!("tasks\\{tid}\\uploads\\notes.txt")),
+        "description should point to task workspace: {saved}"
+    );
+    assert!(!saved.contains("draft-test-1"), "{saved}");
+    let new1 = state
+        .config
+        .data_dir
+        .join("tasks")
+        .join(tid.to_string())
+        .join("uploads")
+        .join("notes.txt");
+    let new2 = state
+        .config
+        .data_dir
+        .join("tasks")
+        .join(tid.to_string())
+        .join("uploads")
+        .join("second.log");
+    assert_eq!(
+        std::fs::read_to_string(&new1).unwrap(),
+        "attachment-body-123"
+    );
+    assert_eq!(std::fs::read_to_string(&new2).unwrap(), "second-file");
+    assert!(
+        !state
+            .config
+            .data_dir
+            .join("drafts")
+            .join("draft-test-1")
+            .exists()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn tunnel_cors_and_session_persistence() {
     let _guard = lock_tests();
     let (state, dir) = test_state();

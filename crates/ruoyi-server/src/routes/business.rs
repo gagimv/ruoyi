@@ -1,9 +1,11 @@
 //! 若依风格业务扩展接口（一）：任务、目标、意图、资产、漏洞、证据、范围。
 
 use crate::auth::{CurrentUser, require};
+use crate::routes::common::parse_multipart;
 use crate::state::AppState;
 use crate::util::{ApiResp, body_i64, body_str, csv_response, db_err, json_ok, ok_msg};
 use axum::extract::{Path, Query, State};
+use axum::http::HeaderMap;
 use axum::http::StatusCode;
 use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
 use axum::response::{IntoResponse, Response};
@@ -196,6 +198,15 @@ pub async fn task_add(
         "UPDATE biz_task SET dept_id = ? WHERE task_id = ?",
         &[json!(user.dept_id), json!(task_id)],
     );
+    let draft_id = {
+        let d = body_str(&body, "uploadDraftId");
+        if d.is_empty() {
+            body_str(&body, "draftId")
+        } else {
+            d
+        }
+    };
+    let _ = finalize_task_uploads(&state, task_id, &draft_id);
 
     // 目标拆解：显式 goals 或默认验收目标
     let goals = body
@@ -278,6 +289,192 @@ pub async fn task_add(
             .map_err(db_err)?;
     }
     json_ok(RuoYi::ok_msg_data("新增成功", json!({ "taskId": task_id })))
+}
+
+/// POST /business/task/upload?scope=staging&id=<draftId> — 新建任务前暂存附件（可多选）
+/// 文件落到 `<data_dir>/drafts/<draftId>/uploads/`，返回绝对路径供前端追加到任务描述；
+/// 创建任务时由 finalize_task_uploads 迁移到 `<data_dir>/tasks/<taskId>/uploads/`。
+pub async fn task_upload(
+    State(state): State<AppState>,
+    Extension(user): Extension<CurrentUser>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    body: bytes::Bytes,
+) -> ApiResp {
+    require(&user, "business:task:add")?;
+    let scope = q.get("scope").cloned().unwrap_or_else(|| "staging".into());
+    if scope != "staging" {
+        return Err(ApiError::bad_request("仅支持 scope=staging"));
+    }
+    let draft_id = q
+        .get("id")
+        .or_else(|| q.get("draftId"))
+        .cloned()
+        .unwrap_or_default();
+    if draft_id.is_empty()
+        || draft_id.len() > 64
+        || !draft_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(ApiError::bad_request("非法 id"));
+    }
+    let ct = headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let parts = parse_multipart(&ct, &body)?;
+    let files: Vec<&crate::routes::common::MultipartPart> =
+        parts.iter().filter(|p| p.filename.is_some()).collect();
+    if files.is_empty() {
+        return Err(ApiError::bad_request("缺少上传文件（表单字段 file）"));
+    }
+    let dir = state
+        .config
+        .data_dir
+        .join("drafts")
+        .join(&draft_id)
+        .join("uploads");
+    std::fs::create_dir_all(&dir).map_err(|e| ApiError::error(format!("创建暂存目录失败: {e}")))?;
+    let mut attachments = Vec::new();
+    for part in files {
+        if part.data.len() > 64 * 1024 * 1024 {
+            return Err(ApiError::bad_request("单个附件超过 64MB 限制"));
+        }
+        let raw_name = part.filename.clone().unwrap_or_else(|| "upload.bin".into());
+        let name = raw_name
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if name.is_empty() || name == "." || name == ".." {
+            continue;
+        }
+        let p = std::path::Path::new(&name);
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+        let ext = p
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|e| format!(".{e}"))
+            .unwrap_or_default();
+        let mut dest = dir.join(&name);
+        let mut i = 1usize;
+        while dest.exists() {
+            dest = dir.join(format!("{stem}-{i}{ext}"));
+            i += 1;
+            if i > 10000 {
+                return Err(ApiError::bad_request("同名附件过多"));
+            }
+        }
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest)
+            .map_err(|e| ApiError::error(format!("保存附件失败: {e}")))?;
+        std::io::Write::write_all(&mut f, &part.data)
+            .map_err(|e| ApiError::error(format!("写入附件失败: {e}")))?;
+        let abs = std::fs::canonicalize(&dest)
+            .unwrap_or_else(|_| dest.clone())
+            .display()
+            .to_string();
+        let base = dest
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&name)
+            .to_string();
+        attachments.push(json!({
+            "name": base,
+            "path": format!("uploads/{base}"),
+            "size": part.data.len(),
+            "abs": abs
+        }));
+    }
+    json_ok(RuoYi::ok_data(json!({ "attachments": attachments })))
+}
+
+/// 把暂存附件迁移到任务工作目录，并把描述中的旧绝对路径替换为新路径。
+pub(crate) fn finalize_task_uploads(
+    state: &AppState,
+    task_id: i64,
+    draft_id: &str,
+) -> Result<(), ApiError> {
+    let draft_id = draft_id.trim();
+    if draft_id.is_empty()
+        || draft_id.len() > 64
+        || !draft_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Ok(());
+    }
+    let src_dir = state
+        .config
+        .data_dir
+        .join("drafts")
+        .join(draft_id)
+        .join("uploads");
+    if !src_dir.is_dir() {
+        return Ok(());
+    }
+    let dst_dir = state
+        .config
+        .data_dir
+        .join("tasks")
+        .join(task_id.to_string())
+        .join("uploads");
+    std::fs::create_dir_all(&dst_dir)
+        .map_err(|e| ApiError::error(format!("创建任务附件目录失败: {e}")))?;
+    let src_abs = std::fs::canonicalize(&src_dir).unwrap_or_else(|_| src_dir.clone());
+    let dst_abs = std::fs::canonicalize(&dst_dir).unwrap_or_else(|_| dst_dir.clone());
+    if let Ok(entries) = std::fs::read_dir(&src_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            let p = std::path::Path::new(&name);
+            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+            let ext = p
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|e| format!(".{e}"))
+                .unwrap_or_default();
+            let mut dest = dst_dir.join(&name);
+            let mut i = 1usize;
+            while dest.exists() {
+                dest = dst_dir.join(format!("{stem}-{i}{ext}"));
+                i += 1;
+                if i > 10000 {
+                    break;
+                }
+            }
+            if std::fs::rename(&path, &dest).is_err() && std::fs::copy(&path, &dest).is_ok() {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+    let old_prefix = src_abs.to_string_lossy().to_string();
+    let new_prefix = dst_abs.to_string_lossy().to_string();
+    if let Ok(Some(row)) = state.db.query_one(
+        "SELECT description FROM biz_task WHERE task_id = ?",
+        &[json!(task_id)],
+    ) {
+        if let Some(desc) = row["description"].as_str() {
+            if desc.contains(&old_prefix) {
+                let new_desc = desc.replace(&old_prefix, &new_prefix);
+                let _ = state.db.execute(
+                    "UPDATE biz_task SET description = ? WHERE task_id = ?",
+                    &[json!(new_desc), json!(task_id)],
+                );
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&src_dir);
+    let _ = std::fs::remove_dir(state.config.data_dir.join("drafts").join(draft_id));
+    Ok(())
 }
 
 pub async fn task_edit(

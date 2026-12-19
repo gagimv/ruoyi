@@ -3033,6 +3033,7 @@ pub async fn task_from_template(
         task_name,
         target: target.clone(),
         goal: goal.clone(),
+        description: body_str(&body, "description"),
         status: "pending".into(),
         mode,
         category: tpl["c"].as_str().unwrap_or("默认").to_string(),
@@ -3047,6 +3048,15 @@ pub async fn task_from_template(
         "UPDATE biz_task SET dept_id = ? WHERE task_id = ?",
         &[json!(dept_id), json!(task_id)],
     );
+    let draft_id = {
+        let d = body_str(&body, "uploadDraftId");
+        if d.is_empty() {
+            body_str(&body, "draftId")
+        } else {
+            d
+        }
+    };
+    let _ = crate::routes::business::finalize_task_uploads(&state, task_id, &draft_id);
     state
         .db
         .create_goal(&Goal {

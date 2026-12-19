@@ -8,7 +8,22 @@
  *   openWorkbench: (id:any)=>Promise<void>, state: any,
  * }} deps
  */
-export function createTaskWizard({ humanUI, api, esc, toast, navigate, openWorkbench }) {
+export function createTaskWizard({ humanUI, api, apiMultipart, esc, toast, navigate, openWorkbench }) {
+  const UPLOAD_MARKER = "【上传文件（绝对路径）】";
+  function fmtBytes(n) {
+    if (n >= 1 << 20) return (n / (1 << 20)).toFixed(1) + " MB";
+    if (n >= 1 << 10) return (n / (1 << 10)).toFixed(1) + " KB";
+    return n + " B";
+  }
+  function appendUploads(desc, atts) {
+    const bullets = atts.map((a) => "- " + (a.abs ?? a.path) + "（" + fmtBytes(a.size) + "）").join("\n");
+    if (desc.includes(UPLOAD_MARKER)) {
+      return desc.replace(/\s*$/, "") + "\n" + bullets + "\n";
+    }
+    const head = desc.trim() ? desc.replace(/\s*$/, "") + "\n\n" : "";
+    return head + UPLOAD_MARKER + " worker 可用 Read/Bash 按路径打开：\n" + bullets + "\n";
+  }
+
   /** 打开新建任务向导 */
   async function openTaskQuickCreate() {
     let templates = [];
@@ -23,6 +38,9 @@ export function createTaskWizard({ humanUI, api, esc, toast, navigate, openWorkb
       mode: "llm",
       category: "默认",
       babelTier: "BT-L2",
+      draftId: "",
+      uploadCount: 0,
+      uploading: false,
     };
 
     function applyTemplate(t) {
@@ -59,7 +77,18 @@ export function createTaskWizard({ humanUI, api, esc, toast, navigate, openWorkb
         humanUI.field("任务名称", '<input class="hu-input" id="w-name" placeholder="如：Acme 官网越权测试" value="' + esc(f.name) + '"/>') +
         humanUI.field("测试目标（授权范围内）", '<input class="hu-input mono" id="w-target" value="' + esc(f.target) + '"/>', "只测试书面授权范围内的资产", true) +
         "</div>" +
-        humanUI.field("描述 / 测试对象与背景", '<textarea class="hu-input" id="w-desc" rows="4" placeholder="测试对象、背景、已授权范围…">' + esc(f.description) + "</textarea>") +
+        humanUI.field(
+          "描述 / 测试对象与背景",
+          '<textarea class="hu-input" id="w-desc" rows="4" placeholder="测试对象、背景、已授权范围…">' + esc(f.description) + "</textarea>" +
+            '<div class="hu-upload-row" style="display:flex;align-items:center;gap:8px;margin-top:8px;flex-wrap:wrap">' +
+            '<input type="file" id="w-file" multiple style="display:none"/>' +
+            '<button type="button" class="btn btn-sm" id="w-upload-btn"' + (f.uploading ? " disabled" : "") + ">" + (f.uploading ? "上传中…" : "📎 上传文件") + "</button>" +
+            '<span class="hu-hint" id="w-upload-hint">' +
+            (f.uploadCount > 0
+              ? "已上传 " + f.uploadCount + " 个文件，绝对路径已追加到描述末尾（可编辑）"
+              : "可多选；上传后把文件的绝对路径追加到描述，供 worker 用 Read/Bash 打开") +
+            "</span></div>",
+        ) +
         humanUI.field("验收目标", '<textarea class="hu-input" id="w-goal" rows="3" placeholder="要验证什么、交付什么证据">' + esc(f.goal) + "</textarea>", "", true) +
         '<div class="hu-grid-2">' +
         humanUI.field("执行模式", '<select class="hu-input" id="w-mode"><option value="llm" selected>llm（真实 LLM 通道）</option></select>', "需先在「LLM 通道池」配置并激活一个 Base URL 非空的真实通道") +
@@ -77,6 +106,7 @@ export function createTaskWizard({ humanUI, api, esc, toast, navigate, openWorkb
         '<div class="hu-hint">描述：' + esc(f.description || "(空)") + "</div>" +
         '<div class="hu-hint">验收目标：' + esc(f.goal || "(空)") + "</div>" +
         '<div class="hu-hint">分类：' + esc(f.category) + " · 档位：" + esc(f.babelTier) + "</div>" +
+        (f.uploadCount > 0 ? '<div class="hu-hint">已附带 ' + f.uploadCount + " 个上传文件（路径已写入描述，创建后迁入任务工作目录）</div>" : "") +
         "</div>" +
         (f.templateId ? '<p class="hu-hint">将套用模板 Playbook，创建时自动写入初始意图。</p>' : '<p class="hu-hint">未选模板：将创建一个空任务，可在工作台添加意图。</p>') +
         '<div class="hu-hint">创建后进入任务工作台，可在那里配置范围、Agent 与 LLM 绑定；未配置真实 LLM 通道时引擎会拒绝启动并提示原因。</div>';
@@ -90,6 +120,37 @@ export function createTaskWizard({ humanUI, api, esc, toast, navigate, openWorkb
       const t = v("w-tier"); if (t) f.babelTier = t;
     }
 
+    async function uploadFiles(files) {
+      if (!files || files.length === 0) return;
+      if (!f.draftId) {
+        f.draftId = (globalThis.crypto && globalThis.crypto.randomUUID)
+          ? globalThis.crypto.randomUUID()
+          : "d" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+      }
+      sync();
+      f.uploading = true;
+      humanUI.rerender();
+      rebind();
+      try {
+        const fd = new FormData();
+        for (const file of files) fd.append("file", file);
+        const r = await apiMultipart("/business/task/upload?scope=staging&id=" + encodeURIComponent(f.draftId), fd);
+        const atts = r.data?.attachments || [];
+        if (!atts.length) throw new Error("未返回附件信息");
+        f.description = appendUploads(f.description, atts);
+        f.uploadCount += atts.length;
+        toast("已上传 " + atts.length + " 个文件，绝对路径已追加到描述");
+      } catch (e) {
+        toast("上传失败：" + e.message, "err");
+      } finally {
+        f.uploading = false;
+        humanUI.rerender();
+        rebind();
+        const fi = document.getElementById("w-file");
+        if (fi) fi.value = "";
+      }
+    }
+
     async function create() {
       sync();
       if (!f.name.trim() || !f.target.trim() || !f.goal.trim()) { toast("请填写任务名称、目标与验收目标", "err"); return; }
@@ -99,11 +160,13 @@ export function createTaskWizard({ humanUI, api, esc, toast, navigate, openWorkb
           r = await api("/business/task/from-template", { method: "POST", body: {
             templateId: Number(f.templateId), taskName: f.name.trim(), target: f.target.trim(),
             description: f.description, goal: f.goal, mode: f.mode, category: f.category, babelTier: f.babelTier,
+            uploadDraftId: f.draftId || undefined,
           }});
         } else {
           r = await api("/business/task", { method: "POST", body: {
             taskName: f.name.trim(), target: f.target.trim(), goal: f.goal,
             description: f.description, mode: f.mode, category: f.category || "默认", babelTier: f.babelTier,
+            uploadDraftId: f.draftId || undefined,
           }});
         }
         toast("任务创建成功 #" + (r.data?.taskId ?? ""));
@@ -157,6 +220,10 @@ export function createTaskWizard({ humanUI, api, esc, toast, navigate, openWorkb
             if (t) { sync(); applyTemplate(t); }
           };
         });
+        const upBtn = document.getElementById("w-upload-btn");
+        const fi = document.getElementById("w-file");
+        if (upBtn && fi) upBtn.onclick = () => fi.click();
+        if (fi) fi.onchange = () => uploadFiles(fi.files);
       }, 0);
     }
     rebind();
