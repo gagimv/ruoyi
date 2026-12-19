@@ -1316,7 +1316,13 @@ async fn docx_finding_lifecycle_and_platform_modules() {
     // 真实化策略：未配置 Base URL 的通道不再走 Mock 透传，连通性测试明确失败
     assert_eq!(llt["data"]["ok"], false, "{llt}");
     assert_eq!(llt["data"]["mock"], false, "{llt}");
-    assert!(llt["data"]["error"].as_str().unwrap_or("").contains("Base URL"), "{llt}");
+    assert!(
+        llt["data"]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Base URL"),
+        "{llt}"
+    );
     let _ = call(
         &app,
         Method::DELETE,
