@@ -1,5 +1,5 @@
 //! 平台化扩展接口（二）：技能包、MCP、自定义工具、通知、漏洞情报、知识库、任务模板/归档、
-//! LLM 通道池、探索图谱/覆盖/前沿/活动流、评测自检、MFA/会话吊销/初始化。
+//! LLM 通道池、探索图谱/覆盖/前沿/活动流、评测自检、MFA/会话吊销。
 
 use crate::auth::{CurrentUser, require};
 use crate::state::AppState;
@@ -3841,81 +3841,6 @@ pub async fn session_revoke_current(
 ) -> ApiResp {
     state.tokens.remove(&user.token_id);
     json_ok(RuoYi::ok_msg("当前会话已吊销，请重新登录"))
-}
-
-pub async fn auth_status(State(state): State<AppState>) -> ApiResp {
-    let initialized = state
-        .db
-        .config_by_key("sys.account.initialized")
-        .ok()
-        .flatten()
-        .map(|v| v == "true")
-        .unwrap_or(false);
-    json_ok(RuoYi::ok_data(json!({
-        "initialized": initialized,
-        "defaultAdmin": "admin",
-        "hint": if initialized { "系统已完成初始化" } else { "首次部署可调用 POST /auth/init 设置管理员密码（默认 admin/admin123 仅用于演示）" }
-    })))
-}
-
-pub async fn auth_init(State(state): State<AppState>, Json(body): Json<Value>) -> ApiResp {
-    let initialized = state
-        .db
-        .config_by_key("sys.account.initialized")
-        .ok()
-        .flatten()
-        .map(|v| v == "true")
-        .unwrap_or(false);
-    if initialized {
-        return Err(ApiError::warn("系统已完成初始化，不能重复初始化"));
-    }
-    let password = body_str(&body, "password");
-    if password.chars().count() < 8 {
-        return Err(ApiError::bad_request("管理员密码长度至少 8 位"));
-    }
-    state
-        .db
-        .update(
-            "sys_user",
-            "user_id",
-            1,
-            &[
-                (
-                    "password",
-                    json!(ruoyi_core::crypto::hash_password(&password)),
-                ),
-                ("update_time", json!(now_string())),
-            ],
-        )
-        .map_err(db_err)?;
-    let exists = state
-        .db
-        .query_one(
-            "SELECT config_id AS id FROM sys_config WHERE config_key = 'sys.account.initialized'",
-            &[],
-        )
-        .map_err(db_err)?;
-    if exists.is_some() {
-        state.db.execute("UPDATE sys_config SET config_value = 'true' WHERE config_key = 'sys.account.initialized'", &[]).map_err(db_err)?;
-    } else {
-        state
-            .db
-            .insert(
-                "sys_config",
-                &[
-                    ("config_name", json!("系统初始化完成标记")),
-                    ("config_key", json!("sys.account.initialized")),
-                    ("config_value", json!("true")),
-                    ("config_type", json!("Y")),
-                    ("create_by", json!("system")),
-                    ("create_time", json!(now_string())),
-                    ("remark", json!("首次 /auth/init 设置管理员密码后自动写入")),
-                ],
-            )
-            .map_err(db_err)?;
-    }
-    state.tokens.remove_by_user(1);
-    json_ok(RuoYi::ok_msg("管理员密码已初始化，请使用新密码登录"))
 }
 
 #[allow(dead_code)]

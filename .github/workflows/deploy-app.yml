@@ -40,6 +40,9 @@ env:
   APP_ADDR: "0.0.0.0:8080"
   DATA_DIR: ${{ github.workspace }}/.app-data
   PG_DSN: "postgres://ruoyi:ruoyi@127.0.0.1:5432/ruoyi?sslmode=disable"
+  # 初始管理员账号/密码来自仓库 Secrets（不再在代码或页面里暴露默认口令）
+  RUOYI_ADMIN_USERNAME: ${{ secrets.RUOYI_ADMIN_USERNAME }}
+  RUOYI_ADMIN_PASSWORD: ${{ secrets.RUOYI_ADMIN_PASSWORD }}
 
 jobs:
   serve:
@@ -94,9 +97,11 @@ jobs:
           RUOYI_PG_DSN: ${{ env.PG_DSN }}
         run: |
           set -euo pipefail
+          [ -n "${RUOYI_ADMIN_USERNAME:-}" ] || { echo "::error::缺少 secrets.RUOYI_ADMIN_USERNAME（初始管理员账号）"; exit 1; }
+          [ -n "${RUOYI_ADMIN_PASSWORD:-}" ] || { echo "::error::缺少 secrets.RUOYI_ADMIN_PASSWORD（初始管理员密码）"; exit 1; }
           mkdir -p "${DATA_DIR}"
           ./target/release/ruoyi migrate --pg-dsn "${PG_DSN}"
-          echo "✓ migrate + seed 完成"
+          echo "✓ migrate + seed 完成（管理员账号来自 secrets）"
 
       - name: Start ruoyi API
         env:

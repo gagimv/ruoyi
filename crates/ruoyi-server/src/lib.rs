@@ -63,8 +63,6 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::advanced::terminal_ws),
         )
         .route("/version", get(version))
-        .route("/auth/status", get(routes::platform2::auth_status))
-        .route("/auth/init", post(routes::platform2::auth_init))
         .route("/mfa/verify", post(routes::auth::mfa_verify))
         .route("/i18n/locales", get(routes::p2::i18n_locales))
         .route("/i18n/messages", get(routes::p2::i18n_messages))

@@ -321,15 +321,14 @@ function showLogin(msg = "") {
           '<form id="login-form" class="login-form" novalidate>' +
             '<h4 class="ry-login-title">登录：</h4>' +
             '<p class="ry-login-sub">你若不离不弃，我必生死相依</p>' +
-            '<label>' + t("login.username", "用户名") + '<input id="login-username" autocomplete="username" value="admin" placeholder="用户名" aria-required="true" aria-describedby="login-user-err"/><span class="field-error" id="login-user-err" role="alert"></span></label>' +
-            '<label>' + t("login.password", "密码") + '<span class="input-wrap"><input id="login-password" type="password" autocomplete="current-password" value="admin123" placeholder="密码" aria-required="true" aria-describedby="login-pass-err"/><button type="button" class="icon-btn" id="login-pw-toggle" aria-label="显示或隐藏密码">◉</button></span><span class="field-error" id="login-pass-err" role="alert"></span></label>' +
+            '<label>' + t("login.username", "用户名") + '<input id="login-username" autocomplete="username" value="" placeholder="用户名" aria-required="true" aria-describedby="login-user-err"/><span class="field-error" id="login-user-err" role="alert"></span></label>' +
+            '<label>' + t("login.password", "密码") + '<span class="input-wrap"><input id="login-password" type="password" autocomplete="current-password" value="" placeholder="密码" aria-required="true" aria-describedby="login-pass-err"/><button type="button" class="icon-btn" id="login-pw-toggle" aria-label="显示或隐藏密码">◉</button></span><span class="field-error" id="login-pass-err" role="alert"></span></label>' +
             '<div id="captcha-row" class="captcha-row" style="display:none"><label>验证码<input id="login-code" maxlength="5" placeholder="验证码" /></label><img id="captcha-img" alt="验证码" title="点击刷新" /></div>' +
             '<div id="mfa-row" class="captcha-row" style="display:none"><label>MFA 验证码 / 恢复码<input id="mfa-code" placeholder="6 位 TOTP 或恢复码" /></label></div>' +
             '<button class="btn btn-primary btn-block" type="submit" id="login-btn">登 录</button>' +
             '<div id="login-msg" class="login-msg">' + esc(msg) + "</div>" +
           '</form>' +
           '<div id="login-providers" class="login-providers" style="display:none"></div>' +
-          '<div id="init-box" style="display:none" class="login-init"><b>首次初始化</b><p class="hint">设置管理员密码（至少 8 位）完成初始化</p><div class="form-grid"><input id="init-pass" type="password" placeholder="新管理员密码"/><button class="btn btn-primary" id="init-btn">初始化</button></div></div>' +
         '</div>' +
       '</div>' +
     '</div>';
@@ -338,24 +337,6 @@ function showLogin(msg = "") {
     localStorage.setItem("ruoyi_theme", state.theme);
     applyTheme();
     showLogin(msg);
-  };
-  api("/auth/status", { auth: false })
-    .then((st) => {
-      if (st.data && st.data.initialized === false) {
-        const box = $("#init-box");
-        if (box) box.style.display = "block";
-      }
-    })
-    .catch(() => {});
-  const initBtn = $("#init-btn");
-  if (initBtn) initBtn.onclick = async () => {
-    try {
-      await api("/auth/init", { method: "POST", auth: false, body: { password: $("#init-pass").value } });
-      toast("初始化完成，请登录");
-      showLogin("初始化完成，请使用新密码登录");
-    } catch (e) {
-      toast(e.message, "err");
-    }
   };
   loadCaptcha();
   $("#captcha-img").addEventListener("click", loadCaptcha);

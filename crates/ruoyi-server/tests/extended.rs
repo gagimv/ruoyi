@@ -1495,32 +1495,6 @@ async fn docx_finding_lifecycle_and_platform_modules() {
     .await;
     assert!(admin_list["total"].as_i64().unwrap() >= 2);
 
-    // ---------- 首次初始化 ----------
-    let (_, st0) = call(&app, Method::GET, "/auth/status", None, None).await;
-    assert_eq!(st0["data"]["initialized"], false);
-    let (_, init) = call(
-        &app,
-        Method::POST,
-        "/auth/init",
-        None,
-        Some(json!({"password": "NewAdmin@2026"})),
-    )
-    .await;
-    assert_eq!(init["code"], 200, "{init}");
-    let (_, st1) = call(&app, Method::GET, "/auth/status", None, None).await;
-    assert_eq!(st1["data"]["initialized"], true);
-    let (_, init2) = call(
-        &app,
-        Method::POST,
-        "/auth/init",
-        None,
-        Some(json!({"password": "Another@2026"})),
-    )
-    .await;
-    assert_eq!(init2["code"], 601);
-    let new_token = login(&app, "admin", "NewAdmin@2026").await;
-    assert!(!new_token.is_empty());
-
     let _ = std::fs::remove_dir_all(&dir);
 }
 

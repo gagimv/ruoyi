@@ -184,7 +184,9 @@ fn migrate(pg_dsn: Option<String>) -> Result<()> {
         db.count("biz_finding", "", &[])?,
         db.count("biz_agent", "", &[])?
     );
-    println!("默认管理员：admin / admin123（请首次登录后立即修改密码）");
+    println!(
+        "初始管理员账号/密码由环境变量 RUOYI_ADMIN_USERNAME / RUOYI_ADMIN_PASSWORD 注入（仅首次空库 seed 生效）"
+    );
     Ok(())
 }
 
@@ -228,7 +230,7 @@ async fn serve(
     println!("  BaseURL : http://{addr}");
     println!("  数据库  : PostgreSQL {dsn_display}（外部持久化，跨 GitHub Actions 接棒不丢数据）");
     println!("  数据目录: {data_dir}");
-    println!("  默认账号: admin / admin123");
+    println!("  初始账号: 由 RUOYI_ADMIN_USERNAME / RUOYI_ADMIN_PASSWORD 配置");
     println!("  健康检查: GET /health   版本: GET /version");
     println!("  登录流程: GET /captchaImage -> POST /login -> GET /getInfo -> GET /getRouters");
     println!(

@@ -33,6 +33,8 @@ jobs:
       RUOYI_JWT_SECRET: ${{ secrets.RUOYI_JWT_SECRET }}
       RUOYI_CORS_ORIGINS: ${{ vars.RUOYI_CORS_ORIGINS || '*' }}
       RUOYI_DATA_DIR: data
+      RUOYI_ADMIN_USERNAME: ${{ secrets.RUOYI_ADMIN_USERNAME }}
+      RUOYI_ADMIN_PASSWORD: ${{ secrets.RUOYI_ADMIN_PASSWORD }}
       KEEPALIVE_MINUTES: ${{ github.event.inputs.keepalive_minutes || '30' }}
     steps:
       - name: Check required secrets

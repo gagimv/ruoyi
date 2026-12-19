@@ -259,20 +259,28 @@ fn seed_system(db: &Db) -> Result<(), StoreError> {
         )?;
     }
 
-    // 用户（口令均为 admin123）
+    // 初始管理员账号/密码：由 GitHub Actions Secrets 注入的环境变量提供，未设置时回退演示默认值
+    let admin_username = std::env::var("RUOYI_ADMIN_USERNAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "admin".to_string());
+    let admin_password = std::env::var("RUOYI_ADMIN_PASSWORD")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "admin123".to_string());
     db.insert(
         "sys_user",
         &[
             ("user_id", json!(1)),
             ("dept_id", json!(103)),
-            ("user_name", json!("admin")),
+            ("user_name", json!(admin_username)),
             ("nick_name", json!("若依")),
             ("user_type", json!("00")),
             ("email", json!("ry@163.com")),
             ("phonenumber", json!("15888888888")),
             ("sex", json!("1")),
             ("avatar", json!("")),
-            ("password", json!(hash_password("admin123"))),
+            ("password", json!(hash_password(&admin_password))),
             ("status", json!("0")),
             ("del_flag", json!("0")),
             ("create_by", json!("admin")),
