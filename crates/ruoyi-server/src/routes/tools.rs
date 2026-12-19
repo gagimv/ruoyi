@@ -408,6 +408,15 @@ pub fn evaluate_action(
             }
         }
     };
+    // 新增的内置正则策略中 action=judge 表示交给安全裁判研判：
+    // 这里把 judge 解析为 judge_heuristic 的实际裁决（破坏性命令 block、写操作 ask），
+    // 否则下游只识别 block/ask，judge 会被当成放行。
+    let (action, layer, reason) = if action == "judge" {
+        let v = judge_heuristic(kind, text);
+        (v.action, "judge".to_string(), v.reason)
+    } else {
+        (action, layer, reason)
+    };
     if action == "block" {
         return Ok(EvalOutcome {
             action,

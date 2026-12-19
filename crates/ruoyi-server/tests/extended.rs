@@ -1275,6 +1275,20 @@ async fn docx_finding_lifecycle_and_platform_modules() {
     assert_eq!(rst["code"], 200);
 
     // ---------- LLM 通道池 ----------
+    // 种子已执行真实化迁移（移除 mock 通道），测试自行建一个离线通道验证池与连通性接口
+    let (_, ladd) = call(
+        &app,
+        Method::POST,
+        "/business/llm/profile",
+        Some(&token),
+        Some(json!({
+            "profileName": "测试离线通道", "baseUrl": "", "apiKey": "",
+            "model": "mock-ruoyi-agent", "status": "0", "isDefault": true, "remark": "integration test"
+        })),
+    )
+    .await;
+    assert_eq!(ladd["code"], 200, "{ladd}");
+    let test_pid = ladd["data"]["profileId"].as_i64().unwrap_or(0);
     let (_, pool) = call(
         &app,
         Method::GET,
@@ -1283,8 +1297,14 @@ async fn docx_finding_lifecycle_and_platform_modules() {
         None,
     )
     .await;
-    assert_eq!(pool["data"]["profiles"].as_array().unwrap().len(), 1);
-    assert_eq!(pool["data"]["profiles"][0]["available"], true);
+    let profiles = pool["data"]["profiles"].as_array().unwrap();
+    assert!(profiles.len() >= 1, "{pool}");
+    assert!(
+        profiles
+            .iter()
+            .any(|p| p["available"].as_bool().unwrap_or(false)),
+        "{pool}"
+    );
     let (_, llt) = call(
         &app,
         Method::POST,
@@ -1293,8 +1313,18 @@ async fn docx_finding_lifecycle_and_platform_modules() {
         Some(json!({})),
     )
     .await;
-    assert_eq!(llt["data"]["ok"], true);
-    assert_eq!(llt["data"]["mock"], true);
+    // 真实化策略：未配置 Base URL 的通道不再走 Mock 透传，连通性测试明确失败
+    assert_eq!(llt["data"]["ok"], false, "{llt}");
+    assert_eq!(llt["data"]["mock"], false, "{llt}");
+    assert!(llt["data"]["error"].as_str().unwrap_or("").contains("Base URL"), "{llt}");
+    let _ = call(
+        &app,
+        Method::DELETE,
+        &format!("/business/llm/profile/{test_pid}"),
+        Some(&token),
+        None,
+    )
+    .await;
     let (_, recs) = call(
         &app,
         Method::GET,
