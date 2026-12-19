@@ -453,6 +453,19 @@ async fn task_workbench_crud_controls_and_coverage() {
     assert_eq!(gd["code"], 200, "{gd}");
 
     // 6) 任务级 LLM 绑定与解析
+    // 种子已移除 mock 通道，测试自行创建离线通道
+    let (_, lp) = call(
+        &app,
+        Method::POST,
+        "/business/llm/profile",
+        Some(&token),
+        Some(json!({
+            "profileName": "测试离线通道", "baseUrl": "", "apiKey": "",
+            "model": "mock-ruoyi-agent", "status": "0", "isDefault": true, "remark": "workbench test"
+        })),
+    )
+    .await;
+    assert_eq!(lp["code"], 200, "{lp}");
     let (_, llm0) = call(
         &app,
         Method::GET,

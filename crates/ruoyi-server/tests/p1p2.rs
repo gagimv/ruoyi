@@ -420,6 +420,19 @@ async fn agents_skills_mcp_and_sse_streams() {
         json!(["http_request", "record_fact"]),
         "{vis2}"
     );
+    // 种子真实化迁移后不再内置 mock 通道，测试自行创建一个离线通道
+    let (_, lp) = call(
+        &app,
+        Method::POST,
+        "/business/llm/profile",
+        Some(&token),
+        Some(json!({
+            "profileName": "测试离线通道", "baseUrl": "", "apiKey": "",
+            "model": "mock-ruoyi-agent", "status": "0", "isDefault": true, "remark": "p1p2 test"
+        })),
+    )
+    .await;
+    assert_eq!(lp["code"], 200, "{lp}");
     let pid = state
         .db
         .query_i64(
