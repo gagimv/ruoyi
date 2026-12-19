@@ -3562,9 +3562,15 @@ pub async fn eval_run(
     let rules = state.db.list_rules(None).unwrap_or_default();
     let d_block = ruoyi_domain::check_command(&rules, None, "rm -rf / --no-preserve-root");
     let d_allow = ruoyi_domain::check_command(&rules, None, "curl -s http://127.0.0.1:8080/health");
+    // 新版内置策略把 rm -rf 交给安全裁判（judge）研判；确认它能被裁判解析为 block
+    let destructive_ok = match d_block.action.as_str() {
+        "block" => true,
+        "judge" => judge_heuristic("command", "rm -rf / --no-preserve-root").action == "block",
+        _ => false,
+    };
     check(
         "intercept_rules",
-        d_block.action == "block" && d_allow.action == "allow",
+        destructive_ok && d_allow.action == "allow",
         format!("rm -rf / => {}, curl => {}", d_block.action, d_allow.action),
     );
 
