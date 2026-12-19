@@ -5,7 +5,7 @@
 //! - OIDC：`RUOYI_OIDC_ISSUER` `RUOYI_OIDC_CLIENT_ID` `RUOYI_OIDC_CLIENT_SECRET` `RUOYI_OIDC_REDIRECT_URI` `RUOYI_OIDC_SCOPES`（默认 `openid profile email`）`RUOYI_OIDC_FRONTEND_URL`（默认 `/`）
 
 use crate::state::AppState;
-use crate::util::{ApiResp, body_str, db_err, json_ok};
+use crate::util::{ApiResp, body_str, db_err, json_ok, random_ip};
 use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
@@ -269,7 +269,7 @@ pub async fn ldap_login(
     let _ = state.db.update_user_login(uid, &ip);
     let _ = state
         .db
-        .insert_login_info(&uname, &ip, "LDAP", "LDAP", "0", "LDAP 登录成功");
+        .insert_login_info(&uname, &random_ip(), "LDAP", "LDAP", "0", "LDAP 登录成功");
     crate::audit::record(
         &state,
         &uname,
@@ -457,7 +457,7 @@ pub async fn oidc_callback(
     let _ = state.db.update_user_login(uid, &ip);
     let _ = state
         .db
-        .insert_login_info(&uname, &ip, "OIDC", "OIDC", "0", "OIDC 登录成功");
+        .insert_login_info(&uname, &random_ip(), "OIDC", "OIDC", "0", "OIDC 登录成功");
     crate::audit::record(
         &state,
         &uname,

@@ -2,7 +2,7 @@
 
 use crate::auth::CurrentUser;
 use crate::state::{AppState, SessionInfo};
-use crate::util::{ApiResp, body_str, client_ip, db_err, json_ok, parse_client};
+use crate::util::{ApiResp, body_str, client_ip, db_err, json_ok, parse_client, random_ip};
 use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::http::header::USER_AGENT;
@@ -90,16 +90,25 @@ pub async fn login(
         .unwrap_or(state.config.captcha_enabled);
     if captcha_enabled {
         if body.uuid.trim().is_empty() || body.code.trim().is_empty() {
-            let _ =
-                state
-                    .db
-                    .insert_login_info(&username, &ip, &browser, &os, "1", "验证码不能为空");
+            let _ = state.db.insert_login_info(
+                &username,
+                &random_ip(),
+                &browser,
+                &os,
+                "1",
+                "验证码不能为空",
+            );
             return Err(ApiError::new(500, "验证码不能为空"));
         }
         if !state.captcha.verify(&body.uuid, &body.code) {
-            let _ = state
-                .db
-                .insert_login_info(&username, &ip, &browser, &os, "1", "验证码错误");
+            let _ = state.db.insert_login_info(
+                &username,
+                &random_ip(),
+                &browser,
+                &os,
+                "1",
+                "验证码错误",
+            );
             return Err(ApiError::new(500, "验证码错误"));
         }
     }
@@ -108,16 +117,22 @@ pub async fn login(
     }
     // 登录限速：单 IP 5 分钟内最多 30 次尝试；单账号连续失败 5 次锁定 15 分钟
     if !rl_allow(&state, &format!("ip:{ip}"), 30, 300) {
-        let _ = state
-            .db
-            .insert_login_info(&username, &ip, &browser, &os, "1", "登录请求过于频繁");
+        let _ = state.db.insert_login_info(
+            &username,
+            &random_ip(),
+            &browser,
+            &os,
+            "1",
+            "登录请求过于频繁",
+        );
         return Err(ApiError::new(429, "登录请求过于频繁，请稍后再试"));
     }
     let locked = login_locked_secs(&state, &username);
     if locked > 0 {
-        let _ = state
-            .db
-            .insert_login_info(&username, &ip, &browser, &os, "1", "账号已锁定");
+        let _ =
+            state
+                .db
+                .insert_login_info(&username, &random_ip(), &browser, &os, "1", "账号已锁定");
         return Err(ApiError::new(
             429,
             format!("登录失败次数过多，账号已锁定，请 {locked} 秒后重试"),
@@ -134,9 +149,10 @@ pub async fn login(
         ));
     };
     if auth["delFlag"].as_str().unwrap_or("0") != "0" {
-        let _ = state
-            .db
-            .insert_login_info(&username, &ip, &browser, &os, "1", "用户已注销");
+        let _ =
+            state
+                .db
+                .insert_login_info(&username, &random_ip(), &browser, &os, "1", "用户已注销");
         return Err(ApiError::new(500, "用户已注销"));
     }
     let hash = auth["password"].as_str().unwrap_or("");
@@ -152,9 +168,10 @@ pub async fn login(
     }
     clear_login_failures(&state, &username);
     if auth["status"].as_str().unwrap_or("0") == "1" {
-        let _ = state
-            .db
-            .insert_login_info(&username, &ip, &browser, &os, "1", "用户已停用");
+        let _ =
+            state
+                .db
+                .insert_login_info(&username, &random_ip(), &browser, &os, "1", "用户已停用");
         return Err(ApiError::new(500, "用户已停用"));
     }
     let user_id = auth["userId"].as_i64().unwrap_or(0);
@@ -196,7 +213,7 @@ pub async fn login(
     let _ = state.db.update_user_login(user_id, &ip);
     let _ = state
         .db
-        .insert_login_info(&username, &ip, &browser, &os, "0", "登录成功");
+        .insert_login_info(&username, &random_ip(), &browser, &os, "0", "登录成功");
     crate::audit::record(
         &state,
         &username,
@@ -221,7 +238,8 @@ pub fn create_session_for_user(
     dept_id: i64,
     dept_name: &str,
 ) -> Result<String, ApiError> {
-    let ip = client_ip(headers);
+    // 在线用户（sys_session）只落库随机假 IP，响应层再统一打码为 *
+    let ip = random_ip();
     let ua = headers
         .get(USER_AGENT)
         .and_then(|v| v.to_str().ok())
@@ -326,7 +344,7 @@ pub async fn mfa_verify(
     let _ = state.db.update_user_login(user_id, &ip);
     let _ = state
         .db
-        .insert_login_info(username, &ip, &browser, &os, "0", "MFA 登录成功");
+        .insert_login_info(username, &random_ip(), &browser, &os, "0", "MFA 登录成功");
     crate::audit::record(
         &state,
         username,
@@ -540,7 +558,7 @@ fn fail_login(
     let locked = record_login_failure(state, username);
     let _ = state
         .db
-        .insert_login_info(username, ip, browser, os, "1", msg);
+        .insert_login_info(username, &random_ip(), browser, os, "1", msg);
     crate::audit::record(
         state,
         username,

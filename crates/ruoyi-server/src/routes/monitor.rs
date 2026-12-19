@@ -3,7 +3,7 @@
 
 use crate::auth::{CurrentUser, require};
 use crate::state::AppState;
-use crate::util::{ApiResp, body_i64, body_str, client_ip, csv_response, db_err, json_ok};
+use crate::util::{ApiResp, body_i64, body_str, csv_response, db_err, json_ok, random_ip};
 use axum::extract::{Path, Query, Request, State};
 use axum::http::Method;
 use axum::middleware::Next;
@@ -110,7 +110,8 @@ pub async fn oper_log_middleware(
     let path = req.uri().path().to_string();
     let query = req.uri().query().unwrap_or("").to_string();
     let user = req.extensions().get::<CurrentUser>().cloned();
-    let ip = client_ip(req.headers());
+    // 操作日志（sys_oper_log）落库随机假 IP，响应层再打码
+    let ip = random_ip();
     let started = Instant::now();
     let resp = next.run(req).await;
     if method != Method::GET && method != Method::OPTIONS {
@@ -346,7 +347,7 @@ pub async fn logininfor_unlock(
     require(&user, "monitor:logininfor:unlock")?;
     let _ = state.db.insert_login_info(
         &user_name,
-        "127.0.0.1",
+        &random_ip(),
         "system",
         "system",
         "0",

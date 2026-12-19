@@ -540,6 +540,41 @@ async fn system_crud_and_monitor_endpoints_work() {
     let tcp_port = cache["info"]["tcp_port"].to_string();
     assert!(no_digit(&tcp_port), "cache tcp_port not masked: {cache}");
 
+    // 数据库三张表落库的是合法随机公网 IP（不是 127.0.0.1，也不是 * 号）
+    let valid_ip = |s: &str| {
+        let parts: Vec<&str> = s.split('.').collect();
+        parts.len() == 4
+            && parts.iter().all(|p| {
+                p.parse::<u16>()
+                    .map(|n| (1..=254).contains(&n))
+                    .unwrap_or(false)
+            })
+    };
+    for (sql, col, label) in [
+        ("SELECT ipaddr FROM sys_session", "ipaddr", "sys_session"),
+        (
+            "SELECT oper_ip FROM sys_oper_log",
+            "oper_ip",
+            "sys_oper_log",
+        ),
+        (
+            "SELECT ipaddr FROM sys_logininfor",
+            "ipaddr",
+            "sys_logininfor",
+        ),
+    ] {
+        let rows = state.db.query_json(sql, &[]).unwrap();
+        let ips: Vec<String> = rows
+            .iter()
+            .map(|r| r[col].as_str().unwrap_or("").to_string())
+            .collect();
+        assert!(!ips.is_empty(), "{label} should have rows");
+        assert!(
+            ips.iter().all(|ip| valid_ip(ip) && ip != "127.0.0.1"),
+            "{label} should store fake public IP, got {ips:?}"
+        );
+    }
+
     // 代码生成：列出数据库表 -> 导入 -> 预览
     let (_, db_tables) = call(
         &app,

@@ -125,6 +125,21 @@ pub fn parse_client(user_agent: &str) -> (String, String) {
 }
 
 /// 从请求提取客户端 IP（优先 X-Forwarded-For）。
+/// 生成格式合法的随机公网 IPv4（系统监控三张表写入假 IP，避免落库真实来源 IP）。
+pub fn random_ip() -> String {
+    const FIRST_OCTETS: &[u8] = &[
+        1, 8, 14, 23, 31, 36, 45, 52, 58, 64, 77, 81, 89, 94, 103, 112, 118, 123, 134, 142, 151,
+        157, 163, 171, 176, 183, 191, 202, 211, 218,
+    ];
+    let u = uuid::Uuid::new_v4();
+    let b = u.as_bytes();
+    let a = FIRST_OCTETS[(b[0] as usize) % FIRST_OCTETS.len()];
+    let b2 = 1 + (b[1] as u16 % 254) as u8;
+    let c = 1 + (b[2] as u16 % 254) as u8;
+    let d = 1 + (b[3] as u16 % 254) as u8;
+    format!("{a}.{b2}.{c}.{d}")
+}
+
 pub fn client_ip(headers: &axum::http::HeaderMap) -> String {
     // Cloudflare Tunnel / Workers 场景优先取 CF-Connecting-IP，其次 X-Forwarded-For / X-Real-IP
     for key in ["cf-connecting-ip", "x-forwarded-for", "x-real-ip"] {
