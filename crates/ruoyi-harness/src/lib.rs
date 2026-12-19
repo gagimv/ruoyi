@@ -39,6 +39,6 @@ pub use http::{
 pub use meter::{CostEstimate, LedgerEntry, TokenLedger, Usage};
 pub use provider::{
     MockProvider, MockStep, ModelProvider, ModelRequest, ModelResponse, OpenAiCompatProvider,
-    ToolCall,
+    ProviderConfig, ToolCall,
 };
-pub use runtime::{HarnessRuntime, RunOptions, RunReport};
+pub use runtime::{HarnessRuntime, RunObserver, RunOptions, RunReport};

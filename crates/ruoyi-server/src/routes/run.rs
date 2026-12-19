@@ -366,6 +366,11 @@ pub(crate) fn ensure_findings(
     if !existing.is_empty() {
         return Ok(existing);
     }
+    // 真实执行模式绝不伪造漏洞：没有 findings 就如实返回空，漏洞只能由 Agent 通过
+    // report_finding 工具登记（带证据与流量绑定）。仅测试/演示允许 mock 时保留演示数据。
+    if !state.config.allow_mock_execution {
+        return Ok(Vec::new());
+    }
     let assets = state.db.list_assets_by_task(task.task_id).map_err(db_err)?;
     let asset = assets.first().cloned().unwrap_or_default();
     let asset_label = format!("{}:{}", asset.host, asset.port);

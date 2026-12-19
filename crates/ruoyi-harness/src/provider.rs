@@ -223,26 +223,256 @@ impl ModelProvider for MockProvider {
     }
 }
 
-/// OpenAI 兼容 Chat Completions 网关（DeepSeek / OpenAI / 任意兼容端点）。
+/// 通道级请求选项（对齐 Pojun `agent.Config`：协议 / 代理 / UA / 输出上限 / 思考参数）。
+#[derive(Debug, Clone, Default)]
+pub struct ProviderConfig {
+    /// openai（默认）| anthropic
+    pub format: String,
+    /// 仅 LLM 出站请求走的代理（http/https/socks5，可含 user:pass@）
+    pub proxy: String,
+    /// 自定义 User-Agent（部分网关/WAF 会拦截默认 UA）
+    pub user_agent: String,
+    /// 单次回复输出上限（0 = 不发送，由服务端默认值决定）
+    pub max_tokens: i64,
+    /// 输出上限字段名：""/"max_tokens"（默认）| "max_completion_tokens"（o 系 / GPT-5）
+    pub max_tokens_field: String,
+    /// 思考强度：low/medium/high/xhigh/max（空 = 不发送）
+    pub reasoning_effort: String,
+    /// Anthropic thinking.type：""/"enabled"/"disabled"
+    pub thinking_type: String,
+    /// 单次请求总超时（秒，0 = 默认 180）
+    pub timeout_secs: u64,
+}
+
+fn build_llm_client(cfg: &ProviderConfig) -> Result<reqwest::Client, String> {
+    let secs = if cfg.timeout_secs == 0 {
+        180
+    } else {
+        cfg.timeout_secs
+    };
+    let mut b = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(secs))
+        .connect_timeout(std::time::Duration::from_secs(15));
+    let proxy = cfg.proxy.trim();
+    if !proxy.is_empty() {
+        let p = reqwest::Proxy::all(proxy).map_err(|e| format!("非法代理地址 {proxy}: {e}"))?;
+        b = b.proxy(p);
+    }
+    b.build()
+        .map_err(|e| format!("构建 LLM HTTP 客户端失败: {e}"))
+}
+
+/// OpenAI 兼容 Chat Completions 网关（DeepSeek / OpenAI / 任意兼容端点）+ Anthropic Messages 协议。
 pub struct OpenAiCompatProvider {
     pub base_url: String,
     pub api_key: String,
     pub model: String,
+    cfg: ProviderConfig,
     client: reqwest::Client,
 }
 
 impl OpenAiCompatProvider {
     pub fn new(base_url: &str, api_key: &str, model: &str) -> Self {
+        let cfg = ProviderConfig::default();
+        let client = build_llm_client(&cfg).unwrap_or_else(|_| reqwest::Client::new());
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key: api_key.to_string(),
             model: model.to_string(),
-            client: reqwest::Client::new(),
+            cfg,
+            client,
         }
+    }
+
+    /// 应用通道级配置（格式 / 代理 / UA / 输出上限 / 思考参数 / 超时）。
+    pub fn with_config(mut self, cfg: ProviderConfig) -> Result<Self, String> {
+        self.client = build_llm_client(&cfg)?;
+        self.cfg = cfg;
+        Ok(self)
+    }
+
+    fn format(&self) -> String {
+        let f = self.cfg.format.trim().to_lowercase();
+        if f.is_empty() { "openai".into() } else { f }
+    }
+
+    async fn complete_anthropic(&self, req: &ModelRequest) -> Result<ModelResponse, String> {
+        let base = self.base_url.trim_end_matches('/');
+        let url = if base.ends_with("/v1/messages") || base.ends_with("/messages") {
+            base.to_string()
+        } else if base.ends_with("/v1") {
+            format!("{base}/messages")
+        } else {
+            format!("{base}/v1/messages")
+        };
+        let max_tokens = if self.cfg.max_tokens > 0 {
+            self.cfg.max_tokens as u64
+        } else {
+            4096
+        };
+        let mut messages: Vec<Value> = Vec::new();
+        for m in &req.messages {
+            match m.role.as_str() {
+                "assistant" => {
+                    let mut blocks: Vec<Value> = Vec::new();
+                    if !m.content.trim().is_empty() {
+                        blocks.push(json!({ "type": "text", "text": m.content }));
+                    }
+                    for c in &m.tool_calls {
+                        blocks.push(json!({
+                            "type": "tool_use",
+                            "id": c.id,
+                            "name": c.name,
+                            "input": c.arguments
+                        }));
+                    }
+                    if blocks.is_empty() {
+                        blocks.push(json!({ "type": "text", "text": "" }));
+                    }
+                    messages.push(json!({ "role": "assistant", "content": blocks }));
+                }
+                "tool" => {
+                    let block = json!({
+                        "type": "tool_result",
+                        "tool_use_id": m.tool_call_id.clone().unwrap_or_default(),
+                        "content": m.content
+                    });
+                    // Anthropic 要求 tool_result 位于 user 消息中；相邻 tool 结果合并到同一条 user 消息
+                    if let Some(last) = messages.last_mut() {
+                        if last["role"] == "user" && last["_merged_tools"] == json!(true) {
+                            if let Some(arr) = last["content"].as_array_mut() {
+                                arr.push(block);
+                                continue;
+                            }
+                        }
+                    }
+                    messages
+                        .push(json!({ "role": "user", "content": [block], "_merged_tools": true }));
+                }
+                _ => messages.push(json!({ "role": "user", "content": m.content })),
+            }
+        }
+        // 去掉内部合并标记
+        for m in messages.iter_mut() {
+            if let Some(obj) = m.as_object_mut() {
+                obj.remove("_merged_tools");
+            }
+        }
+        let mut body = json!({
+            "model": if self.model.is_empty() { &req.model } else { &self.model },
+            "max_tokens": max_tokens,
+            "system": req.system,
+            "messages": messages,
+        });
+        if !req.tools.is_empty() {
+            let tools: Vec<Value> = req
+                .tools
+                .iter()
+                .filter_map(|t| {
+                    let f = t.get("function")?;
+                    let name = f.get("name")?.as_str()?;
+                    Some(json!({
+                        "name": name,
+                        "description": f.get("description").and_then(|d| d.as_str()).unwrap_or(""),
+                        "input_schema": f.get("parameters").cloned().unwrap_or_else(|| json!({"type": "object", "properties": {}}))
+                    }))
+                })
+                .collect();
+            if !tools.is_empty() {
+                body["tools"] = json!(tools);
+            }
+        }
+        match self.cfg.thinking_type.trim() {
+            "enabled" => {
+                body["thinking"] =
+                    json!({ "type": "enabled", "budget_tokens": (max_tokens / 2).max(1024) });
+            }
+            "disabled" => {
+                body["thinking"] = json!({ "type": "disabled" });
+            }
+            _ => {}
+        }
+        if !self.cfg.reasoning_effort.trim().is_empty() {
+            body["output_config"] = json!({ "effort": self.cfg.reasoning_effort.trim() });
+        }
+        let mut rb = self
+            .client
+            .post(&url)
+            .header("x-api-key", &self.api_key)
+            .header("anthropic-version", "2023-06-01")
+            .json(&body);
+        if !self.cfg.user_agent.trim().is_empty() {
+            rb = rb.header("User-Agent", self.cfg.user_agent.trim());
+        }
+        let resp = rb.send().await.map_err(|e| format!("LLM 请求失败: {e}"))?;
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| format!("LLM 响应读取失败: {e}"))?;
+        if !status.is_success() {
+            return Err(format!(
+                "LLM 网关返回 HTTP {}: {}",
+                status.as_u16(),
+                truncate(&text, 400)
+            ));
+        }
+        let v: Value = serde_json::from_str(&text).map_err(|e| format!("LLM 响应非 JSON: {e}"))?;
+        let mut content = String::new();
+        let mut tool_calls = Vec::new();
+        if let Some(blocks) = v.get("content").and_then(|c| c.as_array()) {
+            for (i, b) in blocks.iter().enumerate() {
+                match b.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+                    "text" => {
+                        if let Some(t) = b.get("text").and_then(|x| x.as_str()) {
+                            content.push_str(t);
+                        }
+                    }
+                    "tool_use" => {
+                        let name = b
+                            .get("name")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let arguments = b.get("input").cloned().unwrap_or_else(|| json!({}));
+                        let id = b
+                            .get("id")
+                            .and_then(|x| x.as_str())
+                            .map(|x| x.to_string())
+                            .unwrap_or_else(|| format!("call-{}", i + 1));
+                        tool_calls.push(ToolCall {
+                            id,
+                            name,
+                            arguments,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let prompt_tokens = v
+            .pointer("/usage/input_tokens")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0);
+        let completion_tokens = v
+            .pointer("/usage/output_tokens")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0);
+        let finish_reason = match v.get("stop_reason").and_then(|x| x.as_str()).unwrap_or("") {
+            "tool_use" => "tool_calls".to_string(),
+            "max_tokens" => "length".to_string(),
+            _ => "stop".to_string(),
+        };
+        Ok(ModelResponse {
+            content,
+            tool_calls,
+            usage: Usage::new(prompt_tokens, completion_tokens),
+            finish_reason,
+        })
     }
 }
 
-fn build_chat_body(model: &str, req: &ModelRequest, stream: bool) -> Value {
+fn build_chat_body(model: &str, req: &ModelRequest, stream: bool, cfg: &ProviderConfig) -> Value {
     let mut messages: Vec<Value> = Vec::new();
     messages.push(json!({ "role": "system", "content": req.system }));
     for m in &req.messages {
@@ -278,10 +508,24 @@ fn build_chat_body(model: &str, req: &ModelRequest, stream: bool) -> Value {
     let mut body = json!({
         "model": if model.is_empty() { &req.model } else { model },
         "messages": messages,
-        "tools": req.tools,
-        "tool_choice": "auto",
         "stream": stream
     });
+    // 仅在有工具时发送 tools/tool_choice：空 tools + tool_choice=auto 会被部分网关/上游拒绝
+    if !req.tools.is_empty() {
+        body["tools"] = json!(req.tools);
+        body["tool_choice"] = json!("auto");
+    }
+    if cfg.max_tokens > 0 {
+        let field = if cfg.max_tokens_field.trim() == "max_completion_tokens" {
+            "max_completion_tokens"
+        } else {
+            "max_tokens"
+        };
+        body[field] = json!(cfg.max_tokens);
+    }
+    if !cfg.reasoning_effort.trim().is_empty() {
+        body["reasoning_effort"] = json!(cfg.reasoning_effort.trim());
+    }
     if stream {
         // OpenAI 兼容流式：请求 usage 随最后分片返回（部分网关忽略该字段，不影响文本流）
         body["stream_options"] = json!({ "include_usage": true });
@@ -295,16 +539,24 @@ impl ModelProvider for OpenAiCompatProvider {
         if self.base_url.is_empty() {
             return Err("LLM base_url 未配置".into());
         }
-        let body = build_chat_body(&self.model, &req, false);
-        let url = format!("{}/chat/completions", self.base_url);
-        let resp = self
+        if self.format() == "anthropic" {
+            return self.complete_anthropic(&req).await;
+        }
+        let body = build_chat_body(&self.model, &req, false, &self.cfg);
+        let url = if self.base_url.ends_with("/chat/completions") {
+            self.base_url.clone()
+        } else {
+            format!("{}/chat/completions", self.base_url)
+        };
+        let mut rb = self
             .client
             .post(&url)
             .bearer_auth(&self.api_key)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| format!("LLM 请求失败: {e}"))?;
+            .json(&body);
+        if !self.cfg.user_agent.trim().is_empty() {
+            rb = rb.header("User-Agent", self.cfg.user_agent.trim());
+        }
+        let resp = rb.send().await.map_err(|e| format!("LLM 请求失败: {e}"))?;
         let status = resp.status();
         let text = resp
             .text()
@@ -389,16 +641,21 @@ impl ModelProvider for OpenAiCompatProvider {
         if self.base_url.is_empty() {
             return Err("LLM base_url 未配置".into());
         }
-        let body = build_chat_body(&self.model, &req, true);
-        let url = format!("{}/chat/completions", self.base_url);
-        let resp = self
+        let body = build_chat_body(&self.model, &req, true, &self.cfg);
+        let url = if self.base_url.ends_with("/chat/completions") {
+            self.base_url.clone()
+        } else {
+            format!("{}/chat/completions", self.base_url)
+        };
+        let mut rb = self
             .client
             .post(&url)
             .bearer_auth(&self.api_key)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| format!("LLM 请求失败: {e}"))?;
+            .json(&body);
+        if !self.cfg.user_agent.trim().is_empty() {
+            rb = rb.header("User-Agent", self.cfg.user_agent.trim());
+        }
+        let resp = rb.send().await.map_err(|e| format!("LLM 请求失败: {e}"))?;
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();

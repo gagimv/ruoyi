@@ -1098,7 +1098,7 @@ views.tasks = async (el, params = {}) => {
         "<td>#" + t.taskId + "</td>" +
         '<td><b class="link" data-wb="' + t.taskId + '">' + esc(t.taskName) + '</b><div class="sub">' + esc(t.goal || "").slice(0, 72) + '</div><div class="sub">' + (t.category ? badge(t.category, "tier") : "") + (t.pinned ? badge("置顶", "tier") : "") + "</div></td>" +
         '<td class="mono">' + esc(t.target) + "</td>" +
-        "<td>" + statusBadge(t.status) + "</td>" +
+        "<td>" + statusBadge(t.status) + (["failed", "timeout", "stopped"].includes(t.status) && t.stopReason ? '<div class="sub" title="' + esc(t.stopReason) + '">' + esc(t.stopReason).slice(0, 60) + "</div>" : "") + "</td>" +
         "<td>" + esc(t.mode) + "</td>" +
         "<td>" + (t.findingCount ?? 0) + " / " + (t.assetCount ?? 0) + "</td>" +
         "<td>" + progressBar(t.progress) + '<span class="sub">' + (t.progress ?? 0) + "%</span></td>" +
@@ -1259,6 +1259,31 @@ views.tasks = async (el, params = {}) => {
     };
   };
   render();
+  // 自动刷新：列表页每 5 秒拉一次（对齐 Pojun POLL_MS），运行中任务的状态 / 进度 / Token 实时可见；
+  // 正在输入搜索/下拉时不打断用户操作。
+  const pollTasks = async () => {
+    if (state.page !== "tasks") return;
+    const active = document.activeElement;
+    if (active && ["INPUT", "TEXTAREA", "SELECT"].includes(active.tagName)) return;
+    try {
+      const fresh = await api("/business/task/list?pageSize=200");
+      const nextRows = fresh.rows || [];
+      const sig = (rows) =>
+        rows
+          .map((t) => [t.taskId, t.status, t.progress, t.tokensUsed, t.savedTokens, t.updateTime, t.findingCount, t.assetCount, t.stopReason].join("|"))
+          .join(";");
+      if (sig(nextRows) !== sig(activeRows)) {
+        activeRows.length = 0;
+        activeRows.push(...nextRows);
+        render();
+      }
+    } catch {}
+  };
+  if (state.pageTimer) {
+    clearInterval(state.pageTimer);
+    state.pageTimer = null;
+  }
+  state.pageTimer = setInterval(pollTasks, 5000);
 };
 
 // ---------------- 任务工作台（多 Tab） ----------------

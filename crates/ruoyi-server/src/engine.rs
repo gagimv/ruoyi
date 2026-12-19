@@ -87,10 +87,11 @@ pub fn resource_limits(state: &AppState) -> (bool, i64, i64) {
 /// 更新任务心跳与租约持有者（跨实例接棒恢复判定依据）。
 pub fn heartbeat(state: &AppState, task_id: i64) {
     let _ = state.db.execute(
-        "UPDATE biz_task SET heartbeat_at = ?, lease_owner = ? WHERE task_id = ?",
+        "UPDATE biz_task SET heartbeat_at = ?, lease_owner = ?, update_time = ? WHERE task_id = ?",
         &[
             json!(ruoyi_core::time::now_ts()),
             json!(state.instance_id),
+            json!(now_string()),
             json!(task_id),
         ],
     );
@@ -432,8 +433,9 @@ async fn plan_round(
     round: i64,
     hints: &[Value],
     gate: &[GoalGateResult],
-) -> Vec<String> {
+) -> (Vec<String>, Option<String>) {
     let _ = tier;
+    let mut planner_err: Option<String> = None;
     let existing = state.db.list_intents(task_id, None).unwrap_or_default();
     let has_open = existing
         .iter()
@@ -453,7 +455,7 @@ async fn plan_round(
             ),
             json!({ "round": round }),
         );
-        return Vec::new();
+        return (Vec::new(), None);
     }
     let assets = state.db.list_assets_by_task(task_id).unwrap_or_default();
     let asset_ids: Vec<i64> = assets.iter().map(|a| a.asset_id).collect();
@@ -550,6 +552,7 @@ async fn plan_round(
                 }
             }
             Err(e) => {
+                planner_err = Some(e.msg.clone());
                 record_activity(
                     state,
                     task_id,
@@ -589,10 +592,10 @@ async fn plan_round(
         );
     }
     let _ = state.db.execute(
-        "UPDATE biz_task SET progress = 25 WHERE task_id = ?",
-        &[json!(task_id)],
+        "UPDATE biz_task SET progress = GREATEST(progress, 25), update_time = ? WHERE task_id = ?",
+        &[json!(now_string()), json!(task_id)],
     );
-    summaries
+    (summaries, planner_err)
 }
 
 fn fallback_plan(
@@ -884,7 +887,7 @@ async fn execute_intent(
     round: i64,
     worker: String,
     intent: Intent,
-) {
+) -> bool {
     let workdir = state
         .config
         .data_dir
@@ -992,6 +995,70 @@ async fn execute_intent(
         );
     }
 
+    // 实时进度观察者：模型每回合 / 每次工具调用都写入活动流水并推进进度（对齐 Pojun 实时 emit）
+    let obs_state = state.clone();
+    let obs_worker = worker.clone();
+    let obs_intent = intent.intent_id;
+    let observer: ruoyi_harness::RunObserver = std::sync::Arc::new(move |kind, payload| {
+        match kind {
+            "model_turn" => {
+                let turn = payload["turn"].as_u64().unwrap_or(0);
+                let n = payload["toolCalls"].as_u64().unwrap_or(0);
+                let pt = payload["promptTokens"].as_u64().unwrap_or(0);
+                let ct = payload["completionTokens"].as_u64().unwrap_or(0);
+                let ms = payload["durationMs"].as_u64().unwrap_or(0);
+                let preview = payload["preview"].as_str().unwrap_or("");
+                record_activity(
+                    &obs_state,
+                    task_id,
+                    "model_turn",
+                    &obs_worker,
+                    &format!(
+                        "{obs_worker} 第 {turn} 回合：模型响应（工具调用 {n} 个，tokens +{pt}/+{ct}，{ms}ms）{}",
+                        if preview.is_empty() {
+                            String::new()
+                        } else {
+                            format!("：{preview}")
+                        }
+                    ),
+                    json!({ "intentId": obs_intent, "turn": turn, "toolCalls": n, "promptTokens": pt, "completionTokens": ct, "durationMs": ms }),
+                );
+            }
+            "tool_call" => {
+                let name = payload["name"].as_str().unwrap_or("tool");
+                let preview = payload["preview"].as_str().unwrap_or("");
+                let rc = payload["returnCode"].as_i64().unwrap_or(0);
+                let ms = payload["durationMs"].as_u64().unwrap_or(0);
+                record_activity(
+                    &obs_state,
+                    task_id,
+                    "tool_call",
+                    &obs_worker,
+                    &format!("{obs_worker} 执行 {name}：{preview} → 退出码 {rc}（{ms}ms）"),
+                    json!({ "intentId": obs_intent, "tool": name, "returnCode": rc, "durationMs": ms }),
+                );
+                // 每完成一次工具调用推进 1% 进度（封顶 85，不倒退）
+                let _ = obs_state.db.execute(
+                    "UPDATE biz_task SET progress = LEAST(85, progress + 1), update_time = ? WHERE task_id = ? AND status = 'running'",
+                    &[json!(now_string()), json!(task_id)],
+                );
+            }
+            "final" => {
+                let turn = payload["turn"].as_u64().unwrap_or(0);
+                let preview = payload["preview"].as_str().unwrap_or("");
+                record_activity(
+                    &obs_state,
+                    task_id,
+                    "agent_final",
+                    &obs_worker,
+                    &format!("{obs_worker} 第 {turn} 回合给出最终答复：{preview}"),
+                    json!({ "intentId": obs_intent, "turn": turn }),
+                );
+            }
+            _ => {}
+        }
+        heartbeat(&obs_state, task_id);
+    });
     let mut opts = RunOptions::new(task_id, &goal_with_role, &workdir)
         .with_tier(tier)
         .with_max_turns(max_turns)
@@ -1001,7 +1068,8 @@ async fn execute_intent(
             "mock-ruoyi-agent"
         })
         .with_extra_tools(worker_tools, worker_note)
-        .with_resume(can_resume);
+        .with_resume(can_resume)
+        .with_observer(observer);
     opts.transcript_path = transcript_path.clone();
     let use_real = task.mode == "llm" && has_real_llm(state);
     let provider: Box<dyn ModelProvider> = if use_real || !state.config.allow_mock_execution {
@@ -1148,8 +1216,38 @@ async fn execute_intent(
                 &format!("意图 #{} 完成（{}）", intent.intent_id, intent.summary),
                 json!({ "intentId": intent.intent_id, "done": done, "total": total }),
             );
+            false
         }
         Err(e) => {
+            // LLM 暂不可用（中转 provider_error / 限流 / 超时 / 熔断）：不把意图判死，
+            // 回退为 open 由下一轮重试（对齐 Pojun model_error 退避重跑）。
+            let llm_unavailable = e.contains("LLM 通道池全部失败")
+                || e.contains("未配置可用的 LLM 通道")
+                || crate::llm::is_transient_llm_error(&e);
+            if llm_unavailable {
+                let mut retry = intent.clone();
+                retry.state = "open".into();
+                retry.stop_reason = String::new();
+                let _ = state.db.update_intent(&retry);
+                save_intent_checkpoint(
+                    state,
+                    task_id,
+                    intent.intent_id,
+                    round,
+                    prior_turns,
+                    "pending",
+                    &transcript_path,
+                );
+                record_activity(
+                    state,
+                    task_id,
+                    "intent_retry",
+                    &worker,
+                    &format!("意图 #{} 因 LLM 暂不可用将重试：{}", intent.intent_id, e),
+                    json!({ "intentId": intent.intent_id, "error": e }),
+                );
+                return true;
+            }
             let mut blocked = intent.clone();
             blocked.state = "blocked".into();
             blocked.stop_reason = format!("harness error: {e}");
@@ -1171,6 +1269,7 @@ async fn execute_intent(
                 &format!("意图 #{} 执行失败：{}", intent.intent_id, e),
                 json!({ "intentId": intent.intent_id }),
             );
+            false
         }
     }
 }
@@ -1245,6 +1344,8 @@ async fn run_engine(
     let mut round: i64 = 0;
     let mut worker_seq = 0usize;
     let mut stopped = false;
+    let mut llm_fail_rounds: i64 = 0;
+    let mut last_llm_error = String::new();
 
     'outer: while round < max_rounds {
         round += 1;
@@ -1344,7 +1445,13 @@ async fn run_engine(
 
         // 规划（无待执行意图时）
         *handle.phase.lock() = "planning".into();
-        let planned = plan_round(&state, &task, task_id, tier, round, &hints, &gate_now).await;
+        let mut round_llm_failed = false;
+        let (planned, planner_err) =
+            plan_round(&state, &task, task_id, tier, round, &hints, &gate_now).await;
+        if let Some(e) = planner_err {
+            round_llm_failed = true;
+            last_llm_error = e;
+        }
         if planned.is_empty() {
             let open = state
                 .db
@@ -1454,6 +1561,10 @@ async fn run_engine(
                 intent.state = "claimed".into();
                 intent.worker = worker.clone();
                 let _ = state.db.update_intent(&intent);
+                let _ = state.db.execute(
+                    "UPDATE biz_task SET progress = GREATEST(progress, 20), update_time = ? WHERE task_id = ?",
+                    &[json!(now_string()), json!(task_id)],
+                );
                 sync_graph(&state, task_id, &task.task_name);
                 record_activity(
                     &state,
@@ -1467,20 +1578,73 @@ async fn run_engine(
             }
             let task_ref = task.clone();
             let st = state.clone();
-            let results: Vec<()> = {
+            let done_before = state
+                .db
+                .query_i64(
+                    "SELECT COUNT(*) FROM biz_intent WHERE task_id = ? AND state = 'done'",
+                    &[json!(task_id)],
+                )
+                .unwrap_or(0);
+            let results: Vec<bool> = {
                 use futures_util::stream::{self, StreamExt};
                 stream::iter(prepared.into_iter().map(|(worker, intent)| {
                     let st = st.clone();
                     let task_ref = task_ref.clone();
                     async move {
-                        execute_intent(&st, &task_ref, task_id, tier, round, worker, intent).await;
+                        execute_intent(&st, &task_ref, task_id, tier, round, worker, intent).await
                     }
                 }))
                 .buffer_unordered(worker_conc)
                 .collect()
                 .await
             };
-            let _ = results;
+            let llm_failed_any = results.iter().any(|x| *x);
+            if llm_failed_any {
+                round_llm_failed = true;
+                if last_llm_error.is_empty() {
+                    last_llm_error = "LLM 通道池全部失败".into();
+                }
+            }
+            let done_after = state
+                .db
+                .query_i64(
+                    "SELECT COUNT(*) FROM biz_intent WHERE task_id = ? AND state = 'done'",
+                    &[json!(task_id)],
+                )
+                .unwrap_or(0);
+            if done_after > done_before {
+                llm_fail_rounds = 0;
+            } else if round_llm_failed {
+                // 本轮没有任何意图完成且全部卡在 LLM：退避后重试；连续 3 轮失败或轮次用尽则明确失败
+                llm_fail_rounds += 1;
+                if llm_fail_rounds >= 3 || round >= max_rounds {
+                    final_status = "failed";
+                    let short: String = last_llm_error.chars().take(200).collect();
+                    stop_reason = format!("llm_unavailable: {short}");
+                    record_activity(
+                        &state,
+                        task_id,
+                        "engine_failed",
+                        "engine",
+                        &format!("连续 {llm_fail_rounds} 轮 LLM 调用失败，任务终止：{short}"),
+                        json!({ "round": round, "rounds": llm_fail_rounds, "error": short }),
+                    );
+                    break 'outer;
+                }
+                let backoff = (3u64 << (llm_fail_rounds - 1).min(3)).min(15);
+                record_activity(
+                    &state,
+                    task_id,
+                    "llm_backoff",
+                    "engine",
+                    &format!(
+                        "LLM 暂不可用（第 {llm_fail_rounds} 次），{backoff} 秒后重试：{}",
+                        last_llm_error.chars().take(160).collect::<String>()
+                    ),
+                    json!({ "round": round, "backoffSeconds": backoff }),
+                );
+                tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
+            }
             if handle.stop.load(Ordering::SeqCst) {
                 stopped = true;
                 break 'outer;
@@ -1517,6 +1681,46 @@ async fn run_engine(
                 json!({ "round": round, "unmet": unmet_n }),
             );
         }
+    }
+
+    // ---------- 收尾：LLM 不可用直接失败（不生成误导性的空报告） ----------
+    if final_status == "failed" {
+        *handle.phase.lock() = "failed".into();
+        let short: String = last_llm_error.chars().take(240).collect();
+        let _ = state.db.execute(
+            "UPDATE biz_task SET finished_at = ?, stop_reason = ?, progress = 100 WHERE task_id = ?",
+            &[json!(now_string()), json!(stop_reason), json!(task_id)],
+        );
+        let _ = state.db.set_task_status(task_id, "failed", Some(100));
+        record_activity(
+            &state,
+            task_id,
+            "engine_failed",
+            "engine",
+            &format!(
+                "任务失败：LLM 通道不可用，未执行任何有效探索（{}）",
+                if short.is_empty() {
+                    stop_reason.clone()
+                } else {
+                    short
+                }
+            ),
+            json!({ "stopReason": stop_reason }),
+        );
+        let _ = crate::routes::platform2::dispatch_notifications(
+            &state,
+            task_id,
+            &format!("ruoyi 任务 #{task_id} 失败（LLM 通道不可用）"),
+            &stop_reason,
+        )
+        .await;
+        crate::sandbox::cleanup(&state, task_id).await;
+        state.engine.remove(task_id);
+        let st = state.clone();
+        tokio::spawn(async move {
+            drain_queue(st).await;
+        });
+        return;
     }
 
     // ---------- 收尾：停止 / 目标闸门 / 报告 ----------
@@ -1711,7 +1915,7 @@ pub fn engine_status(state: &AppState, task_id: i64) -> Result<Value, ApiError> 
     let activities = state
         .db
         .query_json(
-            "SELECT activity_id AS activityId, seq, kind, actor, message, payload, create_time AS createTime FROM biz_activity WHERE task_id = ? ORDER BY seq DESC LIMIT 40",
+            "SELECT activity_id AS activityId, seq, kind, actor, message, payload, create_time AS createTime FROM biz_activity WHERE task_id = ? ORDER BY seq DESC LIMIT 200",
             &[json!(task_id)],
         )
         .map_err(db_err)?;

@@ -28,7 +28,7 @@ impl W {
     }
 }
 
-const TASK_COLS: &str = "task_id AS taskId, task_name AS taskName, target, goal, description, status, mode, category, babel_tier AS babelTier, tokens_used AS tokensUsed, saved_tokens AS savedTokens, finding_count AS findingCount, asset_count AS assetCount, progress, create_by AS createBy, create_time AS createTime, update_time AS updateTime, remark";
+const TASK_COLS: &str = "task_id AS taskId, task_name AS taskName, target, goal, description, status, mode, category, babel_tier AS babelTier, tokens_used AS tokensUsed, saved_tokens AS savedTokens, finding_count AS findingCount, asset_count AS assetCount, progress, stop_reason AS stopReason, create_by AS createBy, create_time AS createTime, update_time AS updateTime, remark";
 const GOAL_COLS: &str = "goal_id AS goalId, task_id AS taskId, title, acceptance, status, goal_met AS goalMet, sort, create_time AS createTime, update_time AS updateTime";
 const INTENT_COLS: &str = "intent_id AS intentId, task_id AS taskId, summary, state, stop_reason AS stopReason, asset_ids AS assetIds, parents, yields, tokens, worker, create_time AS createTime, update_time AS updateTime";
 const ASSET_COLS: &str = "asset_id AS assetId, task_id AS taskId, host, ip, port, protocol, service, fingerprint, source, status, in_scope AS inScope, create_time AS createTime, update_time AS updateTime";

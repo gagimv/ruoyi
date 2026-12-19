@@ -3264,8 +3264,7 @@ pub async fn llm_test(
             json!({ "profileId": target.profile_id, "ok": false, "mock": false, "error": "该通道未配置 Base URL（离线 Mock 通道已停用），请填写真实接口地址" }),
         ));
     }
-    let provider =
-        ruoyi_harness::OpenAiCompatProvider::new(&target.base_url, &target.api_key, &target.model);
+    let provider = crate::llm::provider_for(&target).map_err(ApiError::error)?;
     let req = ruoyi_harness::ModelRequest {
         model: target.model.clone(),
         system: "You are a connectivity probe. Reply with OK only.".into(),

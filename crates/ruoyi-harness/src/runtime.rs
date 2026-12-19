@@ -15,8 +15,11 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Instant;
 
+/// 运行过程观察者：模型每回合、每次工具调用都会回调一次（供宿主落活动流水 / 推进进度）。
+pub type RunObserver = std::sync::Arc<dyn Fn(&str, serde_json::Value) + Send + Sync>;
+
 /// 一次 Harness 运行的选项。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RunOptions {
     pub task_id: i64,
     pub goal: String,
@@ -31,6 +34,25 @@ pub struct RunOptions {
     pub extra_note: String,
     /// 断点续跑：transcript_path 已存在时从上次回合继续，而不是新建覆盖。
     pub resume: bool,
+    /// 实时进度观察者（None = 不回调）。
+    pub observer: Option<RunObserver>,
+}
+
+impl std::fmt::Debug for RunOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunOptions")
+            .field("task_id", &self.task_id)
+            .field("goal", &self.goal)
+            .field("workdir", &self.workdir)
+            .field("transcript_path", &self.transcript_path)
+            .field("tier", &self.tier)
+            .field("max_turns", &self.max_turns)
+            .field("model", &self.model)
+            .field("extra_tools", &self.extra_tools.len())
+            .field("resume", &self.resume)
+            .field("observer", &self.observer.is_some())
+            .finish()
+    }
 }
 
 impl RunOptions {
@@ -48,7 +70,13 @@ impl RunOptions {
             extra_tools: vec![],
             extra_note: String::new(),
             resume: false,
+            observer: None,
         }
+    }
+    /// 注入实时进度观察者（模型回合 / 工具调用回调）。
+    pub fn with_observer(mut self, observer: RunObserver) -> Self {
+        self.observer = Some(observer);
+        self
     }
     pub fn with_resume(mut self, resume: bool) -> Self {
         self.resume = resume;
@@ -211,9 +239,23 @@ impl HarnessRuntime {
                             arguments: cand.arguments.clone(),
                         }],
                     );
+                    let t0 = Instant::now();
                     let receipt = executor
                         .execute(&call_id, &cand.tool, &cand.arguments)
                         .await;
+                    if let Some(obs) = &opts.observer {
+                        obs(
+                            "tool_call",
+                            serde_json::json!({
+                                "turn": turns,
+                                "name": cand.tool,
+                                "preview": crate::runtime::preview_text(&cmd_preview, 120),
+                                "returnCode": receipt.return_code,
+                                "durationMs": t0.elapsed().as_millis() as u64,
+                                "gdr": true
+                            }),
+                        );
+                    }
                     let cert =
                         subs.observe_tool(&call_id, &cand.tool, &cand.arguments, &receipt)?;
                     ledger.record_substitution(
@@ -240,7 +282,21 @@ impl HarnessRuntime {
                 messages: transcript.messages.clone(),
                 tools: tools.clone(),
             };
+            let t_model = Instant::now();
             let resp = provider.complete(req).await?;
+            if let Some(obs) = &opts.observer {
+                obs(
+                    "model_turn",
+                    serde_json::json!({
+                        "turn": turns,
+                        "toolCalls": resp.tool_calls.len(),
+                        "promptTokens": resp.usage.prompt_tokens,
+                        "completionTokens": resp.usage.completion_tokens,
+                        "durationMs": t_model.elapsed().as_millis() as u64,
+                        "preview": preview_text(&strip_plan_block(&resp.content), 100)
+                    }),
+                );
+            }
             subs.record_slow_call(&format!("slow-turn-{turns}"));
             ledger.record_slow_call(
                 &format!("turn-{turns}"),
@@ -262,6 +318,17 @@ impl HarnessRuntime {
 
             if resp.tool_calls.is_empty() {
                 final_text = visible.trim().to_string();
+                if let Some(obs) = &opts.observer {
+                    obs(
+                        "final",
+                        serde_json::json!({
+                            "turn": turns,
+                            "preview": preview_text(&final_text, 140),
+                            "promptTokens": resp.usage.prompt_tokens,
+                            "completionTokens": resp.usage.completion_tokens
+                        }),
+                    );
+                }
                 transcript.append_assistant(visible, vec![]);
                 let footer = transcript.footer_line(started.elapsed().as_millis() as u64);
                 transcript.append_user(format!("[footer] {footer}"));
@@ -279,7 +346,27 @@ impl HarnessRuntime {
                 } else {
                     tc.id.clone()
                 };
+                let t_tool = Instant::now();
                 let receipt = executor.execute(&call_id, &tc.name, &tc.arguments).await;
+                if let Some(obs) = &opts.observer {
+                    let preview = tc
+                        .arguments
+                        .get("command")
+                        .or_else(|| tc.arguments.get("url"))
+                        .or_else(|| tc.arguments.get("target"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    obs(
+                        "tool_call",
+                        serde_json::json!({
+                            "turn": turns,
+                            "name": tc.name,
+                            "preview": preview_text(preview, 120),
+                            "returnCode": receipt.return_code,
+                            "durationMs": t_tool.elapsed().as_millis() as u64
+                        }),
+                    );
+                }
                 ledger.record_tool(&tc.name, &format!("call {call_id}"));
                 transcript.append_tool(&call_id, &tc.name, format_receipt(&receipt));
                 receipts.push(receipt);
@@ -310,6 +397,27 @@ impl HarnessRuntime {
             started_at,
             finished_at: now_string(),
         })
+    }
+}
+
+fn preview_text(s: &str, max_chars: usize) -> String {
+    let one: String = s
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(max_chars)
+        .collect();
+    if s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .count()
+        > max_chars
+    {
+        format!("{one}…")
+    } else {
+        one
     }
 }
 

@@ -27,6 +27,8 @@ pub struct AppState {
     pub engine: Arc<EngineRegistry>,
     /// LLM 多通道池运行态（轮询 / 熔断冷却）
     pub llm_pool: Arc<LlmPoolState>,
+    /// LLM 出站并发闸门（对齐 Pojun 共享限速：避免并发请求打爆中转/上游返回 provider_error）
+    pub llm_sem: Arc<tokio::sync::Semaphore>,
     /// MFA 二次验证挑战票据（短时有效）
     pub mfa: Arc<MfaChallenges>,
     /// MITM 记录代理运行态（CA、叶证书缓存、监听句柄）
@@ -154,6 +156,7 @@ impl AppState {
             login_rl: Arc::new(Mutex::new(HashMap::new())),
             oidc_states: Arc::new(Mutex::new(HashMap::new())),
             oidc_disc: Arc::new(Mutex::new(None)),
+            llm_sem: Arc::new(tokio::sync::Semaphore::new(2)),
         }
     }
 }

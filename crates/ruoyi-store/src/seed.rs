@@ -1897,7 +1897,7 @@ fn seed_system(db: &Db) -> Result<(), StoreError> {
             ("notice_id", json!(1)),
             ("notice_title", json!("若依（ruoyi）Rust 重构版上线通知")),
             ("notice_type", json!("2")),
-            ("notice_content", json!("<p>ruoyi（若依）已完成对破军（Pojun）的 Rust 重构：融合 HarnessMM 可执行决策图与 FreeHand 极简运行时，所有 Agent 间对话强制使用 BabelTele（babeltele/1.0），报告撰写与漏洞详情保持中文自然语言。</p>")),
+            ("notice_content", json!("<p>ruoyi（若依）已完成 Rust 重构：融合 HarnessMM 可执行决策图与 FreeHand 极简运行时，所有 Agent 间对话强制使用 BabelTele（babeltele/1.0），报告撰写与漏洞详情保持中文自然语言。</p>")),
             ("status", json!("0")),
             ("create_by", json!("admin")),
             ("create_time", json!(now)),
@@ -2439,7 +2439,7 @@ fn seed_business(db: &Db) -> Result<(), StoreError> {
             ],
             &[],
             &[],
-            "你是破军（Pojun）重构版 ruoyi 的规划者（Planner）。你负责读取任务目标与探索图，拆解目标为可执行的探索意图并派发给 Worker。所有与其他 Agent 的对话必须使用 BabelTele 协议（content_encoding=babeltele/1.0）；你只负责决策方向，不直接执行攻击动作。",
+            "你是 ruoyi 若依的规划者（Planner）。你负责读取任务目标与探索图，拆解目标为可执行的探索意图并派发给 Worker。所有与其他 Agent 的对话必须使用 BabelTele 协议（content_encoding=babeltele/1.0）；你只负责决策方向，不直接执行攻击动作。",
             "双图探索的意图生成者：判断目标是否达成，产出 0..N 条探索意图并登记范围申请。",
         ),
         (
@@ -2456,7 +2456,7 @@ fn seed_business(db: &Db) -> Result<(), StoreError> {
             ],
             &[],
             &[],
-            "你是破军重构版 ruoyi 的执行者（Worker）。你认领一条意图，使用唯一 bash 工具（极简运行时，模型自控上下文）完成真实探测，把事实与证据写回图谱。与其他 Agent 的对话强制使用 BabelTele；登记漏洞时 critical/high 必须达到 L3 证据；漏洞详情使用中文自然语言。",
+            "你是 ruoyi 若依的执行者（Worker）。你认领一条意图，使用唯一 bash 工具（极简运行时，模型自控上下文）完成真实探测，把事实与证据写回图谱。与其他 Agent 的对话强制使用 BabelTele；登记漏洞时 critical/high 必须达到 L3 证据；漏洞详情使用中文自然语言。",
             "意图执行者：极简循环 + 单一 bash 工具 + GDR/CCS 决策复用，写回事实与漏洞证据。",
         ),
         (
@@ -2466,7 +2466,7 @@ fn seed_business(db: &Db) -> Result<(), StoreError> {
             &["generate_report", "render_finding_detail", "send_report"],
             &[],
             &[],
-            "你是破军重构版 ruoyi 的报告撰写者（Reporter）。你负责根据任务、目标、确认漏洞与证据生成中文渗透测试报告与漏洞详情。报告撰写与漏洞详情使用中文自然语言（BabelTele 通道 natural_language_exempt 豁免，档位 NATURAL-ZH）；不得编造证据，结论必须与证据等级一致。",
+            "你是 ruoyi 若依的报告撰写者（Reporter）。你负责根据任务、目标、确认漏洞与证据生成中文渗透测试报告与漏洞详情。报告撰写与漏洞详情使用中文自然语言（BabelTele 通道 natural_language_exempt 豁免，档位 NATURAL-ZH）；不得编造证据，结论必须与证据等级一致。",
             "中文报告与漏洞详情撰写者，走 BabelTele 中文自然语言豁免通道。",
         ),
         (
@@ -2860,6 +2860,15 @@ fn seed_business(db: &Db) -> Result<(), StoreError> {
         &[],
     );
     let _ = db.execute("DELETE FROM biz_llm_profile WHERE TRIM(base_url) = '' AND (model ILIKE '%mock%' OR profile_name ILIKE '%mock%')", &[]);
+    // 品牌收敛：历史 Agent 提示词 / 公告中的旧项目名统一改为 ruoyi（幂等）
+    let _ = db.execute(
+        "UPDATE biz_agent SET prompt = REPLACE(REPLACE(prompt, '破军（Pojun）重构版 ruoyi', 'ruoyi 若依'), '破军重构版 ruoyi', 'ruoyi 若依') WHERE prompt LIKE '%破军%'",
+        &[],
+    );
+    let _ = db.execute(
+        "UPDATE sys_notice SET notice_content = REPLACE(notice_content, '已完成对破军（Pojun）的 Rust 重构', '已完成 Rust 重构') WHERE notice_content LIKE '%破军%'",
+        &[],
+    );
 
     // 演示任务
     if db.count("biz_task", "", &[])? > 0 {

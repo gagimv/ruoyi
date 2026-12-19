@@ -6,7 +6,7 @@ use crate::util::db_err;
 use ruoyi_core::response::ApiError;
 use ruoyi_core::time::now_string;
 use ruoyi_harness::{
-    MockProvider, ModelProvider, ModelRequest, ModelResponse, OpenAiCompatProvider,
+    MockProvider, ModelProvider, ModelRequest, ModelResponse, OpenAiCompatProvider, ProviderConfig,
     TranscriptMessage,
 };
 use serde_json::{Value, json};
@@ -25,13 +25,20 @@ pub struct PoolProfile {
     pub quota_used: i64,
     pub retry_max: i64,
     pub context_window: i64,
+    pub format: String,
+    pub proxy: String,
+    pub user_agent: String,
+    pub max_tokens: i64,
+    pub max_tokens_field: String,
+    pub reasoning_effort: String,
+    pub thinking_type: String,
 }
 
 pub fn load_pool(state: &AppState) -> Result<Vec<PoolProfile>, ApiError> {
     let rows = state
         .db
         .query_json(
-            "SELECT profile_id AS profileId, profile_name AS profileName, base_url AS baseUrl, api_key AS apiKey, model, role, is_default AS isDefault, priority, quota_limit AS quotaLimit, quota_used AS quotaUsed, retry_max AS retryMax, context_window AS contextWindow FROM biz_llm_profile WHERE status = '0' ORDER BY priority DESC, is_default DESC, profile_id ASC",
+            "SELECT profile_id AS profileId, profile_name AS profileName, base_url AS baseUrl, api_key AS apiKey, model, role, is_default AS isDefault, priority, quota_limit AS quotaLimit, quota_used AS quotaUsed, retry_max AS retryMax, context_window AS contextWindow, format, proxy, user_agent AS userAgent, max_tokens AS maxTokens, max_tokens_field AS maxTokensField, reasoning_effort AS reasoningEffort, thinking_type AS thinkingType FROM biz_llm_profile WHERE status = '0' ORDER BY priority DESC, is_default DESC, profile_id ASC",
             &[],
         )
         .map_err(db_err)?;
@@ -50,8 +57,56 @@ pub fn load_pool(state: &AppState) -> Result<Vec<PoolProfile>, ApiError> {
             quota_used: r["quotaUsed"].as_i64().unwrap_or(0),
             retry_max: r["retryMax"].as_i64().unwrap_or(2).clamp(0, 5),
             context_window: r["contextWindow"].as_i64().unwrap_or(0),
+            format: r["format"].as_str().unwrap_or("openai").to_string(),
+            proxy: r["proxy"].as_str().unwrap_or("").to_string(),
+            user_agent: r["userAgent"].as_str().unwrap_or("").to_string(),
+            max_tokens: r["maxTokens"].as_i64().unwrap_or(0),
+            max_tokens_field: r["maxTokensField"].as_str().unwrap_or("").to_string(),
+            reasoning_effort: r["reasoningEffort"].as_str().unwrap_or("").to_string(),
+            thinking_type: r["thinkingType"].as_str().unwrap_or("").to_string(),
         })
         .collect())
+}
+
+/// 按通道配置构建 LLM 客户端（协议 / 代理 / UA / 输出上限 / 思考参数 / 超时）。
+pub fn provider_for(p: &PoolProfile) -> Result<OpenAiCompatProvider, String> {
+    let cfg = ProviderConfig {
+        format: p.format.clone(),
+        proxy: p.proxy.clone(),
+        user_agent: p.user_agent.clone(),
+        max_tokens: p.max_tokens,
+        max_tokens_field: p.max_tokens_field.clone(),
+        reasoning_effort: p.reasoning_effort.clone(),
+        thinking_type: p.thinking_type.clone(),
+        timeout_secs: 180,
+    };
+    OpenAiCompatProvider::new(&p.base_url, &p.api_key, &p.model).with_config(cfg)
+}
+
+/// 瞬时故障判定（中转 provider_error / 限流 / 5xx / 超时 / 断连）：值得退避重试。
+pub fn is_transient_llm_error(msg: &str) -> bool {
+    let m = msg.to_lowercase();
+    [
+        "provider_error",
+        "provider error",
+        "timeout",
+        "timed out",
+        "connection",
+        "reset by peer",
+        "http 429",
+        "http 500",
+        "http 502",
+        "http 503",
+        "http 504",
+        "too many requests",
+        "rate limit",
+        "overloaded",
+        "temporarily",
+        "stream",
+        "eof",
+    ]
+    .iter()
+    .any(|k| m.contains(k))
 }
 
 /// 是否存在真实（非 Mock）可用的 LLM 通道。
@@ -348,12 +403,22 @@ pub async fn complete_with_pool(
                 }
             }
         }
-        let provider = OpenAiCompatProvider::new(&p.base_url, &p.api_key, &p.model);
+        let provider = match provider_for(&p) {
+            Ok(pv) => pv,
+            Err(e) => {
+                last_err = format!("通道「{}」初始化失败：{e}", p.profile_name);
+                continue;
+            }
+        };
         let attempts = p.retry_max.max(0) + 1;
         let mut profile_failed = false;
         for attempt in 0..attempts {
             let started = std::time::Instant::now();
-            match provider.complete(req.clone()).await {
+            // 全局出站并发闸门：限制同时打到中转/上游的请求数，避免突发并发触发 provider_error
+            let _permit = state.llm_sem.acquire().await.ok();
+            let call_res = provider.complete(req.clone()).await;
+            drop(_permit);
+            match call_res {
                 Ok(mut resp) => {
                     // 拒答守卫：模型把授权内安全验证误判为高风险并直接拒答时，追加授权与产出说明重试（最多 2 次）
                     let guard_on = state
@@ -443,6 +508,13 @@ pub async fn complete_with_pool(
                     );
                     if attempt + 1 >= attempts {
                         profile_failed = true;
+                    } else {
+                        // 指数退避（0.5s → 1s → 2s → 4s → 8s 封顶）；瞬时故障加倍等待
+                        let mut delay = (500u64 << attempt.min(4)).min(8000);
+                        if is_transient_llm_error(&e) {
+                            delay = (delay * 2).min(15000);
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
                     }
                 }
             }
