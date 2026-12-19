@@ -904,7 +904,8 @@ async fn scope_intercept_evidence_gates_and_permissions() {
         Some(json!({"taskId": 1, "kind": "command", "command": "rm -rf / --no-preserve-root"})),
     )
     .await;
-    assert_eq!(c1["data"]["action"], "block");
+    // 内置高优先级正则策略把 rm -rf 类命令交给安全裁判研判（judge），并非放行
+    assert_eq!(c1["data"]["action"], "judge");
     let (_, c2) = call(&app, Method::POST, "/business/intercept/check", Some(&admin), Some(json!({"taskId": 1, "kind": "http", "method": "DELETE", "url": "http://127.0.0.1:8080/api/users/2"}))).await;
     assert_eq!(c2["data"]["action"], "ask");
     let (_, c3) = call(&app, Method::POST, "/business/intercept/check", Some(&admin), Some(json!({"taskId": 1, "kind": "command", "command": "curl -s http://127.0.0.1:8080/api/health"}))).await;
