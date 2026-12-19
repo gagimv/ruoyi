@@ -27,8 +27,8 @@ use ruoyi_domain::{
     generate_report, heuristic_plan,
 };
 use ruoyi_harness::{
-    HarnessRuntime, MockProvider, ModelProvider, ModelRequest, ModelResponse, RunOptions,
-    ToolExecutor, TranscriptMessage,
+    HarnessRuntime, ModelProvider, ModelRequest, ModelResponse, RunOptions, ToolExecutor,
+    TranscriptMessage,
 };
 use serde_json::{Value, json};
 use std::sync::atomic::Ordering;
@@ -750,6 +750,127 @@ fn save_intent_checkpoint(
     );
 }
 
+/// 意图 → 专家 Agent 路由：按任务/意图关键词选择最合适的 Agent 档案；
+/// 仅当该 Agent 在 biz_agent 中存在且启用时生效，否则回退通用 worker。
+fn select_agent_for_intent(
+    state: &AppState,
+    task: &ruoyi_domain::Task,
+    intent: &Intent,
+) -> (String, String) {
+    let hay = format!(
+        "{} {} {} {}",
+        task.task_name, task.goal, task.target, intent.summary
+    )
+    .to_lowercase();
+    let rules: &[(&str, &[&str], &str)] = &[
+        (
+            "ad_operator",
+            &[
+                "域控",
+                "域内",
+                "active directory",
+                "ldap",
+                "kerberos",
+                "smb",
+                "ntlm",
+                "bloodhound",
+                "dc=",
+                "winrm",
+                "横向移动",
+                "内网横向",
+                "psexec",
+                "wmiexec",
+            ],
+            "AD/内网特征",
+        ),
+        (
+            "cloud_operator",
+            &[
+                "k8s",
+                "kubernetes",
+                "容器",
+                "云",
+                "bucket",
+                "oss",
+                "s3",
+                "iam",
+                "metadata",
+                "serverless",
+                "函数计算",
+                "docker",
+            ],
+            "云/容器特征",
+        ),
+        (
+            "recon",
+            &[
+                "侦察",
+                "信息收集",
+                "子域",
+                "端口",
+                "指纹",
+                "资产发现",
+                "枚举",
+                "recon",
+                "subdomain",
+                "nmap",
+                "masscan",
+                "目录扫描",
+            ],
+            "侦察枚举特征",
+        ),
+        (
+            "verifier",
+            &[
+                "验证",
+                "复核",
+                "复现",
+                "证据链",
+                "verify",
+                "false positive",
+                "误报",
+            ],
+            "验证复核特征",
+        ),
+        (
+            "web_operator",
+            &[
+                "web",
+                "http",
+                "sql",
+                "xss",
+                "ssrf",
+                "csrf",
+                "上传",
+                "越权",
+                "注入",
+                "rce",
+                "接口",
+                "api",
+                "小程序",
+            ],
+            "Web/接口漏洞特征",
+        ),
+    ];
+    for (key, kws, reason) in rules {
+        if kws.iter().any(|k| hay.contains(k)) && agent_enabled(state, key) {
+            return (key.to_string(), reason.to_string());
+        }
+    }
+    ("worker".to_string(), "默认执行者".to_string())
+}
+
+fn agent_enabled(state: &AppState, key: &str) -> bool {
+    state
+        .db
+        .query_i64(
+            "SELECT COUNT(*) FROM biz_agent WHERE agent_key = ? AND enabled = 1",
+            &[json!(key)],
+        )
+        .unwrap_or(0)
+        > 0
+}
+
 /// 执行单个意图（每个意图独立 transcript + 检查点，可并行、可断点续跑）。
 async fn execute_intent(
     state: &AppState,
@@ -794,13 +915,27 @@ async fn execute_intent(
     vars.insert("task_goal".to_string(), task.goal.clone());
     vars.insert("task_target".to_string(), task.target.clone());
     vars.insert("date".to_string(), ruoyi_core::time::today_string());
-    let worker_prompt = crate::routes::p1::agent_prompt_for(state, "worker", &vars);
+    let (agent_key, agent_reason) = select_agent_for_intent(state, task, &intent);
+    if agent_key != "worker" {
+        record_activity(
+            state,
+            task_id,
+            "agent_selected",
+            &worker,
+            &format!(
+                "意图 #{} 路由到专家 Agent {}（{}）",
+                intent.intent_id, agent_key, agent_reason
+            ),
+            json!({ "intentId": intent.intent_id, "agentKey": agent_key, "reason": agent_reason }),
+        );
+    }
+    let worker_prompt = crate::routes::p1::agent_prompt_for(state, &agent_key, &vars);
     let goal_with_role = format!("{worker_prompt}\n\n{goal_text}");
     let agent_max_turns = state
         .db
         .query_one(
-            "SELECT max_turns FROM biz_agent WHERE agent_key = 'worker'",
-            &[],
+            "SELECT max_turns FROM biz_agent WHERE agent_key = ?",
+            &[json!(agent_key)],
         )
         .ok()
         .flatten()
@@ -811,9 +946,9 @@ async fn execute_intent(
     } else {
         10
     };
-    let worker_tools = crate::routes::p1::agent_tool_specs(state, "worker");
-    let worker_note = crate::routes::p1::agent_tool_note(state, "worker");
-    crate::routes::p1::record_skill_usage(state, "worker", task_id);
+    let worker_tools = crate::routes::p1::agent_tool_specs(state, &agent_key);
+    let worker_note = crate::routes::p1::agent_tool_note(state, &agent_key);
+    crate::routes::p1::record_skill_usage(state, &agent_key, task_id);
     heartbeat(state, task_id);
 
     let transcript_path = workdir.join(format!("intent-{}.transcript.json", intent.intent_id));
@@ -861,14 +996,16 @@ async fn execute_intent(
         .with_resume(can_resume);
     opts.transcript_path = transcript_path.clone();
     let use_real = task.mode == "llm" && has_real_llm(state);
-    let provider: Box<dyn ModelProvider> = if use_real {
+    let provider: Box<dyn ModelProvider> = if use_real || !state.config.allow_mock_execution {
         Box::new(PoolProvider {
             state: state.clone(),
             task_id,
             agent: worker.clone(),
         })
     } else {
-        Box::new(MockProvider::default_pentest_script().with_model("mock-ruoyi-agent"))
+        Box::new(
+            ruoyi_harness::MockProvider::default_pentest_script().with_model("mock-ruoyi-agent"),
+        )
     };
     let executor: Box<dyn ToolExecutor> = Box::new(AgentToolExecutor::new(
         state.clone(),
@@ -1045,6 +1182,28 @@ async fn run_engine(
     let mut final_status = "completed";
     let mut stop_reason = String::new();
     let started = std::time::Instant::now();
+
+    // ---------- 真实化前置检查：不再静默回退 Mock ----------
+    let use_real = task.mode == "llm" && has_real_llm(&state);
+    if !use_real && !state.config.allow_mock_execution {
+        let reason = if task.mode != "llm" {
+            "任务执行模式不是 llm（离线 mock 模式已停用），请在任务设置中改为 llm 并配置真实 LLM 通道"
+        } else {
+            "未配置可用的真实 LLM 通道（需要至少一个启用且 base_url 非空的 LLM 通道）"
+        };
+        record_activity(
+            &state,
+            task_id,
+            "engine_blocked",
+            &actor,
+            reason,
+            json!({ "mode": task.mode, "hasRealLlm": has_real_llm(&state) }),
+        );
+        let _ = state.db.set_task_status(task_id, "failed", None);
+        *handle.phase.lock() = "failed".into();
+        state.engine.remove(task_id);
+        return;
+    }
 
     // ---------- 初始化：资产 / 图谱 / 约束 ----------
     // 恢复被中断的已认领意图（上一实例异常退出/任务暂停）：回退为 pending，运行时按检查点续跑
@@ -1512,6 +1671,7 @@ async fn run_engine(
         }
     }
     *handle.phase.lock() = final_status.to_string();
+    crate::sandbox::cleanup(&state, task_id).await;
     state.engine.remove(task_id);
     let st = state.clone();
     tokio::spawn(async move {

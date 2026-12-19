@@ -19,12 +19,15 @@ pub mod engine;
 pub mod enterprise_auth;
 pub mod honeyguard;
 pub mod hostenv;
+pub mod lateral_opsec;
 pub mod llm;
+pub mod llm_knowledge;
 pub mod llmguard;
 pub mod mcp;
 pub mod mitm;
 pub mod opsec;
 pub mod routes;
+pub mod sandbox;
 pub mod scheduler;
 pub mod secret;
 pub mod state;
@@ -548,6 +551,43 @@ pub fn build_router(state: AppState) -> Router {
             "/business/llm/profile/{profile_id}",
             delete(routes::platform::llm_delete),
         )
+        // ---------- 低可见横向移动（红队 OPSEC：策略/手法画像/计划/真实执行记录） ----------
+        .route("/business/lateral/overview", get(routes::lateral::overview))
+        .route("/business/lateral/events", get(routes::lateral::events))
+        .route("/business/lateral/plan", post(routes::lateral::plan))
+        .route(
+            "/business/sandbox/status",
+            get(routes::lateral::sandbox_status),
+        )
+        .route(
+            "/business/sandbox/reset",
+            post(routes::lateral::sandbox_reset),
+        )
+        // ---------- LLM 厂商知识层（对齐 Pojun，三步向导数据支撑） ----------
+        .route(
+            "/business/llm/presets",
+            get(routes::llm_knowledge::llm_presets),
+        )
+        .route(
+            "/business/llm/model-meta",
+            get(routes::llm_knowledge::llm_model_meta),
+        )
+        .route(
+            "/business/llm/url-hint",
+            post(routes::llm_knowledge::llm_url_hint),
+        )
+        .route(
+            "/business/llm/models",
+            post(routes::llm_knowledge::llm_models),
+        )
+        .route(
+            "/business/llm/check",
+            post(routes::llm_knowledge::llm_check),
+        )
+        .route(
+            "/business/llm/probe",
+            post(routes::llm_knowledge::llm_probe),
+        )
         // ---------- 业务扩展：会话（BabelTele 消息） ----------
         .route(
             "/business/conversation/list",
@@ -607,10 +647,6 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/business/harness/stats",
             get(routes::platform::harness_stats),
-        )
-        .route(
-            "/business/harness/demo",
-            post(routes::platform::harness_demo),
         )
         .route(
             "/business/harness/run/{run_id}",

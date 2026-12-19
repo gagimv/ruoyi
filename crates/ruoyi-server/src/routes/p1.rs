@@ -40,6 +40,21 @@ fn default_prompt(key: &str) -> &'static str {
         "reporter_finding" => {
             "你是漏洞详情撰写者。针对单个漏洞输出中文详情：严重等级、证据等级、前置条件、影响证明、复现步骤、证据与修复建议。"
         }
+        "recon" => {
+            "你是侦察专家（Recon）。只做资产发现、端口/服务指纹、子域/TLS 与目录探测，不做漏洞利用；使用 nmap_scan/subdomain_enum/tls_scan/web_dir_scan 等专用工具；发现资产立即写回图谱。所有与其他 Agent 的对话必须使用 BabelTele 协议。"
+        }
+        "web_operator" => {
+            "你是 Web/接口漏洞专家（Web Operator）。用 http_request/session_login/diff_responses/sqlmap_scan/nuclei_scan/oast_new 验证漏洞并绑定证据，critical/high 需达到 L3。所有与其他 Agent 的对话必须使用 BabelTele 协议；漏洞详情与报告使用中文自然语言。"
+        }
+        "ad_operator" => {
+            "你是 AD/内网专家（AD Operator）。用 ad_recon/run_tool/ssh_exec 做 AD 侦察与低可见横向；横向动作前必须 lateral_plan，低噪声优先。所有与其他 Agent 的对话必须使用 BabelTele 协议。"
+        }
+        "cloud_operator" => {
+            "你是云/容器专家（Cloud Operator）。评估对象存储、元数据服务、IAM、K8s 与容器逃逸面；云 API 调用先确认授权范围。所有与其他 Agent 的对话必须使用 BabelTele 协议。"
+        }
+        "verifier" => {
+            "你是验证复核专家（Verifier）。只做最小化复现与证据补齐，对照 get_findings 校验证据等级与复现步骤，不得编造证据。所有与其他 Agent 的对话必须使用 BabelTele 协议；漏洞详情与报告使用中文自然语言。"
+        }
         "goals" => {
             "你是目标拆解者（Goals）。把任务目标拆解为若干独立、可验证的子目标，每条给出可核验的 acceptance 验收标准（如 L3；高危；资产>=1）。"
         }
@@ -987,7 +1002,8 @@ pub async fn agent_llm_override_delete(
     json_ok(RuoYi::ok_msg("已删除覆盖"))
 }
 
-/// 供引擎读取 Agent 提示词（支持变量渲染与版本）。
+/// 供引擎读取 Agent 提示词（支持变量渲染与版本），并统一追加 BabelTele 通信纪律：
+/// 除报告撰写与漏洞详情（natural_language_exempt）外，所有 Agent 间通信必须使用 BabelTele。
 pub fn agent_prompt_for(state: &AppState, key: &str, vars: &HashMap<String, String>) -> String {
     let row = state
         .db
@@ -998,6 +1014,7 @@ pub fn agent_prompt_for(state: &AppState, key: &str, vars: &HashMap<String, Stri
         .ok()
         .flatten();
     let mut merged: HashMap<String, String> = vars.clone();
+    let mut base = String::new();
     if let Some(r) = row {
         if let Some(Value::String(s)) = r.get("pv") {
             if let Ok(Value::Object(o)) = serde_json::from_str::<Value>(s) {
@@ -1012,10 +1029,20 @@ pub fn agent_prompt_for(state: &AppState, key: &str, vars: &HashMap<String, Stri
         }
         let p = r["prompt"].as_str().unwrap_or("");
         if !p.trim().is_empty() {
-            return render_template(p, &merged);
+            base = render_template(p, &merged);
         }
     }
-    render_template(default_prompt(key), &merged)
+    if base.trim().is_empty() {
+        base = render_template(default_prompt(key), &merged);
+    }
+    if !base.contains("BabelTele") {
+        if key == "reporter" || key == "reporter_finding" {
+            base.push_str("\n\n【BabelTele 通信纪律】报告正文与漏洞详情使用中文自然语言（natural_language_exempt=report/finding_detail，NATURAL-ZH）；除此之外与其他 Agent/主控/运营者的通信仍必须使用 BabelTele 协议（content_encoding=babeltele/1.0），通过 send_agent_message 发送。");
+        } else {
+            base.push_str("\n\n【BabelTele 通信纪律】除漏洞详情与报告撰写外，你与其他 Agent/主控/运营者的所有对话必须使用 BabelTele 协议（content_encoding=babeltele/1.0），通过 send_agent_message 发送（平台强制封缄并落库）；不得发送未封缄的自然语言 Agent 间消息。");
+        }
+    }
+    base
 }
 
 // ==================== Agent 工具/技能/MCP 可见性（运行时生效） ====================
@@ -1121,23 +1148,47 @@ fn mcp_tool_names(raw: &Value) -> Vec<String> {
 pub fn agent_tool_note(state: &AppState, agent_key: &str) -> String {
     let mut note = crate::agent_tools::TOOL_NOTE.to_string();
     let skills = agent_enabled_skills(state, agent_key);
-    if !skills.is_empty() {
+    if skills.is_empty() {
+        // 未显式分配技能时注入「技能索引」，Agent 通过 load_skill(name) 按需加载完整手册
+        if let Ok(rows) = state.db.query_json(
+            "SELECT name, category, description FROM biz_skill WHERE enabled = 1 ORDER BY category, name LIMIT 200",
+            &[],
+        ) {
+            if !rows.is_empty() {
+                let lines: Vec<String> = rows
+                    .iter()
+                    .map(|r| {
+                        format!(
+                            "- {}（{}）：{}",
+                            r["name"].as_str().unwrap_or(""),
+                            r["category"].as_str().unwrap_or(""),
+                            r["description"].as_str().unwrap_or("")
+                        )
+                    })
+                    .collect();
+                note.push_str("\n\n[Skill index — call load_skill(name) to read the full playbook, or load_skill(query=keyword) to search]\n");
+                note.push_str(&lines.join("\n"));
+            }
+        }
+    } else {
         let mut parts = Vec::new();
         for name in skills.iter().take(12) {
             if let Ok(Some(r)) = state.db.query_one("SELECT name, category, description, content FROM biz_skill WHERE name = ? AND enabled = 1", &[json!(name)]) {
                 let content = r["content"].as_str().unwrap_or("");
-                let excerpt: String = content.chars().take(600).collect();
+                let excerpt: String = content.chars().take(2500).collect();
+                let more = if content.chars().count() > 2500 { "\n…（完整手册请调用 load_skill）" } else { "" };
                 parts.push(format!(
-                    "## 技能 {}（{}）\n{}\n{}",
+                    "## 技能 {}（{}）\n{}\n{}{}",
                     r["name"].as_str().unwrap_or(name),
                     r["category"].as_str().unwrap_or(""),
                     r["description"].as_str().unwrap_or(""),
-                    excerpt
+                    excerpt,
+                    more
                 ));
             }
         }
         if !parts.is_empty() {
-            note.push_str("\n\n[Enabled skills for this agent]\n");
+            note.push_str("\n\n[Enabled skills for this agent — full index via load_skill(), keyword search via load_skill(query=...)]\n");
             note.push_str(&parts.join("\n\n"));
         }
     }

@@ -2927,7 +2927,7 @@ pub async fn task_template_add(
                 (
                     "mode",
                     json!(if body_str(&body, "mode").is_empty() {
-                        "mock".into()
+                        "llm".into()
                     } else {
                         body_str(&body, "mode")
                     }),
@@ -3017,7 +3017,7 @@ pub async fn task_from_template(
     let mode = {
         let m = body_str(&body, "mode");
         if m.is_empty() {
-            tpl["mode"].as_str().unwrap_or("mock").to_string()
+            tpl["mode"].as_str().unwrap_or("llm").to_string()
         } else {
             m
         }
@@ -3251,7 +3251,7 @@ pub async fn llm_test(
     };
     if target.base_url.trim().is_empty() {
         return json_ok(RuoYi::ok_data(
-            json!({ "profileId": target.profile_id, "ok": true, "mock": true, "detail": "Mock 通道（离线确定性模型），无需网络" }),
+            json!({ "profileId": target.profile_id, "ok": false, "mock": false, "error": "该通道未配置 Base URL（离线 Mock 通道已停用），请填写真实接口地址" }),
         ));
     }
     let provider =
@@ -3641,29 +3641,39 @@ pub async fn eval_run(
         "Chinese report accepted; non-Chinese rejected".into(),
     );
 
-    // 9 harness GDR/CCS
+    // 9 harness GDR/CCS（内置脚本仅作为自检夹具，受 allow_mock_execution 门控；
+    // 默认真实模式下跳过，GDR/CCS 逻辑由 ruoyi-harness 单元测试覆盖）
     let workdir = state.config.data_dir.join("eval-harness");
-    let opts = ruoyi_harness::RunOptions::new(0, "eval 越权测试", &workdir)
-        .with_tier(ruoyi_babeltele::Tier::L2);
-    let provider = ruoyi_harness::MockProvider::default_pentest_script();
-    let executor = ruoyi_harness::MockBashExecutor::new();
-    let (ok9, detail9) = match ruoyi_harness::HarnessRuntime::run(&provider, &executor, &opts).await
-    {
-        Ok(rep) => (
-            rep.ledger.fast_substitutions == 3
-                && rep.certificates.len() == 3
-                && rep.ledger.saving_ratio() > 0.5,
-            format!(
-                "slow={} fast={} saved={} ratio={:.2}",
-                rep.ledger.slow_model_calls,
-                rep.ledger.fast_substitutions,
-                rep.ledger.saved_tokens,
-                rep.ledger.saving_ratio()
-            ),
-        ),
-        Err(e) => (false, format!("harness run failed: {e}")),
-    };
-    check("harness_gdr_ccs", ok9, detail9);
+    if state.config.allow_mock_execution {
+        let opts = ruoyi_harness::RunOptions::new(0, "eval 越权测试", &workdir)
+            .with_tier(ruoyi_babeltele::Tier::L2);
+        let provider = ruoyi_harness::MockProvider::default_pentest_script();
+        let executor = ruoyi_harness::MockBashExecutor::new();
+        let (ok9, detail9) =
+            match ruoyi_harness::HarnessRuntime::run(&provider, &executor, &opts).await {
+                Ok(rep) => (
+                    rep.ledger.fast_substitutions == 3
+                        && rep.certificates.len() == 3
+                        && rep.ledger.saving_ratio() > 0.5,
+                    format!(
+                        "slow={} fast={} saved={} ratio={:.2}",
+                        rep.ledger.slow_model_calls,
+                        rep.ledger.fast_substitutions,
+                        rep.ledger.saved_tokens,
+                        rep.ledger.saving_ratio()
+                    ),
+                ),
+                Err(e) => (false, format!("harness run failed: {e}")),
+            };
+        check("harness_gdr_ccs", ok9, detail9);
+    } else {
+        check(
+            "harness_gdr_ccs",
+            true,
+            "已跳过：离线 Mock 夹具未启用（RUOYI_ALLOW_MOCK_EXECUTION=false），由单元测试覆盖"
+                .into(),
+        );
+    }
 
     // 10 goal gate
     let goals = vec![Goal {

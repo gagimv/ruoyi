@@ -37,9 +37,9 @@ const EVIDENCE_COLS: &str = "evidence_id AS evidenceId, task_id AS taskId, findi
 const SCOPE_COLS: &str = "scope_id AS scopeId, task_id AS taskId, target, scope_type AS scopeType, state, source, remark, create_by AS createBy, create_time AS createTime, update_time AS updateTime";
 const VIOLATION_COLS: &str =
     "violation_id AS violationId, task_id AS taskId, host, reason, create_time AS createTime";
-const RULE_COLS: &str = "rule_id AS ruleId, task_id AS taskId, rule_name AS ruleName, rule_kind AS ruleKind, pattern, action, enabled, builtin, remark, create_time AS createTime, update_time AS updateTime";
+const RULE_COLS: &str = "rule_id AS ruleId, task_id AS taskId, rule_name AS ruleName, rule_kind AS ruleKind, pattern, action, enabled, builtin, remark, match_type AS matchType, priority, timeout_seconds AS timeoutSeconds, create_time AS createTime, update_time AS updateTime";
 const AGENT_COLS: &str = "agent_id AS agentId, agent_key AS agentKey, agent_name AS agentName, role, model, babel_tier AS babelTier, tools, prompt, enabled, description, create_time AS createTime, update_time AS updateTime";
-const LLM_COLS: &str = "profile_id AS profileId, profile_name AS profileName, base_url AS baseUrl, api_key AS apiKey, model, is_default AS isDefault, status, remark, create_time AS createTime";
+const LLM_COLS: &str = "profile_id AS profileId, profile_name AS profileName, base_url AS baseUrl, api_key AS apiKey, model, is_default AS isDefault, status, remark, create_time AS createTime, format, preset_id AS presetId, proxy, max_tokens AS maxTokens, max_tokens_field AS maxTokensField, thinking_type AS thinkingType, reasoning_effort AS reasoningEffort, session_header_key AS sessionHeaderKey, user_agent AS userAgent, (strip_history_thinking <> 0) AS stripHistoryThinking, api_key_hint AS apiKeyHint, vision_mode AS visionMode, (vision <> 0) AS vision, vision_source AS visionSource";
 const CONV_COLS: &str = "conversation_id AS conversationId, task_id AS taskId, title, (pinned <> 0) AS pinned, create_by AS createBy, create_time AS createTime, update_time AS updateTime";
 const CONVMSG_COLS: &str = "message_id AS messageId, conversation_id AS conversationId, sender, receiver, channel, tier, envelope, content, create_time AS createTime";
 const HARNESS_COLS: &str = "run_id AS runId, task_id AS taskId, status, turns, slow_model_calls AS slowModelCalls, fast_substitutions AS fastSubstitutions, saved_tokens AS savedTokens, baseline_tokens AS baselineTokens, actual_tokens AS actualTokens, saving_ratio AS savingRatio, model, transcript_path AS transcriptPath, report_json AS reportJson, create_time AS createTime";
@@ -167,7 +167,7 @@ impl Db {
                 (
                     "mode",
                     json!(if t.mode.is_empty() {
-                        "mock".into()
+                        "llm".into()
                     } else {
                         t.mode.clone()
                     }),
@@ -962,6 +962,19 @@ impl Db {
                 ("enabled", json!(r.enabled)),
                 ("builtin", json!(r.builtin)),
                 ("remark", json!(r.remark)),
+                (
+                    "match_type",
+                    json!(if r.match_type.is_empty() {
+                        "glob".to_string()
+                    } else {
+                        r.match_type.clone()
+                    }),
+                ),
+                (
+                    "priority",
+                    json!(if r.priority == 0 { 50 } else { r.priority }),
+                ),
+                ("timeout_seconds", json!(r.timeout_seconds)),
                 ("create_time", json!(now)),
                 ("update_time", json!(now)),
             ],
@@ -980,6 +993,19 @@ impl Db {
                 ("action", json!(r.action)),
                 ("enabled", json!(r.enabled)),
                 ("remark", json!(r.remark)),
+                (
+                    "match_type",
+                    json!(if r.match_type.is_empty() {
+                        "glob".to_string()
+                    } else {
+                        r.match_type.clone()
+                    }),
+                ),
+                (
+                    "priority",
+                    json!(if r.priority == 0 { 50 } else { r.priority }),
+                ),
+                ("timeout_seconds", json!(r.timeout_seconds)),
                 ("update_time", json!(now_string())),
             ],
         )?;
@@ -1143,6 +1169,27 @@ impl Db {
                 ),
                 ("remark", json!(p.remark)),
                 ("create_time", json!(now_string())),
+                (
+                    "format",
+                    json!(if p.format.is_empty() {
+                        "openai"
+                    } else {
+                        &p.format
+                    }),
+                ),
+                ("preset_id", json!(p.preset_id)),
+                ("proxy", json!(p.proxy)),
+                ("max_tokens", json!(p.max_tokens)),
+                ("max_tokens_field", json!(p.max_tokens_field)),
+                ("thinking_type", json!(p.thinking_type)),
+                ("reasoning_effort", json!(p.reasoning_effort)),
+                ("session_header_key", json!(p.session_header_key)),
+                ("user_agent", json!(p.user_agent)),
+                ("strip_history_thinking", json!(p.strip_history_thinking)),
+                ("api_key_hint", json!(p.api_key_hint)),
+                ("vision_mode", json!(p.vision_mode)),
+                ("vision", json!(p.vision)),
+                ("vision_source", json!(p.vision_source)),
             ],
         )?;
         if p.is_default {
@@ -1158,6 +1205,27 @@ impl Db {
             ("model", json!(p.model)),
             ("status", json!(p.status)),
             ("remark", json!(p.remark)),
+            (
+                "format",
+                json!(if p.format.is_empty() {
+                    "openai"
+                } else {
+                    &p.format
+                }),
+            ),
+            ("preset_id", json!(p.preset_id)),
+            ("proxy", json!(p.proxy)),
+            ("max_tokens", json!(p.max_tokens)),
+            ("max_tokens_field", json!(p.max_tokens_field)),
+            ("thinking_type", json!(p.thinking_type)),
+            ("reasoning_effort", json!(p.reasoning_effort)),
+            ("session_header_key", json!(p.session_header_key)),
+            ("user_agent", json!(p.user_agent)),
+            ("strip_history_thinking", json!(p.strip_history_thinking)),
+            ("api_key_hint", json!(p.api_key_hint)),
+            ("vision_mode", json!(p.vision_mode)),
+            ("vision", json!(p.vision)),
+            ("vision_source", json!(p.vision_source)),
         ];
         // 空 api_key 表示不修改
         if !p.api_key.is_empty() && !p.api_key.contains("****") {

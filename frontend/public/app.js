@@ -3,6 +3,16 @@
 
 import { registerArtifactViewer, classifyArtifact } from "./artifact-viewer.js";
 import { esc, fmtTime, fmtSizeBytes, mdLite } from "./ui-utils.js";
+import { createHumanUI } from "./human-ui.js";
+import { registerLlmViews } from "./llm-workbench.js";
+import { createTaskWizard } from "./task-wizard.js";
+import { registerAgentViews } from "./agent-workbench.js";
+import { enhanceSettings } from "./settings-enhancer.js";
+import { enhanceAssets } from "./assets-enhancer.js";
+import { enhanceScopes } from "./scope-enhancer.js";
+import { enhanceManage } from "./manage-enhancer.js";
+import { enhanceIntel } from "./intel-enhancer.js";
+import { registerLateralViews } from "./lateral-workbench.js";
 import { LOCALES, normalizeLang, lookup, uiKey, formatMessage } from "./i18n.js";
 import { registerSettingsViews } from "./views-settings.js";
 import { registerChatViews } from "./views-chat.js";
@@ -539,6 +549,7 @@ const NAV = [
       { key: "llm", title: "LLM 通道池", icon: "⚡", perm: "business:task:query" },
       { key: "intel", title: "情报与知识库", icon: "◈", perm: "business:task:query" },
       { key: "eval", title: "评测自检", icon: "✔", perm: "business:task:query" },
+      { key: "lateral", title: "横向移动工作台", icon: "⇥", perm: "business:task:query" },
       { key: "proxy", title: "代理池与出口", icon: "◍", perm: "business:task:query" },
       { key: "redteam", title: "回连与 C2", icon: "☍", perm: "business:task:query" },
       { key: "ops", title: "证书 / 宿主 / 更新", icon: "⛭", perm: "business:task:query" },
@@ -984,7 +995,7 @@ views.dashboard = async (el) => {
     '<div class="stat"><div class="stat-label">Agent 通道压缩节省率</div><div class="stat-num">' + (((bus.tokenSavingRatio ?? 0) * 100).toFixed(1)) + '%</div><div class="stat-sub">源 ' + (bus.agentSourceTokens ?? 0) + " → 编码 " + (bus.agentEncodedTokens ?? 0) + " tokens</div></div>" +
     "</div>" +
     '<div class="card"><div class="card-head"><b>快速操作</b></div><div class="card-body toolbar">' +
-    '<button class="btn btn-primary" id="dash-run">运行演示任务 #1（Harness + BabelTele + 中文报告）</button>' +
+    '<button class="btn btn-primary" id="dash-new-task">＋ 新建任务</button>' +
     '<button class="btn" id="dash-babel">BabelTele 通信</button>' +
     '<button class="btn" id="dash-harness">Harness 决策图</button>' +
     "</div></div>" +
@@ -994,26 +1005,7 @@ views.dashboard = async (el) => {
     "<div><span>数据库</span><b>外部 PostgreSQL（任务/漏洞/报告/会话/Harness 账本/BabelTele 消息）</b></div>" +
     "<div><span>Agent 通信</span><b>babeltele/1.0 强制压缩；报告与漏洞详情走 NATURAL-ZH 中文豁免</b></div>" +
     "</div></div>";
-  $("#dash-run").onclick = async () => {
-    const btn = $("#dash-run");
-    btn.disabled = true;
-    btn.textContent = "运行中…";
-    try {
-      const r = await api("/business/task/1/run", { method: "POST", body: { tier: "BT-L2" } });
-      const x = r.data;
-      openModal(
-        "任务 #1 运行结果",
-        '<div class="meta-row">' + statusBadge(x.status) + badge("档位 " + x.tier, "tier") + badge("模型 " + x.model, "tier") + "</div>" +
-          '<pre class="code">' + esc(JSON.stringify({ harness: x.harness, babeltele: { agentMessages: x.babeltele.agentMessages, reportMessages: x.babeltele.reportMessages, findingMessages: x.babeltele.findingMessages, busStats: x.babeltele.busStats }, report: x.report }, null, 2)) + "</pre>",
-        true,
-      );
-      await views.dashboard(el);
-    } catch (e) {
-      toast(e.message, "err");
-      btn.disabled = false;
-      btn.textContent = "运行演示任务 #1（Harness + BabelTele + 中文报告）";
-    }
-  };
+  $("#dash-new-task").onclick = () => { if (openTaskQuickCreate) openTaskQuickCreate(); else navigate("tasks"); };
   el.querySelectorAll("[data-go]").forEach((card) => {
     const go = () => (location.hash = "#/" + card.dataset.go);
     card.onclick = go;
@@ -1035,36 +1027,7 @@ function progressBar(pct) {
   return '<div class="progress"><div class="progress-bar" style="width:' + p + '%"></div></div>';
 }
 
-async function openTaskQuickCreate() {
-  openModal(
-    "新建渗透任务",
-    '<div class="form-stack">' +
-      '<input id="nt-name" placeholder="任务名称，如：API 越权测试"/>' +
-      '<input id="nt-target" placeholder="授权目标，如：https://example.com" value="http://127.0.0.1:8080"/>' +
-      '<textarea id="nt-goal" rows="3" placeholder="任务目标，如：验证 /api/users 是否存在水平越权并登记可复现证据"></textarea>' +
-      '<div class="form-row"><select id="nt-mode"><option value="mock">mock（离线确定性模型）</option><option value="llm">llm（LLM 通道池）</option></select><input id="nt-category" placeholder="分类（默认）"/><select id="nt-tier"><option value="BT-L2">BT-L2</option><option value="BT-L1">BT-L1</option><option value="BT-L3">BT-L3</option></select></div>' +
-      '<button class="btn btn-primary" id="nt-save">创建任务</button></div>',
-  );
-  $("#nt-save").onclick = async () => {
-    const body = {
-      taskName: $("#nt-name").value.trim(),
-      target: $("#nt-target").value.trim(),
-      goal: $("#nt-goal").value.trim(),
-      mode: $("#nt-mode").value,
-      category: $("#nt-category").value.trim() || "默认",
-      babelTier: $("#nt-tier").value,
-    };
-    if (!body.taskName || !body.goal || !body.target) return toast("请填写任务名称、目标与测试目标", "err");
-    try {
-      const r = await api("/business/task", { method: "POST", body });
-      toast("任务创建成功 #" + r.data.taskId);
-      closeModal();
-      await openWorkbench(r.data.taskId);
-    } catch (e) {
-      toast(e.message, "err");
-    }
-  };
-}
+let openTaskQuickCreate; // 由 task-wizard.js 注入（模板引导三步向导，对齐 Pojun）
 
 async function openTaskBatchCreate() {
   openModal(
@@ -1072,7 +1035,7 @@ async function openTaskBatchCreate() {
     '<div class="form-stack">' +
       '<textarea id="bt-targets" rows="5" placeholder="每行一个授权目标 URL/域名"></textarea>' +
       '<textarea id="bt-goal" rows="2" placeholder="任务目标（所有任务共用）">对授权目标完成资产梳理与安全测试并输出中文报告</textarea>' +
-      '<div class="form-row"><select id="bt-mode"><option value="mock">mock</option><option value="llm">llm</option></select><input id="bt-category" placeholder="分类"/></div>' +
+      '<div class="form-row"><select id="bt-mode"><option value="llm">llm</option></select><input id="bt-category" placeholder="分类"/></div>' +
       '<button class="btn btn-primary" id="bt-save">批量创建（最多 50 个）</button></div>',
   );
   $("#bt-save").onclick = async () => {
@@ -1850,7 +1813,7 @@ views.workbench = async (el, params = {}) => {
       '<div class="form-row"><input id="pp-rps" placeholder="rps 限速" value="' + (pp.rps ?? 0) + '"/><input id="pp-conc" placeholder="maxConcurrent" value="' + (pp.maxConcurrent ?? 2) + '"/><input id="pp-ws" placeholder="windowStart" value="' + esc(pp.windowStart || "") + '"/><input id="pp-we" placeholder="windowEnd" value="' + esc(pp.windowEnd || "") + '"/><label><input type="checkbox" id="pp-dry"' + (pp.dryRun ? " checked" : "") + '/> dryRun</label></div>' +
       '<button class="btn btn-primary btn-sm" id="pp-save">保存 Program Profile</button></div></div></div>' +
       '<div class="card"><div class="card-head"><b>任务级 LLM 绑定</b></div><div class="card-body">' +
-      '<div class="form-stack"><select id="wb-llm">' + '<option value="0">不绑定（按角色路由）</option>' + profiles.map((p) => '<option value="' + p.profileId + '"' + (llm.boundProfileId === p.profileId ? " selected" : "") + ">#" + p.profileId + " " + esc(p.profileName) + " (" + esc(p.model) + (p.role ? " / " + esc(p.role) : "") + (p.mock ? " / mock" : "") + ")</option>").join("") + '</select>' +
+      '<div class="form-stack"><select id="wb-llm">' + '<option value="0">不绑定（按角色路由）</option>' + profiles.map((p) => '<option value="' + p.profileId + '"' + (llm.boundProfileId === p.profileId ? " selected" : "") + ">#" + p.profileId + " " + esc(p.profileName) + " (" + esc(p.model) + (p.role ? " / " + esc(p.role) : "") + (p.mock ? " / 未配置" : "") + ")</option>").join("") + '</select>' +
       '<button class="btn btn-primary btn-sm" id="wb-llm-save">保存绑定</button>' +
       '<pre class="code">' + esc(JSON.stringify(llm.resolution || {}, null, 2)) + "</pre></div></div></div></div>" +
       '<div class="card"><div class="card-head"><b>任务元数据</b></div><div class="card-body"><div class="form-row"><input id="wb-meta-cat" placeholder="分类" value="' + esc(d.task.category || "") + '"/><input id="wb-meta-tags" placeholder="标签（逗号分隔）" value="' + esc(d.task.tags || "") + '"/><input id="wb-meta-remark" placeholder="备注" value="' + esc(d.task.remark || "") + '"/><button class="btn btn-sm btn-primary" id="wb-meta-save">保存</button></div></div></div>' +
@@ -2731,7 +2694,7 @@ views.toolmgr = async (el) => {
 
 views.help = async (el) => {
   const steps = [
-    ["1. 配 LLM", "去配置", "在「LLM 通道池」新建通道（Base URL / Key / 模型）并点「激活」；无真实通道时可用内置 Mock 通道离线演示。", "llm"],
+    ["1. 配 LLM", "去配置", "在「LLM 通道池」新建通道（Base URL / Key / 模型）并点「激活」；平台已停用离线 Mock，未配置真实通道时任务引擎会拒绝启动。", "llm"],
     ["2. 建任务", "去建任务", "在「渗透任务」新建任务：写清目标、授权目标与验收标准；可按任务分类归档，范围管理确定授权边界。", "tasks"],
     ["3. 自主推进", "打开任务", "打开任务工作台启动引擎：Planner 派意图、Worker 执行，证据 / 流量 / 命令全程留痕；需要纠偏时用「引擎与活动」或任务工作台。", "workbench"],
     ["4. 复核与报告", "看漏洞", "在「漏洞管理」复核证据与复测，在「报告管理」生成 Markdown / Word / HTML / PDF 报告并保留版本。", "findings"],
@@ -2768,15 +2731,27 @@ registerAdminViews({ views, api, esc, dataTable, badge, toast, openModal, closeM
   const artifactMod = registerArtifactViewer({ $, api, toast, openModal, esc, badge, dataTable, downloadWithAuth, fmtSizeBytes });
   openArtifactPreviewModal = artifactMod.openArtifactPreviewModal;
   openArtifactDataModal = artifactMod.openArtifactDataModal;
-  const ctx = { formatMessage, tf, shouldSubmitOnKey, $$, $, CHANNEL_LABEL, CHAT_SEND_MODE_OPTIONS, LOCALES, NAV, SEV_LABEL, STATUS_LABEL, api, apiMultipart, apiStream, applyTheme, badge, bindExchangeActions, chatSendModeHint, classifyArtifact, clearSession, closeModal, coverageGraphSvg, dataTable, downloadWithAuth, enterApp, esc, exchangeHtml, fmtSizeBytes, fmtTime, getChatSendMode, hasPerm, headersTable, loadCaptcha, lookup, mdLite, navigate, normalizeLang, openArtifactDataModal, openArtifactPreviewModal, openChangePasswordModal, openFindingDetail, openMfaModal, openModal, openProfileModal, openRevokeModal, openSearchModal, openTaskBatchCreate, openTaskQuickCreate, openTrafficExchangeModal, openWorkbench, parseHash, prettyBody, progressBar, registerAgentsViews, registerArtifactViewer, registerChatViews, registerFindingsViews, registerInfraViews, registerIntelViews, registerMonitorViews, registerSettingsViews, registerTrafficViews, renderShell, setChatSendMode, sevBadge, showLogin, state, statusBadge, subscribeChatSendMode, t, toast, tr, uiKey, views };
+  const humanUI = createHumanUI({ $, esc, toast });
+  // 新建任务改为模板引导 + 三步向导（对齐 Pojun）
+  const taskWizard = createTaskWizard({ humanUI, api, esc, toast, navigate, openWorkbench });
+  openTaskQuickCreate = taskWizard.openTaskQuickCreate;
+  const ctx = { humanUI, formatMessage, tf, shouldSubmitOnKey, $$, $, CHANNEL_LABEL, CHAT_SEND_MODE_OPTIONS, LOCALES, NAV, SEV_LABEL, STATUS_LABEL, api, apiMultipart, apiStream, applyTheme, badge, bindExchangeActions, chatSendModeHint, classifyArtifact, clearSession, closeModal, coverageGraphSvg, dataTable, downloadWithAuth, enterApp, esc, exchangeHtml, fmtSizeBytes, fmtTime, getChatSendMode, hasPerm, headersTable, loadCaptcha, lookup, mdLite, navigate, normalizeLang, openArtifactDataModal, openArtifactPreviewModal, openChangePasswordModal, openFindingDetail, openMfaModal, openModal, openProfileModal, openRevokeModal, openSearchModal, openTaskBatchCreate, openTaskQuickCreate, openTrafficExchangeModal, openWorkbench, parseHash, prettyBody, progressBar, registerAgentsViews, registerArtifactViewer, registerChatViews, registerFindingsViews, registerInfraViews, registerIntelViews, registerMonitorViews, registerSettingsViews, registerTrafficViews, renderShell, setChatSendMode, sevBadge, showLogin, state, statusBadge, subscribeChatSendMode, t, toast, tr, uiKey, views };
   registerAdminViews(ctx);
   registerSettingsViews(ctx);
+  enhanceSettings(ctx); // 系统设置页分区导航 + 高级开关（对齐 Pojun）
   registerMonitorViews(ctx);
   registerInfraViews(ctx);
+  registerLateralViews(ctx); // 横向移动工作台（低可见横向 OPSEC：策略/计划/真实执行记录）
   registerTrafficViews(ctx);
-  registerAgentsViews(ctx);
+  enhanceManage(ctx); // 技能/MCP/凭据/模板页预设引导 + 抽屉（对齐 Pojun）
+  registerAgentsViews(ctx); // Harness 图谱 / BabelTele 通信（views.agents 已由 agent-workbench 提供）
+  registerAgentViews(ctx); // views.agents：卡片网格 + 多 Tab 抽屉（对齐 Pojun）
   registerIntelViews(ctx);
+  enhanceIntel(ctx); // 知识库编辑改抽屉（对齐 Pojun）
+  registerLlmViews(ctx); // views.llm：卡片网格 + 三步向导（对齐 Pojun）
   registerFindingsViews(ctx);
+  enhanceAssets(ctx); // 资产页企业卡片网格 + 抽屉（对齐 Pojun）
+  enhanceScopes(ctx); // 范围页卡片网格 + 新增抽屉
   const chatMod = registerChatViews(ctx);
   mountChatPanel = chatMod.mountChatPanel;
 }

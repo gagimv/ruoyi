@@ -2410,6 +2410,42 @@ const EDITABLE_KEYS: &[(&str, &str)] = &[
     ),
     ("biz.artifact.max_bytes", "附件容量上限（字节，0=不限制）"),
     ("biz.docpreview.max_pages", "文档预览最大页数（1-10）"),
+    (
+        "biz.opsec.lateral_enabled",
+        "低可见横向 OPSEC 开关（true/false）",
+    ),
+    (
+        "biz.opsec.lateral_min_interval_sec",
+        "同资产横向动作最小间隔（秒，默认 90）",
+    ),
+    (
+        "biz.opsec.lateral_jitter_pct",
+        "横向动作间隔抖动（%，0-100，默认 30）",
+    ),
+    (
+        "biz.opsec.lateral_max_per_host_day",
+        "单资产每日横向动作上限（默认 3）",
+    ),
+    (
+        "biz.opsec.lateral_high_noise_mode",
+        "高噪声横向手法策略（block/allow，默认 block）",
+    ),
+    (
+        "biz.roe.require_scope",
+        "RoE 最小授权（fail-closed）：无已批准范围时拒绝发包（true/false，默认 true）",
+    ),
+    (
+        "biz.roe.window_start",
+        "RoE 全局授权时间窗开始（YYYY-MM-DD HH:MM:SS，留空不限制）",
+    ),
+    (
+        "biz.roe.window_end",
+        "RoE 全局授权时间窗结束（YYYY-MM-DD HH:MM:SS，留空不限制）",
+    ),
+    (
+        "biz.roe.max_rps",
+        "RoE 全局请求速率上限（rps，0=不限制；与 Program Profile 取更严格者）",
+    ),
 ];
 
 pub async fn settings_full(
@@ -2588,12 +2624,71 @@ pub async fn settings_put(
             key.as_str(),
             "biz.honeyguard.enabled"
                 | "biz.opsec.identity_enabled"
+                | "biz.opsec.lateral_enabled"
+                | "biz.roe.require_scope"
                 | "biz.llmguard.enabled"
                 | "biz.auto_gc.enabled"
                 | "biz.enrich.enabled"
         ) && !matches!(sval.as_str(), "true" | "false")
         {
             return Err(ApiError::bad_request(format!("{key} 仅支持 true/false")));
+        }
+        if key == "biz.roe.max_rps"
+            && sval
+                .parse::<f64>()
+                .map(|v| !(0.0..=1000.0).contains(&v))
+                .unwrap_or(true)
+        {
+            return Err(ApiError::bad_request("biz.roe.max_rps 需为 0-1000 的数字"));
+        }
+        if matches!(key.as_str(), "biz.roe.window_start" | "biz.roe.window_end")
+            && !sval.is_empty()
+            && !(sval.len() == 19
+                && sval.as_bytes()[4] == b'-'
+                && sval.as_bytes()[7] == b'-'
+                && sval.as_bytes()[10] == b' '
+                && sval.as_bytes()[13] == b':'
+                && sval.as_bytes()[16] == b':')
+        {
+            return Err(ApiError::bad_request(format!(
+                "{key} 需为 YYYY-MM-DD HH:MM:SS 或留空"
+            )));
+        }
+        if key == "biz.opsec.lateral_high_noise_mode" && !matches!(sval.as_str(), "block" | "allow")
+        {
+            return Err(ApiError::bad_request(
+                "biz.opsec.lateral_high_noise_mode 仅支持 block/allow",
+            ));
+        }
+        if key == "biz.opsec.lateral_min_interval_sec"
+            && sval
+                .parse::<i64>()
+                .map(|v| !(0..=86400).contains(&v))
+                .unwrap_or(true)
+        {
+            return Err(ApiError::bad_request(
+                "biz.opsec.lateral_min_interval_sec 需为 0-86400 的整数",
+            ));
+        }
+        if key == "biz.opsec.lateral_jitter_pct"
+            && sval
+                .parse::<i64>()
+                .map(|v| !(0..=100).contains(&v))
+                .unwrap_or(true)
+        {
+            return Err(ApiError::bad_request(
+                "biz.opsec.lateral_jitter_pct 需为 0-100 的整数",
+            ));
+        }
+        if key == "biz.opsec.lateral_max_per_host_day"
+            && sval
+                .parse::<i64>()
+                .map(|v| !(0..=100).contains(&v))
+                .unwrap_or(true)
+        {
+            return Err(ApiError::bad_request(
+                "biz.opsec.lateral_max_per_host_day 需为 0-100 的整数",
+            ));
         }
         if key == "biz.scheduler.peak_valley"
             && !sval.is_empty()

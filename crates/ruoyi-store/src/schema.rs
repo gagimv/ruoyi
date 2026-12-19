@@ -260,7 +260,7 @@ CREATE TABLE IF NOT EXISTS biz_task (
   target TEXT NOT NULL DEFAULT '',
   goal TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT 'pending',
-  mode TEXT NOT NULL DEFAULT 'mock',
+  mode TEXT NOT NULL DEFAULT 'llm',
   category TEXT NOT NULL DEFAULT '默认',
   babel_tier TEXT NOT NULL DEFAULT 'BT-L2',
   tokens_used BIGINT NOT NULL DEFAULT 0,
@@ -379,6 +379,9 @@ CREATE TABLE IF NOT EXISTS biz_intercept_rule (
   enabled BIGINT NOT NULL DEFAULT 1,
   builtin BIGINT NOT NULL DEFAULT 0,
   remark TEXT NOT NULL DEFAULT '',
+  match_type TEXT NOT NULL DEFAULT 'glob',
+  priority BIGINT NOT NULL DEFAULT 50,
+  timeout_seconds BIGINT NOT NULL DEFAULT 0,
   create_time TEXT NOT NULL DEFAULT '',
   update_time TEXT NOT NULL DEFAULT ''
 );
@@ -388,7 +391,7 @@ CREATE TABLE IF NOT EXISTS biz_agent (
   agent_key TEXT NOT NULL UNIQUE,
   agent_name TEXT NOT NULL DEFAULT '',
   role TEXT NOT NULL DEFAULT 'worker',
-  model TEXT NOT NULL DEFAULT 'mock-ruoyi-agent',
+  model TEXT NOT NULL DEFAULT 'llm-pool',
   babel_tier TEXT NOT NULL DEFAULT 'BT-L2',
   tools TEXT NOT NULL DEFAULT '[]',
   prompt TEXT NOT NULL DEFAULT '',
@@ -407,7 +410,21 @@ CREATE TABLE IF NOT EXISTS biz_llm_profile (
   is_default BIGINT NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT '0',
   remark TEXT NOT NULL DEFAULT '',
-  create_time TEXT NOT NULL DEFAULT ''
+  create_time TEXT NOT NULL DEFAULT '',
+  format TEXT NOT NULL DEFAULT 'openai',
+  preset_id TEXT NOT NULL DEFAULT '',
+  proxy TEXT NOT NULL DEFAULT '',
+  max_tokens BIGINT NOT NULL DEFAULT 0,
+  max_tokens_field TEXT NOT NULL DEFAULT '',
+  thinking_type TEXT NOT NULL DEFAULT '',
+  reasoning_effort TEXT NOT NULL DEFAULT '',
+  session_header_key TEXT NOT NULL DEFAULT '',
+  user_agent TEXT NOT NULL DEFAULT '',
+  strip_history_thinking BIGINT NOT NULL DEFAULT 0,
+  api_key_hint TEXT NOT NULL DEFAULT '',
+  vision_mode TEXT NOT NULL DEFAULT '',
+  vision BIGINT NOT NULL DEFAULT 0,
+  vision_source TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS biz_conversation (
@@ -630,7 +647,7 @@ CREATE TABLE IF NOT EXISTS biz_task_template (
   description TEXT NOT NULL DEFAULT '',
   goal_template TEXT NOT NULL DEFAULT '',
   target_template TEXT NOT NULL DEFAULT '',
-  mode TEXT NOT NULL DEFAULT 'mock',
+  mode TEXT NOT NULL DEFAULT 'llm',
   babel_tier TEXT NOT NULL DEFAULT 'BT-L2',
   playbook TEXT NOT NULL DEFAULT '[]',
   builtin BIGINT NOT NULL DEFAULT 0,
@@ -779,6 +796,9 @@ ALTER TABLE biz_llm_profile ADD COLUMN IF NOT EXISTS cooldown_until BIGINT NOT N
 ALTER TABLE biz_llm_profile ADD COLUMN IF NOT EXISTS retry_max BIGINT NOT NULL DEFAULT 2;
 ALTER TABLE sys_user ADD COLUMN IF NOT EXISTS mfa_secret TEXT NOT NULL DEFAULT '';
 ALTER TABLE sys_user ADD COLUMN IF NOT EXISTS mfa_enabled BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE biz_intercept_rule ADD COLUMN IF NOT EXISTS match_type TEXT NOT NULL DEFAULT 'glob';
+ALTER TABLE biz_intercept_rule ADD COLUMN IF NOT EXISTS priority BIGINT NOT NULL DEFAULT 50;
+ALTER TABLE biz_intercept_rule ADD COLUMN IF NOT EXISTS timeout_seconds BIGINT NOT NULL DEFAULT 0;
 
 -- ============ P2 基础设施表（代理/出口/回连/C2/Payload/OAST/TLS/宿主作业/自更新） ============
 CREATE TABLE IF NOT EXISTS biz_proxy (
@@ -977,6 +997,22 @@ CREATE TABLE IF NOT EXISTS biz_tool_audit (
 );
 CREATE INDEX IF NOT EXISTS idx_biz_tool_audit_task ON biz_tool_audit(task_id);
 
+-- 低可见横向移动事件（OPSEC 守卫识别到横向命令时写入：allowed / warned / blocked）
+CREATE TABLE IF NOT EXISTS biz_lateral_event (
+  event_id BIGSERIAL PRIMARY KEY,
+  task_id BIGINT NOT NULL DEFAULT 0,
+  host TEXT NOT NULL DEFAULT '',
+  technique TEXT NOT NULL DEFAULT '',
+  noise TEXT NOT NULL DEFAULT '',
+  action TEXT NOT NULL DEFAULT 'allowed',
+  reason TEXT NOT NULL DEFAULT '',
+  command TEXT NOT NULL DEFAULT '',
+  create_time TEXT NOT NULL DEFAULT '',
+  create_ts BIGINT NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_biz_lateral_event_task ON biz_lateral_event(task_id);
+CREATE INDEX IF NOT EXISTS idx_biz_lateral_event_host ON biz_lateral_event(task_id, host, create_ts);
+
 -- 后台作业 / 任务脚本运行记录
 CREATE TABLE IF NOT EXISTS biz_task_job (
   job_id BIGSERIAL PRIMARY KEY,
@@ -1079,6 +1115,21 @@ ALTER TABLE biz_program_profile ADD COLUMN IF NOT EXISTS bug_bounty TEXT NOT NUL
 ALTER TABLE biz_program_profile ADD COLUMN IF NOT EXISTS recheck_redirect BIGINT NOT NULL DEFAULT 1;
 ALTER TABLE biz_llm_profile ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT '';
 ALTER TABLE biz_llm_profile ADD COLUMN IF NOT EXISTS context_window BIGINT NOT NULL DEFAULT 0;
+-- 对齐 Pojun 的厂商知识层字段（三步向导预置 / 差异化参数 / 视觉能力）
+ALTER TABLE biz_llm_profile ADD COLUMN IF NOT EXISTS format TEXT NOT NULL DEFAULT 'openai';
+ALTER TABLE biz_llm_profile ADD COLUMN IF NOT EXISTS preset_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE biz_llm_profile ADD COLUMN IF NOT EXISTS proxy TEXT NOT NULL DEFAULT '';
+ALTER TABLE biz_llm_profile ADD COLUMN IF NOT EXISTS max_tokens BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE biz_llm_profile ADD COLUMN IF NOT EXISTS max_tokens_field TEXT NOT NULL DEFAULT '';
+ALTER TABLE biz_llm_profile ADD COLUMN IF NOT EXISTS thinking_type TEXT NOT NULL DEFAULT '';
+ALTER TABLE biz_llm_profile ADD COLUMN IF NOT EXISTS reasoning_effort TEXT NOT NULL DEFAULT '';
+ALTER TABLE biz_llm_profile ADD COLUMN IF NOT EXISTS session_header_key TEXT NOT NULL DEFAULT '';
+ALTER TABLE biz_llm_profile ADD COLUMN IF NOT EXISTS user_agent TEXT NOT NULL DEFAULT '';
+ALTER TABLE biz_llm_profile ADD COLUMN IF NOT EXISTS strip_history_thinking BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE biz_llm_profile ADD COLUMN IF NOT EXISTS api_key_hint TEXT NOT NULL DEFAULT '';
+ALTER TABLE biz_llm_profile ADD COLUMN IF NOT EXISTS vision_mode TEXT NOT NULL DEFAULT '';
+ALTER TABLE biz_llm_profile ADD COLUMN IF NOT EXISTS vision BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE biz_llm_profile ADD COLUMN IF NOT EXISTS vision_source TEXT NOT NULL DEFAULT '';
 ALTER TABLE biz_llm_call ADD COLUMN IF NOT EXISTS request_json TEXT NOT NULL DEFAULT '';
 ALTER TABLE biz_llm_call ADD COLUMN IF NOT EXISTS response_json TEXT NOT NULL DEFAULT '';
 ALTER TABLE biz_llm_call ADD COLUMN IF NOT EXISTS cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0;

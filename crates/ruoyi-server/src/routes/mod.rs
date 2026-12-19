@@ -8,6 +8,8 @@ pub mod chat;
 pub mod codegen;
 pub mod common;
 pub mod engine;
+pub mod lateral;
+pub mod llm_knowledge;
 pub mod monitor;
 pub mod ops;
 pub mod p1;

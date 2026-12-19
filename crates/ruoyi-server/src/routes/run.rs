@@ -2,7 +2,6 @@
 
 use crate::auth::{CurrentUser, require};
 use crate::routes::business::record_babel_message;
-use crate::routes::platform::run_harness_demo;
 use crate::state::AppState;
 use crate::util::{ApiResp, body_str, db_err, json_ok};
 use axum::extract::{Path, State};
@@ -68,7 +67,7 @@ async fn run_task_inner(
         let m = body_str(body, "mode");
         if m.is_empty() {
             if task.mode.is_empty() {
-                "mock".to_string()
+                "llm".to_string()
             } else {
                 task.mode.clone()
             }
@@ -95,10 +94,10 @@ async fn run_task_inner(
             if !p.model.is_empty() {
                 p.model.clone()
             } else {
-                "mock-ruoyi-agent".into()
+                "llm-pool".into()
             }
         } else {
-            "mock-ruoyi-agent".into()
+            "llm-pool".into()
         }
     };
     execute_task_pipeline(state, task, actor, &mode, tier, &model).await
@@ -114,6 +113,17 @@ pub async fn execute_task_pipeline(
     model: &str,
 ) -> Result<Value, ApiError> {
     let task_id = task.task_id;
+    let active_llm = state.db.active_llm_profile().map_err(db_err)?;
+    let use_llm = mode == "llm"
+        && active_llm
+            .as_ref()
+            .map(|p| !p.base_url.trim().is_empty())
+            .unwrap_or(false);
+    if !use_llm && !state.config.allow_mock_execution {
+        return Err(ApiError::error(
+            "未配置可用的真实 LLM 通道：请先在「LLM 通道池」新增并激活一个 base_url 非空的通道；离线 mock 执行已停用",
+        ));
+    }
     let _ = state.db.set_task_status(task_id, "running", Some(10));
     let mut babel_messages = 0usize;
 
@@ -140,12 +150,6 @@ pub async fn execute_task_pipeline(
         .with_tier(tier)
         .with_model(model)
         .with_max_turns(12);
-    let active_llm = state.db.active_llm_profile().map_err(db_err)?;
-    let use_llm = mode == "llm"
-        && active_llm
-            .as_ref()
-            .map(|p| !p.base_url.trim().is_empty())
-            .unwrap_or(false);
     let provider: Box<dyn ModelProvider> = if use_llm {
         let p = active_llm.as_ref().unwrap();
         Box::new(OpenAiCompatProvider::new(&p.base_url, &p.api_key, &p.model))
@@ -153,7 +157,14 @@ pub async fn execute_task_pipeline(
         Box::new(MockProvider::default_pentest_script().with_model(model))
     };
     let executor: Box<dyn ToolExecutor> = if use_llm {
-        Box::new(BashExecutor::new(&workdir))
+        if state.config.sandbox_enabled {
+            Box::new(crate::sandbox::SandboxToolExecutor {
+                state: state.clone(),
+                task_id,
+            })
+        } else {
+            Box::new(BashExecutor::new(&workdir))
+        }
     } else {
         Box::new(MockBashExecutor::new())
     };
@@ -252,6 +263,7 @@ pub async fn execute_task_pipeline(
 
     let _ = state.db.refresh_task_counts(task_id);
     let _ = state.db.set_task_status(task_id, "completed", Some(100));
+    crate::sandbox::cleanup(state, task_id).await;
 
     Ok(json!({
         "taskId": task_id,
@@ -467,7 +479,6 @@ fn _unused(graph: ExecutableDecisionGraph, ledger: TokenLedger) -> Value {
         graph,
         ledger,
         build_pentest_harness_graph(),
-        run_harness_demo,
         serde_json::to_value(()),
     );
     Value::Null

@@ -84,6 +84,8 @@ jobs:
       - name: HTTP smoke test (login + task pipeline)
         env:
           RUOYI_PG_DSN: ${{ env.RUOYI_TEST_PG_DSN }}
+          # 冒烟步骤仅验证 harness 账本与流水线接线，显式开启测试夹具；真实执行链路由单元/集成/沙箱工作流覆盖
+          RUOYI_ALLOW_MOCK_EXECUTION: "true"
         run: |
           ./target/release/ruoyi migrate
           ./target/release/ruoyi serve --addr 127.0.0.1:8080 --no-captcha > ruoyi-smoke.log 2>&1 &
@@ -175,7 +177,7 @@ jobs:
           echo "上一轮接棒探针任务数（远程 PostgreSQL 中已持久化）：$PREV"
           curl -sf -X POST http://127.0.0.1:8080/business/task \
             -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-            -d "{\"taskName\":\"接棒探针-$GITHUB_RUN_NUMBER\",\"target\":\"http://127.0.0.1:8080\",\"goal\":\"验证 GitHub Actions 跨轮次数据持久化\",\"mode\":\"mock\"}" \
+            -d "{\"taskName\":\"接棒探针-$GITHUB_RUN_NUMBER\",\"target\":\"http://127.0.0.1:8080\",\"goal\":\"验证 GitHub Actions 跨轮次数据持久化\",\"mode\":\"llm\"}" \
             | jq -e '.code == 200'
           NEW=$(curl -sf "http://127.0.0.1:8080/business/task/list?taskName=%E6%8E%A5%E6%A3%92%E6%8E%A2%E9%92%88&pageSize=100" \
             -H "Authorization: Bearer $TOKEN" | jq '.total')

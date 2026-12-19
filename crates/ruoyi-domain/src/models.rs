@@ -155,16 +155,33 @@ pub struct InterceptRule {
     #[serde(default)]
     pub task_id: Option<i64>,
     pub rule_name: String,
-    /// command | http | asset | scope
+    /// command | http | asset | scope | tool_name
     pub rule_kind: String,
     pub pattern: String,
-    /// block | ask | log
+    /// block | ask | log | allow | judge
     pub action: String,
     pub enabled: bool,
     pub builtin: bool,
     pub remark: String,
+    /// glob（`*` 通配，默认）| regex（正则）
+    #[serde(default = "default_match_type")]
+    pub match_type: String,
+    /// 优先级：数字越大越先匹配（默认 50）
+    #[serde(default = "default_priority")]
+    pub priority: i64,
+    /// 超时秒数（0=默认，仅展示/透传）
+    #[serde(default)]
+    pub timeout_seconds: i64,
     pub create_time: String,
     pub update_time: String,
+}
+
+fn default_match_type() -> String {
+    "glob".into()
+}
+
+fn default_priority() -> i64 {
+    50
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -198,6 +215,25 @@ pub struct LlmProfile {
     pub status: String,
     pub remark: String,
     pub create_time: String,
+    /// 协议族：openai / anthropic / openai-responses（对齐 Pojun）
+    pub format: String,
+    /// 厂商预设 ID（llmpresets.id）
+    pub preset_id: String,
+    pub proxy: String,
+    /// 单次回复输出上限（0=不发送）
+    pub max_tokens: i64,
+    /// 输出上限字段名（openai 推理模型用 max_completion_tokens）
+    pub max_tokens_field: String,
+    pub thinking_type: String,
+    pub reasoning_effort: String,
+    pub session_header_key: String,
+    pub user_agent: String,
+    pub strip_history_thinking: bool,
+    /// Key 后四位提示（列表展示用，不明文）
+    pub api_key_hint: String,
+    pub vision_mode: String,
+    pub vision: bool,
+    pub vision_source: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

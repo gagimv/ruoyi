@@ -854,6 +854,17 @@ pub const CATALOG: &[ToolDef] = &[
         purpose: "SMB/WinRM 横移与凭据喷洒(现代版 CrackMapExec；PyPI 已撤包，需源码安装)",
     },
     ToolDef {
+        name: "chromium",
+        bin: "chromium",
+        category: "web",
+        kind: "apt",
+        apt: "chromium",
+        pip: "",
+        detect: "",
+        repo: "",
+        purpose: "无头浏览器渲染/截图(浏览器自动化与 SPA 接口提取)",
+    },
+    ToolDef {
         name: "semgrep",
         bin: "",
         category: "code",
@@ -1374,8 +1385,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalog_has_92_tools_and_all_categories() {
-        assert_eq!(CATALOG.len(), 92);
+    fn catalog_size_and_all_categories() {
+        assert_eq!(CATALOG.len(), 93);
         let mut seen = std::collections::HashSet::new();
         for t in CATALOG {
             assert!(
@@ -1388,6 +1399,7 @@ mod tests {
         }
         assert!(seen.len() >= 10, "categories used = {}", seen.len());
         assert!(find_tool("nmap").is_some());
+        assert!(find_tool("chromium").is_some());
         assert!(
             find_tool("magick")
                 .map(|t| t.name == "imagemagick")

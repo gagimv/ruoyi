@@ -2,7 +2,7 @@
 export function registerSettingsViews(ctx) {
   const { formatMessage, tf, shouldSubmitOnKey, $$, $, CHANNEL_LABEL, CHAT_SEND_MODE_OPTIONS, LOCALES, NAV, SEV_LABEL, STATUS_LABEL, api, apiMultipart, apiStream, applyTheme, badge, bindExchangeActions, chatSendModeHint, classifyArtifact, clearSession, closeModal, coverageGraphSvg, dataTable, downloadWithAuth, enterApp, esc, exchangeHtml, fmtSizeBytes, fmtTime, getChatSendMode, hasPerm, headersTable, loadCaptcha, lookup, mdLite, navigate, normalizeLang, openArtifactDataModal, openArtifactPreviewModal, openChangePasswordModal, openFindingDetail, openMfaModal, openModal, openProfileModal, openRevokeModal, openSearchModal, openTaskBatchCreate, openTaskQuickCreate, openTrafficExchangeModal, openWorkbench, parseHash, prettyBody, progressBar, registerAgentsViews, registerArtifactViewer, registerChatViews, registerFindingsViews, registerInfraViews, registerIntelViews, registerMonitorViews, registerSettingsViews, registerTrafficViews, renderShell, setChatSendMode, sevBadge, showLogin, state, statusBadge, subscribeChatSendMode, t, toast, tr, uiKey, views } = ctx;
 views.settings = async (el) => {
-  const [full, jobs, sched, resr, nmeta, nch, ndel, tokr, auditr, auditAll, logsAll] = await Promise.all([
+  const [full, jobs, sched, resr, nmeta, nch, ndel, tokr, auditr, auditAll, logsAll, sbxr] = await Promise.all([
     api("/business/settings/full"),
     api("/business/cleanup/jobs").catch(() => ({ data: [] })),
     api("/business/scheduler/status").catch(() => ({ data: {} })),
@@ -14,8 +14,10 @@ views.settings = async (el) => {
     api("/business/config/audit?limit=20").catch(() => ({ data: [] })),
     api("/monitor/audit/list?limit=20").catch(() => ({ data: [] })),
     api("/monitor/logs/list?limit=30").catch(() => ({ data: { rows: [] } })),
+    api("/business/sandbox/status").catch(() => ({ data: {} })),
   ]);
   const d = full.data || {};
+  const sbx = sbxr.data || {};
   const items = d.items || [];
   const val = (k) => {
     const it = items.find((x) => x.key === k);
@@ -71,13 +73,15 @@ views.settings = async (el) => {
     '<div class="form-row"><label>' + t("settings.pv.enable", "启用") + '<select id="set-pv-en"><option value="false"' + (pvParsed.enabled ? "" : " selected") + '>' + t("settings.pv.off", "关闭") + '</option><option value="true"' + (pvParsed.enabled ? " selected" : "") + '>' + t("settings.pv.on", "开启") + '</option></select></label><label>' + t("settings.pv.start", "峰值开始") + '<input id="set-pv-start" value="' + esc(pvParsed.peakStart || "09:00") + '"/></label><label>' + t("settings.pv.end", "峰值结束") + '<input id="set-pv-end" value="' + esc(pvParsed.peakEnd || "18:00") + '"/></label><button class="btn btn-primary btn-sm" id="set-pv-save">' + t("settings.pv.save", "保存峰谷配置") + '</button></div>' +
     '<p class="hint">峰值时段内引擎自动暂停等待谷时恢复；当前时间 ' + esc((sched.data && sched.data.currentTime) || "") + "，运行中任务 " + ((sched.data && sched.data.runningTasks) || []).length + " 个。</p></div></div>" +
     '<div class="card"><div class="card-head"><b>' + t("settings.llm.title", "LLM 通道与定价") + '</b><span class="hint">' + t("settings.llm.hint", "通道角色路由 + 成本统计") + '</span></div><div class="card-body">' +
-    dataTable(["ID", "通道", "模型", "角色", "Mock", "默认", "操作"], d.llmProfiles || [], (p) =>
-      "<tr><td>#" + p.profileId + "</td><td><b>" + esc(p.profileName) + '</b></td><td class="mono">' + esc(p.model) + '</td><td><select data-role-sel="' + p.profileId + '">' + ["", "planner", "worker", "mainagent", "judge", "reporter", "vision"].map((r) => '<option value="' + r + '"' + ((p.role || "") === r ? " selected" : "") + ">" + (r || "" + t('settings.llm.general', '通用') + "") + "</option>").join("") + "</select></td><td>" + (p.mock ? "是" : "否") + "</td><td>" + (p.isDefault ? "是" : "否") + '</td><td class="ops"><button class="btn btn-sm" data-role-save="' + p.profileId + '">' + t("settings.llm.saveRole", "保存角色") + '</button></td></tr>') +
+    dataTable(["ID", "通道", "模型", "角色", "未配置", "默认", "操作"], d.llmProfiles || [], (p) =>
+      "<tr><td>#" + p.profileId + "</td><td><b>" + esc(p.profileName) + '</b></td><td class="mono">' + esc(p.model) + '</td><td><select data-role-sel="' + p.profileId + '">' + ["", "planner", "worker", "mainagent", "judge", "reporter", "vision"].map((r) => '<option value="' + r + '"' + ((p.role || "") === r ? " selected" : "") + ">" + (r || "" + t('settings.llm.general', '通用') + "") + "</option>").join("") + "</select></td><td>" + (p.mock ? "是（无 Base URL）" : "否") + "</td><td>" + (p.isDefault ? "是" : "否") + '</td><td class="ops"><button class="btn btn-sm" data-role-save="' + p.profileId + '">' + t("settings.llm.saveRole", "保存角色") + '</button></td></tr>') +
     '<div class="form-row" style="margin-top:10px"><input id="set-price-model" placeholder="' + esc(t("settings.llm.modelName", "模型名")) + '"/><input id="set-price-in" placeholder="' + esc(t("settings.llm.inputPrice", "输入 $/1M")) + '"/><input id="set-price-out" placeholder="' + esc(t("settings.llm.outputPrice", "输出 $/1M")) + '"/><button class="btn btn-sm btn-primary" id="set-price-save">' + t("settings.llm.savePrice", "保存模型定价") + '</button></div>' +
     dataTable(["模型", "输入 $/1M", "输出 $/1M", "缓存读 $/1M"], d.pricing || [], (p) => '<tr><td class="mono">' + esc(p.model) + "</td><td>" + p.inputPerM + "</td><td>" + p.outputPerM + "</td><td>" + (p.cacheReadPerM ?? 0) + "</td></tr>") +
     '<div class="meta-row" style="margin-top:8px"><button class="btn btn-sm" onclick="location.hash=\'#/llm\'">' + t("settings.llm.open", "打开 LLM 通道池页面") + '</button></div></div></div>' +
     '<div class="card"><div class="card-head"><b>' + t("settings.caps.title", "环境能力与宿主助手") + '</b></div><div class="card-body">' +
     '<div class="banner ' + (hd.running ? "banner-ok" : "banner-warn") + '">' + esc(hd.banner || "") + "</div>" +
+    '<div class="meta-row" style="margin-bottom:8px">' + badge("沙箱 " + (sbx.enabled ? "已启用" : "未启用"), sbx.enabled ? "st-completed" : "tier") + badge("Docker " + (sbx.dockerAvailable ? "可用" : "不可用"), sbx.dockerAvailable ? "st-completed" : "st-failed") + badge("镜像 " + (sbx.image || "-"), "tier") + badge("隔离网络 " + (sbx.network || "-"), "tier") + badge("运行容器 " + (sbx.runningCount ?? 0), (sbx.runningCount ?? 0) > 0 ? "st-completed" : "tier") + badge("工作目录 " + (sbx.workdir || "-"), "tier") + "</div>" +
+    '<p class="hint">沙箱通过 Docker 一次性容器执行所有工具调用（--network 隔离 + 只挂载任务工作目录）；未启用时回退到宿主直连执行。可在任务结束后自动清理，也可按任务 ID 手动销毁：<button class="btn btn-sm" id="set-sbx-reset">销毁任务沙箱</button></p>' +
     caps.map((c) => '<div class="cap-row">' + badge(c.available ? "" + t('settings.caps.available', '可用') + "" : "未配置", c.available ? "st-completed" : "tier") + " <b>" + esc(c.name) + "</b> <span class=\"sub\">" + esc(c.detail || "") + "</span></div>").join("") +
     '<div class="meta-row" style="margin-top:8px"><button class="btn btn-sm" onclick="location.hash=\'#/tools\'">' + t("settings.caps.hostDetail", "宿主环境详情") + '</button><button class="btn btn-sm" onclick="location.hash=\'#/ops\'">' + t("settings.caps.tls", "TLS / 自更新") + '</button></div></div></div>' +
     '<div class="card"><div class="card-head"><b>' + t("settings.pref.title", "界面偏好") + '</b><span class="hint">' + t("settings.pref.hint", "发送快捷键仅保存在本地浏览器，跨标签页 / 跨页面实时同步；中文输入法组合输入期间不会误发送") + '</span></div><div class="card-body form-row">' +
@@ -90,6 +94,8 @@ views.settings = async (el) => {
     '<div class="card"><div class="card-head"><b>' + t("settings.defense.title", "安全防线与自动化") + '</b><span class="hint">' + t("settings.defense.hint", "蜜罐防线 / OPSEC 统一 UA / LLM 拒答守卫 / 资产补全 / 自动 GC / 情报定时刷新") + '</span></div><div class="card-body form-stack">' +
     '<div class="form-row"><label>蜜罐防线<select id="set-hg-en"><option value="true"' + (val("biz.honeyguard.enabled") !== "false" ? " selected" : "") + '>开启</option><option value="false"' + (val("biz.honeyguard.enabled") === "false" ? " selected" : "") + '>关闭</option></select></label><label>蜜罐动作<select id="set-hg-mode">' + ["audit", "ask", "block"].map((m) => '<option value="' + m + '"' + ((val("biz.honeyguard.mode") || "audit") === m ? " selected" : "") + ">" + m + "</option>").join("") + '</select></label></div>' +
     '<div class="form-row"><label>OPSEC 统一 UA<select id="set-op-en"><option value="true"' + (val("biz.opsec.identity_enabled") !== "false" ? " selected" : "") + '>开启</option><option value="false"' + (val("biz.opsec.identity_enabled") === "false" ? " selected" : "") + '>关闭</option></select></label><label>自定义 UA<input id="set-op-ua" value="' + esc(val("biz.opsec.user_agent")) + '" placeholder="留空使用内置浏览器 UA"/></label></div>' +
+    '<div class="form-row"><label>低可见横向守卫<select id="set-lo-en"><option value="true"' + (val("biz.opsec.lateral_enabled") !== "false" ? " selected" : "") + '>开启</option><option value="false"' + (val("biz.opsec.lateral_enabled") === "false" ? " selected" : "") + '>关闭</option></select></label><label>最小间隔（秒）<input id="set-lo-interval" value="' + esc(val("biz.opsec.lateral_min_interval_sec") || "90") + '" placeholder="默认 90"/></label><label>抖动 ±%<input id="set-lo-jitter" value="' + esc(val("biz.opsec.lateral_jitter_pct") || "30") + '" placeholder="默认 30"/></label><label>单资产每日上限<input id="set-lo-max" value="' + esc(val("biz.opsec.lateral_max_per_host_day") || "3") + '" placeholder="默认 3"/></label><label>高噪声手法<select id="set-lo-mode"><option value="block"' + ((val("biz.opsec.lateral_high_noise_mode") || "block") === "block" ? " selected" : "") + '>拦截（推荐）</option><option value="allow"' + (val("biz.opsec.lateral_high_noise_mode") === "allow" ? " selected" : "") + '>放行</option></select></label></div>' +
+    '<div class="form-row"><label>RoE 强制已批准范围<select id="set-roe-scope"><option value="true"' + (val("biz.roe.require_scope") !== "false" ? " selected" : "") + '>开启（fail-closed）</option><option value="false"' + (val("biz.roe.require_scope") === "false" ? " selected" : "") + '>关闭</option></select></label><label>授权窗口开始<input id="set-roe-ws" value="' + esc(val("biz.roe.window_start")) + '" placeholder="YYYY-MM-DD HH:MM:SS，留空不限"/></label><label>授权窗口结束<input id="set-roe-we" value="' + esc(val("biz.roe.window_end")) + '" placeholder="YYYY-MM-DD HH:MM:SS，留空不限"/></label><label>全局最大 RPS<input id="set-roe-rps" value="' + esc(val("biz.roe.max_rps") || "0") + '" placeholder="0=不限制"/></label></div>' +
     '<div class="form-row"><label>LLM 拒答守卫<select id="set-lg-en"><option value="true"' + (val("biz.llmguard.enabled") !== "false" ? " selected" : "") + '>开启</option><option value="false"' + (val("biz.llmguard.enabled") === "false" ? " selected" : "") + '>关闭</option></select></label><label>资产 DNS 补全<select id="set-en-en"><option value="true"' + (val("biz.enrich.enabled") !== "false" ? " selected" : "") + '>开启</option><option value="false"' + (val("biz.enrich.enabled") === "false" ? " selected" : "") + '>关闭</option></select></label></div>' +
     '<div class="form-row"><label>自动 GC<select id="set-gc-en"><option value="true"' + (val("biz.auto_gc.enabled") === "true" ? " selected" : "") + '>开启</option><option value="false"' + (val("biz.auto_gc.enabled") !== "true" ? " selected" : "") + '>关闭</option></select></label><label>GC 保留天数<input id="set-gc-days-auto" value="' + esc(val("biz.auto_gc.days") || "30") + '"/></label><label>情报自动同步(分)<input id="set-vi-auto" value="' + esc(val("biz.vulnintel.auto_sync_minutes") || "0") + '"/></label><label>LLM 每日预算 $<input id="set-llm-budget" value="' + esc(val("biz.llm.daily_budget_usd") || "0") + '" placeholder="0=不限制"/></label><label>队列告警阈值<input id="set-alert-queue" value="' + esc(val("biz.alert.queue_threshold") || "0") + '" placeholder="0=关闭"/></label></div>' +
     '<div class="ops"><button class="btn btn-primary btn-sm" id="set-defense-save">' + t("settings.defense.save", "保存防线与自动化配置") + '</button></div></div></div>' +
@@ -244,6 +250,15 @@ views.settings = async (el) => {
       "biz.honeyguard.mode": $("#set-hg-mode").value,
       "biz.opsec.identity_enabled": $("#set-op-en").value,
       "biz.opsec.user_agent": $("#set-op-ua").value.trim(),
+      "biz.opsec.lateral_enabled": $("#set-lo-en").value,
+      "biz.opsec.lateral_min_interval_sec": $("#set-lo-interval").value.trim() || "90",
+      "biz.opsec.lateral_jitter_pct": $("#set-lo-jitter").value.trim() || "30",
+      "biz.opsec.lateral_max_per_host_day": $("#set-lo-max").value.trim() || "3",
+      "biz.opsec.lateral_high_noise_mode": $("#set-lo-mode").value,
+      "biz.roe.require_scope": $("#set-roe-scope").value,
+      "biz.roe.window_start": $("#set-roe-ws").value.trim(),
+      "biz.roe.window_end": $("#set-roe-we").value.trim(),
+      "biz.roe.max_rps": $("#set-roe-rps").value.trim() || "0",
       "biz.llmguard.enabled": $("#set-lg-en").value,
       "biz.enrich.enabled": $("#set-en-en").value,
       "biz.auto_gc.enabled": $("#set-gc-en").value,
@@ -252,6 +267,15 @@ views.settings = async (el) => {
       "biz.llm.daily_budget_usd": $("#set-llm-budget").value.trim() || "0",
       "biz.alert.queue_threshold": $("#set-alert-queue").value.trim() || "0",
     }, "防线与自动化配置已保存").catch(() => {});
+  };
+  const sbxResetBtn = $("#set-sbx-reset");
+  if (sbxResetBtn) sbxResetBtn.onclick = async () => {
+    const tid = prompt("要销毁沙箱容器的任务 ID", "");
+    if (!tid) return;
+    try {
+      const r = await api("/business/sandbox/reset", { method: "POST", body: { taskId: Number(tid) } });
+      toast(r.msg || "沙箱容器已销毁");
+    } catch (e) { toast(e.message, "err"); }
   };
   $("#set-res-save").onclick = async () => {
     try {

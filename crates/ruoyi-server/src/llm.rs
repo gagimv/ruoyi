@@ -293,8 +293,15 @@ pub async fn complete_with_pool(
             );
             continue;
         }
+        if p.base_url.trim().is_empty() && !state.config.allow_mock_execution {
+            last_err = format!(
+                "通道「{}」未配置 Base URL（离线 Mock 通道已停用）",
+                p.profile_name
+            );
+            continue;
+        }
         if p.base_url.trim().is_empty() {
-            // Mock 通道：离线确定性模型
+            // 仅测试/自检显式允许的 Mock 通道：离线确定性模型
             let provider = MockProvider::default_pentest_script().with_model(&p.model);
             let started = std::time::Instant::now();
             match provider.complete(req.clone()).await {
@@ -503,7 +510,8 @@ pub fn pool_status(state: &AppState) -> Result<Value, ApiError> {
     }))
 }
 
-/// 流式对话补全（供 `/business/llm/chat/stream` SSE）：优先真实通道流式转发增量，无真实通道时 Mock 分片输出。
+/// 流式对话补全（供 `/business/llm/chat/stream` SSE）：优先真实通道流式转发增量；
+/// 仅当显式开启 `allow_mock_execution` 时才使用离线分片输出，否则 fail-closed 报错。
 pub async fn chat_stream(
     state: &AppState,
     agent: &str,
@@ -565,7 +573,12 @@ pub async fn chat_stream(
             }
         }
     }
-    // Mock 流式：确定性分片输出
+    if !state.config.allow_mock_execution {
+        return Err(ApiError::error(
+            "未配置可用的真实 LLM 通道：请先在「LLM 通道池」新增并激活一个 base_url 非空的通道（离线 Mock 已停用）",
+        ));
+    }
+    // 仅测试/自检显式允许时的离线分片输出
     let text = format!(
         "（Mock 流式回复）已收到 {} 条消息。当前未配置真实 LLM 通道，展示分片流式输出；配置 biz_llm_profile 的 base_url/api_key 后将透传真实模型的 SSE 增量。",
         req.messages.len()

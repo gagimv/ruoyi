@@ -1949,6 +1949,7 @@ dependencies = [
 name = "ruoyi-domain"
 version = "1.0.0"
 dependencies = [
+ "regex",
  "ruoyi-core",
  "serde",
  "serde_json",

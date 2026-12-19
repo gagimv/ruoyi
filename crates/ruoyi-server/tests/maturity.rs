@@ -43,6 +43,7 @@ fn test_state() -> (AppState, std::path::PathBuf) {
         pg_dsn: test_dsn(),
         data_dir: dir.join("data"),
         captcha_enabled: false,
+        allow_mock_execution: true,
         ..Default::default()
     };
     (AppState::new(db, cfg), dir)

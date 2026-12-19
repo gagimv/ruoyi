@@ -1,8 +1,11 @@
-//! 三层拦截规则（确定性匹配部分）：命令 / HTTP / 资产。
+//! 三层拦截规则（确定性匹配部分）：命令 / HTTP / 资产 / 工具名。
 //!
-//! 动作优先级：`block` > `ask` > `log`。模式支持 `*` 通配符，大小写不敏感。
+//! 匹配规则按 `priority` 从大到小逐条尝试，首条命中的规则生效；同优先级时
+//! 动作强度 `block` > `ask`/`judge` > `log` > `allow`。模式支持 `*` 通配符
+//! （`match_type=glob`，默认，大小写不敏感）与正则（`match_type=regex`）。
 
 use crate::models::InterceptRule;
+use regex::Regex;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -57,10 +60,21 @@ pub fn pattern_matches(pattern: &str, text: &str) -> bool {
 
 fn action_rank(action: &str) -> i32 {
     match action {
-        "block" => 3,
-        "ask" => 2,
+        "block" | "deny" => 3,
+        "ask" | "judge" => 2,
         "log" => 1,
         _ => 0,
+    }
+}
+
+/// 规则是否命中文本：按 `match_type` 选择正则或通配符。
+pub fn rule_matches(r: &InterceptRule, text: &str) -> bool {
+    if r.match_type.eq_ignore_ascii_case("regex") {
+        Regex::new(&r.pattern)
+            .map(|re| re.is_match(text))
+            .unwrap_or(false)
+    } else {
+        pattern_matches(&r.pattern, text)
     }
 }
 
@@ -70,23 +84,24 @@ fn check(
     kinds: &[&str],
     text: &str,
 ) -> InterceptDecision {
-    let mut best: Option<&InterceptRule> = None;
-    for r in rules {
-        if !r.enabled || !kinds.contains(&r.rule_kind.as_str()) {
-            continue;
-        }
-        if let (Some(rt), Some(tid)) = (r.task_id, task_id) {
-            if rt != tid {
-                continue;
-            }
-        }
-        if pattern_matches(&r.pattern, text) {
-            match best {
-                Some(b) if action_rank(&b.action) >= action_rank(&r.action) => {}
-                _ => best = Some(r),
-            }
-        }
-    }
+    let mut matched: Vec<&InterceptRule> = rules
+        .iter()
+        .filter(|r| r.enabled && kinds.contains(&r.rule_kind.as_str()))
+        .filter(|r| match (r.task_id, task_id) {
+            (Some(rt), Some(tid)) => rt == tid,
+            (Some(_), None) => false,
+            _ => true,
+        })
+        .filter(|r| rule_matches(r, text))
+        .collect();
+    // 优先级从大到小；同优先级按动作强度、再按规则 ID 升序，首条命中生效。
+    matched.sort_by(|a, b| {
+        b.priority
+            .cmp(&a.priority)
+            .then_with(|| action_rank(&b.action).cmp(&action_rank(&a.action)))
+            .then_with(|| a.rule_id.cmp(&b.rule_id))
+    });
+    let best = matched.first().copied();
     match best {
         Some(r) => InterceptDecision {
             matched: true,
@@ -130,6 +145,15 @@ pub fn check_asset(
     asset: &str,
 ) -> InterceptDecision {
     check(rules, task_id, &["asset", "scope"], asset)
+}
+
+/// 检查工具名（`rule_kind=tool_name`，正则/通配匹配工具名本身）。
+pub fn check_tool_name(
+    rules: &[InterceptRule],
+    task_id: Option<i64>,
+    tool_name: &str,
+) -> InterceptDecision {
+    check(rules, task_id, &["tool_name"], tool_name)
 }
 
 /// 不可信工具输出隔离：把目标响应/扫描器输出包裹在专用标签内并转义分隔符，

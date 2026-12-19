@@ -142,7 +142,9 @@ pub fn scope_guard(state: &AppState, task_id: i64, url_or_host: &str) -> Result<
     if host.is_empty() {
         return Err(ApiError::bad_request("无法解析目标主机"));
     }
+    let mut pp_rps = 0.0f64;
     if let Some(pp) = program_profile_of(state, task_id) {
+        pp_rps = pp["rps"].as_f64().unwrap_or(0.0);
         let denied: Vec<String> = pp["deniedHosts"]
             .as_str()
             .and_then(|s| serde_json::from_str(s).ok())
@@ -186,27 +188,46 @@ pub fn scope_guard(state: &AppState, task_id: i64, url_or_host: &str) -> Result<
                 )));
             }
         }
-        // 目标级 RPS 限速（硬约束）：两次请求最小间隔 = 1000 / rps 毫秒
-        let rps = pp["rps"].as_f64().unwrap_or(0.0);
-        if rps > 0.0 {
-            let min_gap_ms = (1000.0 / rps).ceil() as i64;
-            let now_ms = ruoyi_core::time::now_millis();
-            let mut map = state.rate_limit.lock();
-            if let Some(&last) = map.get(&task_id) {
-                if now_ms - last < min_gap_ms {
-                    return Err(ApiError::warn(format!(
-                        "[rate_limited] Program Profile 限速 {rps} rps，请在 {}ms 后重试",
-                        min_gap_ms - (now_ms - last)
-                    )));
-                }
-            }
-            map.insert(task_id, now_ms);
+        // 目标级 RPS 在函数末尾与 RoE 全局限速合并取更严格者统一执行
+    }
+    // RoE 全局授权时间窗（fail-closed：配置了时间窗就必须在窗口内）
+    let (roe_ws, roe_we, roe_require_scope, roe_max_rps) = {
+        let st = state.settings.lock();
+        let g = |k: &str| st.get(k).cloned().unwrap_or_default();
+        (
+            g("biz.roe.window_start"),
+            g("biz.roe.window_end"),
+            g("biz.roe.require_scope") != "false",
+            g("biz.roe.max_rps").parse::<f64>().unwrap_or(0.0),
+        )
+    };
+    if !roe_ws.is_empty() && !roe_we.is_empty() {
+        let now = now_string();
+        if now < roe_ws || now > roe_we {
+            let _ = state.db.insert_scope_violation(
+                task_id,
+                &host,
+                &format!("当前时间不在 RoE 授权时间窗（{roe_ws} ~ {roe_we}）"),
+            );
+            return Err(ApiError::forbidden(format!(
+                "[roe_blocked] 当前时间 {now} 不在 RoE 授权时间窗（{roe_ws} ~ {roe_we}）内，请求未发出"
+            )));
         }
     }
     let scopes = state.db.list_scopes(task_id).map_err(db_err)?;
     let has_scope = scopes
         .iter()
         .any(|s| ruoyi_domain::is_authorized(&s.state, &s.source));
+    if roe_require_scope && !has_scope {
+        let _ = state.db.insert_scope_violation(
+            task_id,
+            &host,
+            "任务尚无已批准范围，RoE fail-closed 拒绝发包",
+        );
+        return Err(ApiError::forbidden(format!(
+            "[roe_blocked] 任务尚无已批准 scope（RoE fail-closed），目标 {host} 请求未发出：请先由运营者登记并批准范围，或关闭 biz.roe.require_scope"
+        )));
+    }
     if has_scope && !scope_allows_host(&scopes, &host) {
         let _ = state
             .db
@@ -214,6 +235,28 @@ pub fn scope_guard(state: &AppState, task_id: i64, url_or_host: &str) -> Result<
         return Err(ApiError::forbidden(format!(
             "[scope_blocked] 目标 {host} 不在本任务已授权 scope 内：请求未发出，请先由运营者批准范围"
         )));
+    }
+    // 限速（硬约束）：Program Profile 的 rps 与 RoE 全局 max_rps 同时配置时取更严格者
+    let eff_rps = if pp_rps > 0.0 && roe_max_rps > 0.0 {
+        pp_rps.min(roe_max_rps)
+    } else if pp_rps > 0.0 {
+        pp_rps
+    } else {
+        roe_max_rps
+    };
+    if eff_rps > 0.0 {
+        let min_gap_ms = (1000.0 / eff_rps).ceil() as i64;
+        let now_ms = ruoyi_core::time::now_millis();
+        let mut map = state.rate_limit.lock();
+        if let Some(&last) = map.get(&task_id) {
+            if now_ms - last < min_gap_ms {
+                return Err(ApiError::warn(format!(
+                    "[rate_limited] 当前限速 {eff_rps} rps，请在 {}ms 后重试",
+                    min_gap_ms - (now_ms - last)
+                )));
+            }
+        }
+        map.insert(task_id, now_ms);
     }
     Ok(host)
 }

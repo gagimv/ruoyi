@@ -1307,7 +1307,7 @@ pub async fn task_batch(
     };
     let mode = {
         let m = body_str(&body, "mode");
-        if m.is_empty() { "mock".into() } else { m }
+        if m.is_empty() { "llm".into() } else { m }
     };
     let category = {
         let c = body_str(&body, "category");

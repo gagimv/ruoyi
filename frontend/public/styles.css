@@ -404,3 +404,111 @@ pre.code, .code {
 .input-wrap { display: flex; align-items: center; gap: 4px; }
 .input-wrap input { flex: 1; }
 @media (min-width: 1600px) { .content { max-width: 1440px; margin: 0 auto; } }
+
+/* ============================================================
+   人性化交互组件（对齐 Pojun）：抽屉 / 向导 / 卡片 / 筛选 / 徽章
+   ============================================================ */
+#human-sheet-root { position: relative; z-index: 120; }
+.hu-sheet-mask { position: fixed; inset: 0; z-index: 120; background: rgba(15,23,42,.45); display: flex; justify-content: flex-end; }
+.hu-sheet { width: 560px; max-width: 94vw; height: 100vh; background: var(--panel); box-shadow: -8px 0 32px rgba(0,0,0,.24); display: flex; flex-direction: column; animation: hu-slide .18s ease-out; }
+@keyframes hu-slide { from { transform: translateX(24px); opacity: .6; } to { transform: none; opacity: 1; } }
+.hu-sheet-head { padding: 16px 20px 12px; border-bottom: 1px solid var(--border); flex: 0 0 auto; }
+.hu-sheet-title { font-size: 16px; font-weight: 650; display: flex; align-items: center; gap: 8px; }
+.hu-sheet-desc { font-size: 12.5px; color: var(--muted); margin-top: 4px; line-height: 1.55; }
+.hu-sheet-close { margin-left: auto; }
+.hu-sheet-body { flex: 1 1 auto; overflow-y: auto; padding: 16px 20px; display: flex; flex-direction: column; gap: 14px; }
+.hu-sheet-foot { flex: 0 0 auto; border-top: 1px solid var(--border); padding: 12px 20px; display: flex; align-items: center; gap: 8px; }
+.hu-sheet-foot .spacer { flex: 1; }
+.hu-sheet-extra { border-top: 1px solid var(--border); padding: 10px 20px; font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 8px; }
+
+.hu-pill { display: inline-flex; align-items: center; font-size: 11px; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); white-space: nowrap; }
+.hu-pill.hu-ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 45%, transparent); }
+.hu-pill.hu-warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 45%, transparent); }
+.hu-pill.hu-danger { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, transparent); }
+.hu-pill.hu-info { color: var(--primary); border-color: color-mix(in srgb, var(--primary) 45%, transparent); }
+
+.hu-steps { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.hu-step { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+.hu-step.active { color: var(--text); font-weight: 600; }
+.hu-step.done { color: var(--ok); }
+.hu-step-dot { width: 20px; height: 20px; border-radius: 50%; border: 1px solid var(--border); display: inline-flex; align-items: center; justify-content: center; font-size: 11px; }
+.hu-step.active .hu-step-dot { border: 2px solid var(--primary); color: var(--primary); }
+.hu-step.done .hu-step-dot { background: var(--primary); color: #fff; border-color: var(--primary); }
+.hu-step-line { width: 28px; height: 1px; background: var(--border); }
+.hu-step-line.done { background: var(--primary); }
+
+.hu-chips { display: flex; gap: 6px; flex-wrap: wrap; }
+.hu-chip { border: 1px solid var(--border); background: transparent; color: var(--muted); border-radius: 999px; padding: 4px 12px; font-size: 12px; cursor: pointer; }
+.hu-chip:hover { border-color: var(--primary); color: var(--text); }
+.hu-chip.active { border-color: var(--primary); background: var(--primary-soft); color: var(--primary); font-weight: 600; }
+
+.hu-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 10px; }
+.hu-card { border: 1px solid var(--border); border-radius: 10px; padding: 12px; cursor: pointer; transition: border-color .12s, box-shadow .12s; background: var(--panel); }
+.hu-card:hover { border-color: var(--primary); box-shadow: 0 2px 8px rgba(0,0,0,.08); }
+.hu-card.selected { border-color: var(--primary); background: var(--primary-soft); box-shadow: inset 0 0 0 1px var(--primary); }
+.hu-card.active-config { border-color: var(--warn); background: color-mix(in srgb, var(--warn) 6%, var(--panel)); }
+.hu-card-title { font-weight: 600; font-size: 13.5px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.hu-card-url { font-family: var(--mono); font-size: 11px; color: var(--muted); margin-top: 4px; word-break: break-all; }
+.hu-card-note { font-size: 12px; color: var(--muted); margin-top: 6px; line-height: 1.5; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.hu-card-meta { font-size: 11px; color: var(--muted); margin-top: 6px; }
+
+.hu-field { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; }
+.hu-label { font-weight: 600; }
+.hu-req { color: var(--danger); }
+.hu-hint { font-size: 11.5px; color: var(--muted); line-height: 1.5; }
+.hu-input, .hu-field input, .hu-field select, .hu-field textarea {
+  width: 100%; padding: 7px 10px; border: 1px solid var(--border); border-radius: 7px; background: var(--panel); color: var(--text); font-size: 13px;
+}
+.hu-input.mono { font-family: var(--mono); }
+.hu-input-wrap { position: relative; }
+.hu-input-wrap .hu-input { padding-right: 36px; }
+.hu-eye { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); background: none; border: none; cursor: pointer; opacity: .7; font-size: 14px; }
+.hu-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+
+.hu-detail { border: 1px solid var(--border); border-radius: 8px; }
+.hu-summary { cursor: pointer; padding: 9px 12px; font-weight: 600; font-size: 13px; display: flex; align-items: center; }
+.hu-chevron { margin-left: auto; transition: transform .12s; }
+.hu-detail[open] .hu-chevron { transform: rotate(180deg); }
+.hu-detail-body { border-top: 1px solid var(--border); padding: 12px; display: flex; flex-direction: column; gap: 12px; }
+
+.hu-confirm { background: var(--panel); border-radius: 12px; width: min(460px, 92vw); box-shadow: var(--shadow); }
+.hu-confirm-head { font-weight: 650; padding: 16px 18px 0; }
+.hu-confirm-body { padding: 12px 18px; font-size: 13px; color: var(--muted); line-height: 1.6; }
+.hu-confirm-foot { padding: 12px 18px 16px; display: flex; justify-content: flex-end; gap: 8px; }
+
+@media (max-width: 720px) {
+  .hu-grid-2 { grid-template-columns: 1fr; }
+  .hu-sheet { width: 100vw; }
+}
+
+/* 人性化组件补充：Tab 条 */
+.hu-tabs { display: flex; gap: 2px; flex-wrap: wrap; border-bottom: 1px solid var(--border); padding-bottom: 0; }
+.hu-tab { border: none; background: transparent; color: var(--muted); font-size: 12.5px; padding: 7px 12px; cursor: pointer; border-bottom: 2px solid transparent; white-space: nowrap; }
+.hu-tab:hover { color: var(--text); }
+.hu-tab.active { color: var(--primary); border-bottom-color: var(--primary); font-weight: 600; }
+.hu-check-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 4px 10px; max-height: 200px; overflow: auto; padding: 6px; border: 1px solid var(--border); border-radius: 8px; }
+.hu-check { display: flex; align-items: center; gap: 6px; font-size: 12px; cursor: pointer; }
+.hu-check input { margin: 0; }
+
+/* 抽屉标题区：标题占满、关闭按钮固定在右上，避免长标题把按钮挤到第二行 */
+.hu-sheet-head { display: flex; align-items: flex-start; gap: 12px; }
+.hu-sheet-title-wrap { flex: 1 1 auto; min-width: 0; }
+.hu-sheet-close { flex: 0 0 auto; margin-left: 0; }
+
+/* 系统设置页：吸顶分区导航 + 高级开关 */
+.hu-settings-bar { position: sticky; top: 0; z-index: 20; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; margin-bottom: 14px; }
+.hu-settings-bar-row { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.hu-settings-bar .hu-chip { padding: 3px 10px; font-size: 11.5px; }
+.hu-section-head { grid-column: 1 / -1; margin-top: 6px; padding-bottom: 4px; border-bottom: 1px solid var(--border); }
+.hu-section-head b { font-size: 12px; color: var(--muted); letter-spacing: .04em; text-transform: uppercase; }
+
+/* 横向移动评估：提示条 / 溯源时间线 */
+.hu-banner { border-radius: 8px; padding: 10px 12px; font-size: 12.5px; line-height: 1.6; border: 1px solid var(--border); }
+.hu-banner-warn { background: color-mix(in srgb, var(--warn) 8%, var(--panel)); border-color: color-mix(in srgb, var(--warn) 40%, transparent); }
+.hu-banner-info { background: var(--primary-soft); border-color: color-mix(in srgb, var(--primary) 35%, transparent); }
+.hu-banner-danger { background: color-mix(in srgb, var(--danger) 8%, var(--panel)); border-color: color-mix(in srgb, var(--danger) 40%, transparent); }
+.hu-timeline { display: flex; flex-direction: column; gap: 0; padding-left: 4px; }
+.hu-tl-item { display: flex; gap: 12px; position: relative; padding-bottom: 12px; }
+.hu-tl-item:not(:last-child)::before { content: ""; position: absolute; left: 52px; top: 20px; bottom: 0; width: 1px; background: var(--border); }
+.hu-tl-time { flex: 0 0 48px; font-family: var(--mono); font-size: 12px; color: var(--primary); padding-top: 2px; }
+.hu-tl-body { flex: 1; border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 12.5px; }

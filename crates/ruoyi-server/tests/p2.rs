@@ -41,6 +41,7 @@ fn test_state() -> (AppState, std::path::PathBuf) {
         pg_dsn: test_dsn(),
         data_dir: dir.join("data"),
         captcha_enabled: false,
+        allow_mock_execution: true,
         ..Default::default()
     };
     (AppState::new(db, cfg), dir)
@@ -1084,6 +1085,7 @@ async fn tls_hostenv_update_i18n_telemetry_intel() {
         pg_dsn: test_dsn(),
         data_dir: dir.join("data2"),
         captcha_enabled: false,
+        allow_mock_execution: true,
         otel_endpoint: format!("{mock}/otlp"),
         ..Default::default()
     };

@@ -44,6 +44,27 @@ pub fn normalize_command(command: &str, user_agent: &str) -> (String, bool, Opti
         return (command.to_string(), false, None);
     }
     let Some(cap) = scanner_re().captures(command) else {
+        // curl / wget：补充统一浏览器 UA（已有显式 UA 时不覆盖）
+        let lower_cmd = command.to_lowercase();
+        let has_word = |w: &str| {
+            lower_cmd
+                .split(|c: char| c.is_whitespace() || c == ';' || c == '&' || c == '|')
+                .any(|x| x == w)
+        };
+        if has_word("curl") {
+            return (
+                format!("{command} -A {}", shell_quote(ua)),
+                true,
+                Some("curl".into()),
+            );
+        }
+        if has_word("wget") {
+            return (
+                format!("{command} --user-agent={}", shell_quote(ua)),
+                true,
+                Some("wget".into()),
+            );
+        }
         return (command.to_string(), false, None);
     };
     let scanner = cap
@@ -97,10 +118,19 @@ mod tests {
         let (_, changed3, _) = normalize_command("ffuf -u http://x -H 'User-Agent: mine'", "");
         assert!(!changed3);
 
-        // 非扫描器不触碰
-        let (c4, changed4, _) = normalize_command("curl -sS http://127.0.0.1/api", "");
-        assert!(!changed4);
-        assert_eq!(c4, "curl -sS http://127.0.0.1/api");
+        // curl / wget 注入统一 UA
+        let (c4, changed4, w4) = normalize_command("curl -sS http://127.0.0.1/api", "");
+        assert!(changed4);
+        assert_eq!(w4.as_deref(), Some("curl"));
+        assert!(c4.contains("-A 'Mozilla/5.0"));
+        let (c4b, changed4b, w4b) = normalize_command("wget -qO- http://127.0.0.1/api", "");
+        assert!(changed4b);
+        assert_eq!(w4b.as_deref(), Some("wget"));
+        assert!(c4b.contains("--user-agent="));
+        // 非扫描器/非 curl/wget 不触碰
+        let (c4c, changed4c, _) = normalize_command("python3 -c 'print(1)'", "");
+        assert!(!changed4c);
+        assert_eq!(c4c, "python3 -c 'print(1)'");
 
         // arjun 使用 JSON headers
         let (c5, changed5, _) = normalize_command("arjun -u http://127.0.0.1/x", "");

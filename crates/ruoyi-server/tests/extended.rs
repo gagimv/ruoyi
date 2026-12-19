@@ -40,6 +40,7 @@ fn test_state() -> (AppState, std::path::PathBuf) {
         pg_dsn: test_dsn(),
         data_dir: dir.join("data"),
         captcha_enabled: false,
+        allow_mock_execution: true,
         ..Default::default()
     };
     (AppState::new(db, cfg), dir)
@@ -1499,6 +1500,7 @@ async fn admin_host_allow_guard_blocks_unknown_host() {
         pg_dsn: test_dsn(),
         data_dir: dir.clone(),
         captcha_enabled: false,
+        allow_mock_execution: true,
         admin_host_allow: "allowed.example.com,*.tunnel.example.com".into(),
         ..Default::default()
     };

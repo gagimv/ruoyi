@@ -218,3 +218,60 @@ ruoyi-core  (响应/分页/加密/JWT/配置)
 - `data/` 目录（上传文件、附件、工作区、任务 transcript、MITM CA、mihomo 配置、更新包）仍为本地文件系统：在 GitHub Actions 中属于可丢弃产物，需要跨轮保留时应外接对象存储。
 - P2 中依赖外部程序的部分以探测/模板方式对接：mihomo 内核需在 PATH 中；SSH 跳板以 TCP 探测 + 出口配置为主（真实隧道由系统 `ssh` 客户端承载）；ACME 为 DNS-01 订单流程（返回挑战记录，验证后提交证书）；自更新默认仅下载不替换二进制。
 - LLM 模式走 OpenAI 兼容 Chat Completions 工具调用；GDR/CCS 依赖模型在正文中输出 `<CHISEL_PLAN>` 决策库，未输出时自动退化为标准 FreeHand 循环。
+
+## 10. 真实执行链路（去 Mock）、沙箱、技能/专用工具与 OPSEC 执行适配器
+
+### 10.1 真实化（默认 fail-closed）
+
+- `AppConfig.allow_mock_execution` 默认 `false`（`RUOYI_ALLOW_MOCK_EXECUTION=true` 仅用于测试/自检）。
+- 任务默认 `mode = "llm"`（schema/模板/种子/前端向导/批量创建统一）；`engine.rs`、`routes/run.rs` 在无真实 LLM 通道且未显式允许 Mock 时直接拒绝执行并写入 `engine_blocked` 活动记录，不再静默回退 `MockProvider` / `MockBashExecutor`。
+- `llm.rs` 的通道池与流式对话在无 `base_url` 时 fail-closed 报错；新增/编辑/激活空 Base URL 通道被拒绝；`routes/platform.rs` 删除 `harness_demo` 与 `/business/harness/demo` 路由；前端移除演示按钮与 `mock` 模式下拉。
+- `seed.rs` 幂等迁移历史 `mode='mock'`、`model='mock-ruoyi-agent'` 与空地址 Mock 通道；`platform2.rs` 自检中的 harness 夹具受 `allow_mock_execution` 门控。
+
+### 10.2 沙箱执行底座（`sandbox.rs`）
+
+- `RUOYI_SANDBOX_ENABLED=true` 时，`AgentToolExecutor::run_bash` 与流水线工具执行统一走 Docker：`docker run -d --name ruoyi-sbx-{taskId} --network <sandbox_network> --cap-add NET_RAW --cap-add NET_ADMIN -v <hostWorkdir>:/workspace <image> sleep infinity`，每条命令 `docker exec -i <name> bash -lc <cmd>`，超时强杀。
+- 工作目录挂载：容器内 `/workspace` 对应宿主机 `RUOYI_SANDBOX_HOST_DATA_DIR`（缺省 `data_dir`）下的任务工作区；任务结束/流水线结束自动 `cleanup`；`GET /business/sandbox/status`、`POST /business/sandbox/reset` 供设置页展示与手动销毁。
+- 镜像与编排：`deploy/sandbox/Dockerfile`（`kalilinux/kali-rolling` + nmap/masscan/whatweb/smbclient/ldap-utils/nxc/impacket/certipy/bloodhound-python/ffuf/gobuster/nuclei/chisel 等，`INSTALL_BROWSER=true` 额外装 chromium）；`docker-compose.sandbox.yml` 以 overlay 方式开启沙箱并挂载 `docker.sock` 与数据目录。
+
+### 10.3 技能知识库与专用工具
+
+- `builtin_skills()` 新增 9 个可执行手册：`initial-access-web`、`ad-attack-chain`、`lateral-movement-playbook`、`c2-pivoting`、`phishing-initial-access`、`cloud-initial-access`、`oast-callback`、`browser-automation`、`tool-runner`；`seed.rs` 对未修改的内置技能自动升级内容；`p1.rs` 的 `agent_tool_note` 在无显式技能时注入技能索引，有技能时摘录上限提升到 2500 字并提示 `load_skill`。
+- Agent 新增 9 个工具：`load_skill`（索引/全文 14000 字节）、`nmap_scan`、`nuclei_scan`、`web_dir_scan`、`ad_recon`（smb/ldap/bloodhound/kerberos）、`run_tool`（35 个二进制白名单 + argv 转义 + 目标必填）、`oast_new`/`oast_poll`、`browser_render`（无头 Chromium `--dump-dom`，可选截图，沙箱内写 `/workspace`）。
+- 所有专用工具统一经 `run_external_tool`：scope 校验 → `evaluate_action` 三层拦截/审批 → `opsec::normalize_command` UA 注入 → `lateral_opsec::guard` 适配 → 沙箱/宿主执行 → `<UNTRUSTED_TOOL_OUTPUT>` 包裹。
+
+### 10.4 OPSEC 执行适配器与 RoE 强化
+
+- `lateral_opsec::guard` 返回 `GuardOutcome::Allow { hint, command: Option<String> }`；`adapt_command` 对 nmap/masscan/nuclei/ffuf/gobuster/sqlmap/hydra/nikto/wpscan 幂等注入低噪声限速参数，改写后的命令写回 `exec_args` 并记录 `adapted` 活动；`opsec.rs` 对 curl/wget 统一注入 UA。
+- RoE 强化（`routes/tools.rs::scope_guard` + `workbench.rs` 设置白名单 + 设置页）：`biz.roe.require_scope`（默认 true，任务无已批准 scope 即拒发，fail-closed）、`biz.roe.window_start/window_end`（授权时间窗，窗外拒绝并记 `roe_blocked`）、`biz.roe.max_rps`（全局最小间隔限速，Program Profile 无 `rps` 时生效）。
+
+## 11. Agent 专业化编排、知识库扩充、工具覆盖与 Docker 沙箱 CI 实测
+
+### 11.1 Agent 编排：意图 → 专家 Agent 路由
+
+- `biz_agent` 内置档案由 4 个扩展到 9 个（`seed.rs` 按 `agent_key` 幂等补种，既有部署自动补齐）：
+  `planner / worker / reporter / mainagent` + 专家 `recon`（侦察）、`web_operator`（Web/接口）、`ad_operator`（AD/内网）、`cloud_operator`（云/容器）、`verifier`（验证复核）。
+- 每个专家 Agent 配置独立的 `enabled_tools`（聚焦工具集）、`enabled_skills`（自动注入 2-5 个相关手册摘录）与角色 prompt。
+- `engine.rs::select_agent_for_intent` 根据任务名/目标/目标地址/意图摘要关键词选择专家（AD/云/侦察/验证/Web 规则，未命中回退 `worker`）；仅当 Agent 在库中且启用时生效，并写入 `agent_selected` 活动记录。
+- 意图执行时按所选 Agent 读取 prompt、`max_turns`、工具集与技能说明，仍复用统一的双图探索、GDR/CCS、BabelTele 与证据门禁。
+
+### 11.2 知识库：技能扩充与检索
+
+- `builtin_skills()` 新增 10 个可执行手册（共 54 个）：`linux-privilege-escalation`、`windows-privilege-escalation`、`credential-attacks`、`persistence-playbook`、`ics-ot-recon`、`iot-embedded-recon`、`wireless-assessment`、`supply-chain-audit`、`dfir-triage`、`osint-recon`；覆盖后渗透、凭证、工控/IoT、无线、供应链、应急与 OSINT。
+- `load_skill` 支持 `query` 关键词检索（名称/分类/描述/正文 ILIKE，返回命中列表与 600 字摘要）；不传参数返回全量索引（上限 200）；`agent_tool_note` 注入完整技能索引与检索提示；专家 Agent 自动注入已分配技能摘录（2500 字）。
+
+### 11.3 工具覆盖
+
+- 新增 4 个专用工具：`sqlmap_scan`（`--batch --smart --delay=1 --threads=1 --level 1..3`）、`subdomain_enum`（subfinder 被动枚举，域名校验）、`tls_scan`（testssl.sh 或 nmap ssl-enum-ciphers/ssl-cert）、`ssh_exec`（sshpass/密钥执行，密码写入临时 0600 文件并在执行后删除，不出现在命令与审计中）。
+- `web_dir_scan` 支持 `mode=dir|vhost` 与 `extensions`；`run_tool` 白名单扩展到 70+ 二进制（新增 subfinder/amass/feroxbuster/dalfox/arjun/wpscan/testssl.sh/hashcat/john/binwalk/radare2/gitleaks/trufflehog/semgrep/trivy/syft/grype/kubectl/awscli/tcpdump 等），目标推断支持域名。
+- 所有专用工具继续走统一 `run_external_tool`（scope → evaluate_action → UA → 横向 OPSEC 适配 → 沙箱/宿主执行 → 不可信输出包裹）。
+- 后台作业 `job_start` 修复为与同步 bash 一致：统一 UA + 横向适配；沙箱开启时在容器内 `nohup` 执行并写脚本到 `/workspace/jobs/`，`job_stop` 在容器内 `kill`，`job_output` 读取挂载日志并回填 DB。
+- 沙箱 `ensure` 自动创建隔离网络（`docker network inspect` 失败则 `docker network create`），`/business/sandbox/status` 返回当前运行中的 `ruoyi-sbx-*` 容器列表与数量。
+
+### 11.4 Docker 沙箱在 GitHub Actions 的实测方案
+
+- `sandbox.rs` 新增 `#[ignore]` 测试 `docker_sandbox_roundtrip`（`RUOYI_TEST_DOCKER=1` 运行）：验证隔离网络创建、容器创建/幂等复用、`/workspace` 挂载与宿主机文件互通、`docker exec` 执行、超时返回 124、清理。
+- `.github/workflows/sandbox-smoke.yml` 两级策略（适配 GitHub 免费 4C/16G ubuntu-latest，Docker 预装）：
+  1. `docker-mechanics`：每次相关改动/PR 运行，使用 `debian:bookworm-slim`（拉取快、耗时约 1 分钟），验证沙箱机制；
+  2. `kali-image`：仅 `workflow_dispatch` 与每周一定时运行，用 GHA 缓存构建 `deploy/sandbox/Dockerfile` 并做工具版本冒烟与沙箱往返测试，避免每次 PR 消耗构建分钟。
+- `ci.yml` 冒烟步骤显式设置 `RUOYI_ALLOW_MOCK_EXECUTION=true` 仅用于 harness 账本冒烟；交接探针任务模式改为 `llm`。

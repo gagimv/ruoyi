@@ -51,6 +51,18 @@ pub struct AppConfig {
     pub llm_base_url: String,
     pub llm_api_key: String,
     pub llm_model: String,
+    /// 仅测试/自检使用：显式允许确定性 Mock 执行（默认 false；生产运行不再静默回退 Mock）
+    pub allow_mock_execution: bool,
+    /// 是否把 Agent 的 bash/工具命令放入 Docker 沙箱容器执行（默认 false = 宿主机）
+    pub sandbox_enabled: bool,
+    /// 沙箱镜像（内置 Kali 工具链，见 deploy/sandbox/Dockerfile）
+    pub sandbox_image: String,
+    /// 沙箱容器网络（默认 ruoyi-sandbox-net，与平台管理面隔离）
+    pub sandbox_network: String,
+    /// 追加给 `docker run` 的额外参数（空格分隔，如 `--memory 2g`）
+    pub sandbox_extra_args: String,
+    /// 宿主侧数据目录（当 ruoyi 自身运行在容器内时，用于把任务工作目录正确挂载进沙箱容器）
+    pub sandbox_host_data_dir: String,
 }
 
 impl Default for AppConfig {
@@ -78,6 +90,12 @@ impl Default for AppConfig {
             llm_base_url: String::new(),
             llm_api_key: String::new(),
             llm_model: String::new(),
+            allow_mock_execution: false,
+            sandbox_enabled: false,
+            sandbox_image: "ruoyi-sandbox:kali".to_string(),
+            sandbox_network: "ruoyi-sandbox-net".to_string(),
+            sandbox_extra_args: String::new(),
+            sandbox_host_data_dir: String::new(),
         }
     }
 }
@@ -169,6 +187,28 @@ impl AppConfig {
         }
         if let Ok(v) = std::env::var("RUOYI_LLM_MODEL") {
             cfg.llm_model = v;
+        }
+        if let Ok(v) = std::env::var("RUOYI_ALLOW_MOCK_EXECUTION") {
+            cfg.allow_mock_execution = v == "1" || v.eq_ignore_ascii_case("true");
+        }
+        if let Ok(v) = std::env::var("RUOYI_SANDBOX_ENABLED") {
+            cfg.sandbox_enabled = v == "1" || v.eq_ignore_ascii_case("true");
+        }
+        if let Ok(v) = std::env::var("RUOYI_SANDBOX_IMAGE") {
+            if !v.trim().is_empty() {
+                cfg.sandbox_image = v.trim().to_string();
+            }
+        }
+        if let Ok(v) = std::env::var("RUOYI_SANDBOX_NETWORK") {
+            if !v.trim().is_empty() {
+                cfg.sandbox_network = v.trim().to_string();
+            }
+        }
+        if let Ok(v) = std::env::var("RUOYI_SANDBOX_EXTRA_ARGS") {
+            cfg.sandbox_extra_args = v.trim().to_string();
+        }
+        if let Ok(v) = std::env::var("RUOYI_SANDBOX_HOST_DATA_DIR") {
+            cfg.sandbox_host_data_dir = v.trim().trim_end_matches('/').to_string();
         }
         cfg
     }

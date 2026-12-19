@@ -11,15 +11,11 @@ use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use ruoyi_babeltele::compiler::Tier;
 use ruoyi_core::response::{ApiError, RuoYi};
-use ruoyi_core::time::now_string;
 use ruoyi_domain::report::generate_report;
-use ruoyi_domain::{
-    AgentProfile, Conversation, ConversationMessage, HarnessRun, LlmProfile, ReportRecord,
-    TokenUsageRecord,
-};
+use ruoyi_domain::{AgentProfile, Conversation, ConversationMessage, LlmProfile, ReportRecord};
 use ruoyi_harness::{
-    HarnessRuntime, MockBashExecutor, MockProvider, RUNTIME_PROMPT, RunOptions, TOOL_NAMES,
-    TokenLedger, bash_tool_spec, build_pentest_harness_graph, render_runtime_prompt,
+    RUNTIME_PROMPT, TOOL_NAMES, TokenLedger, bash_tool_spec, build_pentest_harness_graph,
+    render_runtime_prompt,
 };
 use ruoyi_store::db::parse_ids;
 use serde_json::{Value, json};
@@ -64,7 +60,7 @@ pub async fn agent_add(
         a.babel_tier = "BT-L2".into();
     }
     if a.model.is_empty() {
-        a.model = "mock-ruoyi-agent".into();
+        a.model = "llm-pool".into();
     }
     let id = state.db.create_agent(&a).map_err(db_err)?;
     json_ok(RuoYi::ok_msg_data("新增成功", json!({ "agentId": id })))
@@ -154,6 +150,13 @@ pub async fn llm_add(
     if p.profile_name.trim().is_empty() || p.model.trim().is_empty() {
         return Err(ApiError::bad_request("通道名称与模型不能为空"));
     }
+    if p.base_url.trim().is_empty() && !state.config.allow_mock_execution {
+        return Err(ApiError::bad_request(
+            "Base URL 不能为空：平台已停用离线 Mock 通道，请填写真实 OpenAI 兼容接口地址",
+        ));
+    }
+    // Key 末四位提示（不明文），供列表卡片展示
+    p.api_key_hint = key_hint(&p.api_key);
     p.api_key = crate::secret::encrypt(&state.config, &p.api_key);
     let id = state.db.create_llm_profile(&p).map_err(db_err)?;
     crate::audit::record(
@@ -173,14 +176,23 @@ pub async fn llm_edit(
 ) -> ApiResp {
     let mut p: LlmProfile = serde_json::from_value(body)
         .map_err(|e| ApiError::bad_request(format!("LLM 通道参数格式错误: {e}")))?;
+    if p.base_url.trim().is_empty() && !state.config.allow_mock_execution {
+        return Err(ApiError::bad_request(
+            "Base URL 不能为空：平台已停用离线 Mock 通道，请填写真实 OpenAI 兼容接口地址",
+        ));
+    }
     // 脱敏占位符回传：保留原 api_key；否则加密新值
     if mask_key_placeholder(&p.api_key) {
         if let Some(old) = state.db.get_llm_profile(p.profile_id).map_err(db_err)? {
             p.api_key = old.api_key;
+            if p.api_key_hint.is_empty() {
+                p.api_key_hint = old.api_key_hint;
+            }
         } else {
             p.api_key = String::new();
         }
     } else {
+        p.api_key_hint = key_hint(&p.api_key);
         p.api_key = crate::secret::encrypt(&state.config, &p.api_key);
     }
     state.db.update_llm_profile(&p).map_err(db_err)?;
@@ -194,6 +206,16 @@ pub async fn llm_edit(
     json_ok(RuoYi::ok_msg("修改成功"))
 }
 
+/// Key 提示：末四位，绝不返回明文
+fn key_hint(key: &str) -> String {
+    let k = key.trim();
+    if k.len() >= 4 {
+        format!("…{}", &k[k.len() - 4..])
+    } else {
+        String::new()
+    }
+}
+
 fn mask_key_placeholder(s: &str) -> bool {
     let t = s.trim();
     t.is_empty() || t.starts_with("******") || t.contains("***")
@@ -204,13 +226,13 @@ pub async fn llm_set_active(
     Extension(_user): Extension<CurrentUser>,
     Path(profile_id): Path<i64>,
 ) -> ApiResp {
-    if state
-        .db
-        .get_llm_profile(profile_id)
-        .map_err(db_err)?
-        .is_none()
-    {
+    let Some(profile) = state.db.get_llm_profile(profile_id).map_err(db_err)? else {
         return Err(ApiError::not_found("LLM 通道不存在"));
+    };
+    if profile.base_url.trim().is_empty() && !state.config.allow_mock_execution {
+        return Err(ApiError::bad_request(
+            "该通道未配置 Base URL，无法激活：离线 Mock 通道已停用，请先编辑填写真实接口地址",
+        ));
     }
     state
         .db
@@ -739,112 +761,6 @@ pub async fn harness_stats(
         "tokens": state.db.token_summary().map_err(db_err)?,
         "edg": build_pentest_harness_graph().summary_json()
     })))
-}
-
-/// 直接运行一次 Harness 演示（离线 MockProvider + MockBashExecutor），可选持久化到任务账本。
-pub async fn run_harness_demo(
-    state: &AppState,
-    task_id: i64,
-    goal: &str,
-    tier: Tier,
-    model: &str,
-) -> Result<(i64, Value), ApiError> {
-    let workdir = state.config.data_dir.join("tasks").join(if task_id > 0 {
-        task_id.to_string()
-    } else {
-        "demo".into()
-    });
-    let opts = RunOptions::new(task_id, goal, &workdir)
-        .with_tier(tier)
-        .with_model(model)
-        .with_max_turns(12);
-    let provider = MockProvider::default_pentest_script().with_model(model);
-    let executor = MockBashExecutor::new();
-    let report = HarnessRuntime::run(&provider, &executor, &opts)
-        .await
-        .map_err(|e| ApiError::error(format!("Harness 运行失败: {e}")))?;
-    let report_json = serde_json::to_value(&report).unwrap_or(Value::Null);
-    let run_id = if task_id > 0 {
-        let id = state
-            .db
-            .create_harness_run(&HarnessRun {
-                task_id,
-                status: report.status.clone(),
-                turns: report.turns as i64,
-                slow_model_calls: report.ledger.slow_model_calls as i64,
-                fast_substitutions: report.ledger.fast_substitutions as i64,
-                saved_tokens: report.ledger.saved_tokens as i64,
-                baseline_tokens: report.ledger.baseline_tokens as i64,
-                actual_tokens: report.ledger.actual_tokens as i64,
-                saving_ratio: report.ledger.saving_ratio(),
-                model: report.model.clone(),
-                transcript_path: report.transcript_path.clone(),
-                report_json: report_json.clone(),
-                create_time: now_string(),
-                ..Default::default()
-            })
-            .map_err(db_err)?;
-        let _ = state.db.insert_token_usage(&TokenUsageRecord {
-            task_id,
-            agent: "worker".into(),
-            model: report.model.clone(),
-            prompt_tokens: report.ledger.prompt_tokens as i64,
-            completion_tokens: report.ledger.completion_tokens as i64,
-            total_tokens: report.ledger.actual_tokens as i64,
-            saved_tokens: report.ledger.saved_tokens as i64,
-            ..Default::default()
-        });
-        let _ = state.db.add_task_tokens(
-            task_id,
-            report.ledger.actual_tokens as i64,
-            report.ledger.saved_tokens as i64,
-        );
-        id
-    } else {
-        0
-    };
-    Ok((run_id, report_json))
-}
-
-pub async fn harness_demo(
-    State(state): State<AppState>,
-    Extension(user): Extension<CurrentUser>,
-    Json(body): Json<Value>,
-) -> ApiResp {
-    require(&user, "business:harness:run")?;
-    let task_id = body_i64(&body, "taskId");
-    let goal = {
-        let g = body_str(&body, "goal");
-        if g.is_empty() {
-            "对授权目标 http://127.0.0.1:8080 进行越权测试并登记可复现证据".into()
-        } else {
-            g
-        }
-    };
-    let tier = Tier::parse(&body_str(&body, "tier")).unwrap_or(Tier::L2);
-    let model = {
-        let m = body_str(&body, "model");
-        if m.is_empty() {
-            "mock-ruoyi-agent".into()
-        } else {
-            m
-        }
-    };
-    let (run_id, report) = run_harness_demo(&state, task_id, &goal, tier, &model).await?;
-    let ledger = report.get("ledger").cloned().unwrap_or(Value::Null);
-    json_ok(RuoYi::ok_msg_data(
-        "Harness 运行完成",
-        json!({
-            "runId": run_id,
-            "status": report.get("status"),
-            "turns": report.get("turns"),
-            "finalText": report.get("finalText"),
-            "ledger": ledger,
-            "certificates": report.get("certificates"),
-            "bankAdmission": report.get("bankAdmission"),
-            "transcriptPath": report.get("transcriptPath")
-        }),
-    ))
 }
 
 // ==================== 仪表盘与 Token ====================
