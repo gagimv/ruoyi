@@ -574,6 +574,22 @@ async fn system_crud_and_monitor_endpoints_work() {
             "{label} should store fake public IP, got {ips:?}"
         );
     }
+    // 浏览器 / 系统也随机伪造：只允许预设池中的值，不能出现 curl/Unknown/system
+    let browsers = ["Chrome", "Edge", "Firefox", "Safari"];
+    let systems = ["Windows", "macOS", "Linux", "Android", "iOS"];
+    for (sql, label) in [
+        ("SELECT browser, os FROM sys_session", "sys_session"),
+        ("SELECT browser, os FROM sys_logininfor", "sys_logininfor"),
+    ] {
+        let rows = state.db.query_json(sql, &[]).unwrap();
+        assert!(!rows.is_empty(), "{label} should have rows");
+        for r in rows {
+            let b = r["browser"].as_str().unwrap_or("");
+            let o = r["os"].as_str().unwrap_or("");
+            assert!(browsers.contains(&b), "{label} browser not randomized: {b}");
+            assert!(systems.contains(&o), "{label} os not randomized: {o}");
+        }
+    }
 
     // 代码生成：列出数据库表 -> 导入 -> 预览
     let (_, db_tables) = call(

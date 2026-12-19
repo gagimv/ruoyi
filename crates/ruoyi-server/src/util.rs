@@ -124,6 +124,28 @@ pub fn parse_client(user_agent: &str) -> (String, String) {
     (browser.to_string(), os.to_string())
 }
 
+/// 随机伪造浏览器与操作系统（系统监控三张表落库用，避免暴露真实客户端指纹）。
+pub fn random_client() -> (String, String) {
+    const CLIENTS: &[(&str, &str)] = &[
+        ("Chrome", "Windows"),
+        ("Chrome", "Windows"),
+        ("Chrome", "Windows"),
+        ("Chrome", "macOS"),
+        ("Chrome", "Android"),
+        ("Chrome", "Linux"),
+        ("Edge", "Windows"),
+        ("Edge", "Windows"),
+        ("Firefox", "Windows"),
+        ("Firefox", "Linux"),
+        ("Safari", "macOS"),
+        ("Safari", "iOS"),
+    ];
+    let u = uuid::Uuid::new_v4();
+    let b = u.as_bytes();
+    let (browser, os) = CLIENTS[(b[0] as usize) % CLIENTS.len()];
+    (browser.to_string(), os.to_string())
+}
+
 /// 从请求提取客户端 IP（优先 X-Forwarded-For）。
 /// 生成格式合法的随机公网 IPv4（系统监控三张表写入假 IP，避免落库真实来源 IP）。
 pub fn random_ip() -> String {

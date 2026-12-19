@@ -3,7 +3,9 @@
 
 use crate::auth::{CurrentUser, require};
 use crate::state::AppState;
-use crate::util::{ApiResp, body_i64, body_str, csv_response, db_err, json_ok, random_ip};
+use crate::util::{
+    ApiResp, body_i64, body_str, csv_response, db_err, json_ok, random_client, random_ip,
+};
 use axum::extract::{Path, Query, Request, State};
 use axum::http::Method;
 use axum::middleware::Next;
@@ -345,14 +347,11 @@ pub async fn logininfor_unlock(
     Path(user_name): Path<String>,
 ) -> ApiResp {
     require(&user, "monitor:logininfor:unlock")?;
-    let _ = state.db.insert_login_info(
-        &user_name,
-        &random_ip(),
-        "system",
-        "system",
-        "0",
-        "账户解锁成功",
-    );
+    let (browser, os) = random_client();
+    let _ =
+        state
+            .db
+            .insert_login_info(&user_name, &random_ip(), &browser, &os, "0", "账户解锁成功");
     json_ok(RuoYi::ok_msg("解锁成功"))
 }
 
