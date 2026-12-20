@@ -772,7 +772,9 @@ async fn native_http_traffic_approval_artifacts_credentials_and_profile() {
     )
     .await;
     assert_eq!(al["data"]["rows"].as_array().unwrap().len(), 1);
-    assert_eq!(al["data"]["quota"]["maxCount"], 200);
+    // 数量与容量默认不设上限（0=不限制）
+    assert_eq!(al["data"]["quota"]["maxCount"], 0);
+    assert_eq!(al["data"]["quota"]["maxBytes"], 0);
     let (st, data, ct) = call_bytes(
         &app,
         Method::GET,
