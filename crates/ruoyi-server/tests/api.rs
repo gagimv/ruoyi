@@ -871,6 +871,28 @@ async fn business_pipeline_runs_harness_and_babeltele() {
             >= 2
     );
 
+    // 仪表盘聚合接口（总览 + Token 消耗 + 活动流 + 最近发现）
+    let (_, summary) = call(
+        &app,
+        Method::GET,
+        "/business/dashboard/summary?days=30",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(summary["code"], 200, "{summary}");
+    assert!(
+        summary["data"]["overview"]["tasks"]["total"]
+            .as_i64()
+            .unwrap()
+            >= 2
+    );
+    assert!(summary["data"]["token"]["daily"].is_array());
+    assert!(summary["data"]["token"]["dailyModels"].is_array());
+    assert!(summary["data"]["token"]["models"].is_array());
+    assert!(summary["data"]["activity"].is_array());
+    assert!(summary["data"]["findings"].is_array());
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

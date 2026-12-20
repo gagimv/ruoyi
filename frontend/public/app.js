@@ -968,43 +968,174 @@ views.notfound = async (el, params = {}) => {
 };
 
 views.dashboard = async (el) => {
-  const [ov, bs, hs] = await Promise.all([
-    api("/business/dashboard/overview"),
-    api("/business/babel/stats"),
-    api("/business/harness/stats"),
-  ]);
-  const d = ov.data || {};
-  const bus = (bs.data && bs.data.bus) || {};
-  const h = (hs.data && hs.data.harness) || {};
-  const f = d.findings || {};
-  el.innerHTML =
-    '<div class="stat-grid">' +
-    '<div class="stat link-card" role="button" tabindex="0" data-go="tasks" aria-label="打开任务管理"><div class="stat-label">任务管理</div><div class="stat-num">' + (d.tasks?.total ?? 0) + '</div><div class="stat-sub">运行中 ' + (d.tasks?.running ?? 0) + " · 已完成 " + (d.tasks?.completed ?? 0) + "</div></div>" +
-    '<div class="stat link-card" role="button" tabindex="0" data-go="findings" aria-label="打开问题管理"><div class="stat-label">已确认问题</div><div class="stat-num">' + (f.total ?? 0) + '</div><div class="stat-sub">严重 ' + (f.critical ?? 0) + " · 高危 " + (f.high ?? 0) + " · 中危 " + (f.medium ?? 0) + " · 低危 " + (f.low ?? 0) + "</div></div>" +
-    '<div class="stat link-card" role="button" tabindex="0" data-go="assets" aria-label="打开资产管理"><div class="stat-label">资产 / 报告</div><div class="stat-num">' + (d.assets?.active ?? 0) + " <small>/ " + (d.reports ?? 0) + '</small></div><div class="stat-sub">隔离资产 ' + (d.assets?.quarantined ?? 0) + "</div></div>" +
-    '<div class="stat"><div class="stat-label">Harness 节省 Token</div><div class="stat-num">' + (h.savedTokens ?? 0) + '</div><div class="stat-sub">GDR/CCS 替换 ' + (h.fastSubs ?? 0) + " 次 · 节省率 " + (((h.savingRatio ?? 0) * 100).toFixed(1)) + "%</div></div>" +
-    '<div class="stat"><div class="stat-label">BabelTele 消息</div><div class="stat-num">' + (bus.sent ?? 0) + '</div><div class="stat-sub">Agent ' + (bus.agentMessages ?? 0) + " · 报告 " + (bus.reportMessages ?? 0) + " · 详情 " + (bus.findingMessages ?? 0) + "</div></div>" +
-    '<div class="stat"><div class="stat-label">Agent 通道压缩节省率</div><div class="stat-num">' + (((bus.tokenSavingRatio ?? 0) * 100).toFixed(1)) + '%</div><div class="stat-sub">源 ' + (bus.agentSourceTokens ?? 0) + " → 编码 " + (bus.agentEncodedTokens ?? 0) + " tokens</div></div>" +
-    "</div>" +
-    '<div class="card"><div class="card-head"><b>快速操作</b></div><div class="card-body toolbar">' +
-    '<button class="btn btn-primary" id="dash-new-task">＋ 新建任务</button>' +
-    '<button class="btn" id="dash-babel">BabelTele 通信</button>' +
-    '<button class="btn" id="dash-harness">Harness 决策图</button>' +
-    "</div></div>" +
-    '<div class="card"><div class="card-head"><b>运行架构</b></div><div class="card-body kv">' +
-    "<div><span>前端</span><b>Cloudflare Workers（静态资源 + /api 同源反向代理）</b></div>" +
-    "<div><span>后端</span><b>GitHub Actions（ruoyi serve 127.0.0.1:8080）+ Cloudflare Tunnel</b></div>" +
-    "<div><span>数据库</span><b>外部 PostgreSQL（任务/漏洞/报告/会话/Harness 账本/BabelTele 消息）</b></div>" +
-    "<div><span>Agent 通信</span><b>babeltele/1.0 强制压缩；报告与漏洞详情走 NATURAL-ZH 中文豁免</b></div>" +
-    "</div></div>";
-  $("#dash-new-task").onclick = () => { if (openTaskQuickCreate) openTaskQuickCreate(); else navigate("tasks"); };
-  el.querySelectorAll("[data-go]").forEach((card) => {
-    const go = () => (location.hash = "#/" + card.dataset.go);
-    card.onclick = go;
-    card.onkeydown = (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); go(); } };
-  });
-  $("#dash-babel").onclick = () => (location.hash = "#/babel");
-  $("#dash-harness").onclick = () => (location.hash = "#/harness");
+  const fmtNum = (n) => Number(n || 0).toLocaleString("en-US");
+  const fmtTok = (n) => {
+    const x = Number(n || 0);
+    if (x >= 1e9) return (x / 1e9).toFixed(1) + "B";
+    if (x >= 1e6) return (x / 1e6).toFixed(1) + "M";
+    if (x >= 1e3) return (x / 1e3).toFixed(1) + "k";
+    return String(Math.round(x));
+  };
+  const fetchData = async () => {
+    const r = await api("/business/dashboard/summary?days=" + (state.dashDays || 30));
+    return r.data || {};
+  };
+  let data = await fetchData();
+
+  const render = () => {
+    const ov = data.overview || {};
+    const tk = data.token || {};
+    const f = ov.findings || {};
+    const acts = data.activity || [];
+    const finds = data.findings || [];
+    const bus = ov.babelteleBus || ov.babeltele || {};
+    const h = ov.harness || {};
+    const tab = state.dashTokenTab || "all";
+    const models = tk.models || [];
+    const tabModels = models.filter((m) =>
+      tab === "all" || tab === "activity"
+        ? true
+        : tab === "free"
+          ? !m.paid
+          : !!m.paid,
+    );
+    const selModel = state.dashModel || "";
+    const chosen = selModel ? tabModels.filter((m) => m.model === selModel) : tabModels;
+    const sum = (arr, k) => arr.reduce((a, m) => a + Number(m[k] || 0), 0);
+    const input = sum(chosen, "input");
+    const output = sum(chosen, "output");
+    const total = input + output;
+    const cacheRead = selModel ? sum(chosen, "cacheRead") : Number(tk.cacheRead || 0);
+    const cacheRate = input > 0 ? Math.round((cacheRead / input) * 100) : 0;
+
+    // 按日/模型聚合柱状图（后端已给出 dailyModels，前端按当前筛选合并）
+    let dm = tk.dailyModels || [];
+    if (selModel) dm = dm.filter((x) => x.model === selModel);
+    else if (tab !== "all" && tab !== "activity") {
+      const allowed = new Set(tabModels.map((m) => m.model));
+      dm = dm.filter((x) => allowed.has(x.model));
+    }
+    const dayMap = {};
+    dm.forEach((x) => {
+      const d = x.day || "";
+      dayMap[d] = (dayMap[d] || 0) + Number(x.total || 0);
+    });
+    const daily = Object.keys(dayMap)
+      .sort()
+      .map((day) => ({ day, total: dayMap[day] }))
+      .slice(-Number(state.dashDays || 30));
+    const maxDaily = Math.max(1, ...daily.map((d) => d.total));
+    const bars = daily.length
+      ? daily
+          .map((d) => {
+            const pct = Math.max(2, Math.round((d.total / maxDaily) * 100));
+            return (
+              '<div class="dash-bar-wrap" title="' + esc(d.day) + "：" + fmtTok(d.total) + '">' +
+              '<div class="dash-bar" style="height:' + pct + '%"></div>' +
+              "<span>" + esc(d.day.slice(5)) + "</span></div>"
+            );
+          })
+          .join("")
+      : '<div class="empty">所选时间范围内暂无 Token 记录</div>';
+
+    const tabBtn = (label, key) =>
+      '<button class="btn btn-sm' + (tab === key ? " btn-primary" : "") + '" data-dash-tab="' + key + '">' + label + "</button>";
+    const dayBtn = (n) =>
+      '<button class="btn btn-sm' + ((state.dashDays || 30) === n ? " btn-primary" : "") + '" data-dash-days="' + n + '">' + n + " 天</button>";
+    const modelChips =
+      '<button class="dash-chip' + (!selModel ? " active" : "") + '" data-dash-model="">全部</button>' +
+      models
+        .slice(0, 18)
+        .map((m) => {
+          const name = m.model || "未指定模型";
+          return (
+            '<button class="dash-chip' + (selModel === name ? " active" : "") + '" data-dash-model="' + esc(name) + '">' +
+            esc(name.length > 16 ? name.slice(0, 15) + "…" : name) +
+            "</button>"
+          );
+        })
+        .join("");
+    const barRow = (label, value, cls) => {
+      const pct = total > 0 ? ((value / total) * 100).toFixed(1) : "0.0";
+      return (
+        '<div class="dash-metric"><div class="dash-metric-head"><span>' + label + "</span><b>" + fmtTok(value) + " <small>(" + pct + "%)</small></b></div>" +
+        '<div class="dash-track"><div class="dash-fill ' + cls + '" style="width:' + pct + '%"></div></div></div>'
+      );
+    };
+
+    el.innerHTML =
+      '<div class="card dash-hero"><div class="dash-hero-head"><div><h2>总览</h2><div class="sub">系统全局状态 · 实时刷新</div></div>' +
+      '<span class="badge st-running">● 实时</span></div>' +
+      '<div class="dash-stat-grid">' +
+      '<div class="stat link-card" data-go="tasks"><div class="stat-label">活跃任务</div><div class="stat-num">' + (ov.tasks?.running ?? 0) + " / " + (ov.tasks?.total ?? 0) + '</div><div class="stat-sub">探索中 · 已完成 ' + (ov.tasks?.completed ?? 0) + " · 排队 " + (ov.tasks?.queued ?? 0) + "</div></div>" +
+      '<div class="stat link-card" data-go="findings"><div class="stat-label">确认发现</div><div class="stat-num">' + fmtNum(f.total ?? 0) + '</div><div class="stat-sub">严重 ' + (f.critical ?? 0) + " · 高危 " + (f.high ?? 0) + " · 中危 " + (f.medium ?? 0) + " · 低危 " + (f.low ?? 0) + "</div></div>" +
+      '<div class="stat link-card" data-go="assets"><div class="stat-label">资产与节点</div><div class="stat-num">' + fmtNum(ov.assets?.active ?? 0) + '</div><div class="stat-sub">隔离 ' + (ov.assets?.quarantined ?? 0) + " · 报告 " + (ov.reports ?? 0) + " · Agent " + (ov.agents ?? 0) + "</div></div>" +
+      '<div class="stat"><div class="stat-label">活跃交互</div><div class="stat-num">' + fmtNum(ov.trafficSessions ?? 0) + '</div><div class="stat-sub">流量 ' + fmtNum(ov.trafficCount ?? 0) + " 条 · 在线 " + (ov.onlineUsers ?? 0) + "</div></div>" +
+      '<div class="stat"><div class="stat-label">Token 月用量</div><div class="stat-num">' + fmtTok(Number((ov.tokens?.totalTokens ?? 0)) + Number((ov.tokens?.promptTokens ?? 0))) + '</div><div class="stat-sub">调用 ' + fmtNum(ov.tokens?.calls ?? 0) + " 次 · 节省 " + fmtTok(ov.tokens?.savedTokens ?? 0) + "</div></div>" +
+      "</div></div>" +
+      '<div class="card"><div class="card-head"><b>LLM Token 消耗</b><div class="toolbar">' +
+      tabBtn("全部", "all") + tabBtn("免费", "free") + tabBtn("收费", "paid") + tabBtn("对话活动", "activity") +
+      '<span class="dash-sep"></span>' + [7, 30, 90, 180, 365].map(dayBtn).join("") +
+      "</div></div><div class=\"card-body\">" +
+      '<div class="dash-chips">' + modelChips + "</div>" +
+      '<div class="dash-token-sum"><div><span class="dash-big">' + fmtTok(total) + '</span><div class="sub">' + fmtNum(tk.taskCount ?? 0) + " 个任务 · " + fmtNum(tk.calls ?? 0) + " 次调用</div></div>" +
+      '<div class="dash-legend"><span><i class="dot dot-primary"></i>输入</span><span><i class="dot dot-warn"></i>输出</span><span><i class="dot dot-muted"></i>缓存命中</span></div></div>' +
+      '<div class="dash-metrics">' + barRow("输入（命中）", input, "bar-input") + barRow("缓存命中", cacheRead, "bar-cache") + barRow("输出", output, "bar-output") + "</div>" +
+      '<div class="dash-cache">缓存命中率 <b>' + cacheRate + "%</b> · Harness 节省 <b>" + fmtTok(h.savedTokens ?? 0) + "</b> · BabelTele 压缩率 <b>" + (((bus.tokenSavingRatio ?? 0) * 100).toFixed(1)) + "%</b></div>" +
+      '<div class="dash-chart">' + bars + "</div>" +
+      "</div></div>" +
+      '<div class="split"><div class="card"><div class="card-head"><b>活动流</b><span class="sub">最近 ' + acts.length + ' 条</span></div><div class="card-body">' +
+      (acts.length
+        ? acts
+            .slice(0, 20)
+            .map(
+              (a) =>
+                '<div class="activity-item"><span class="mono">' + esc(fmtTime(a.createTime)) + "</span> " +
+                badge(a.kind, "tier") + " <b>" + esc(a.actor || "") + "</b> " + esc(a.message || "") + "</div>",
+            )
+            .join("")
+        : '<div class="empty">暂无活动</div>') +
+      "</div></div>" +
+      '<div class="card"><div class="card-head"><b>最近发现</b></div><div class="card-body">' +
+      (finds.length
+        ? finds
+            .map(
+              (x) =>
+                '<div class="activity-item"><span class="mono">#' + x.findingId + "</span> " + sevBadge(x.severity) + " <b>" + esc(x.title || "") + "</b> <span class=\"sub\">" + esc(fmtTime(x.createTime)) + "</span></div>",
+            )
+            .join("")
+        : '<div class="empty">暂无发现</div>') +
+      "</div></div></div>";
+
+    el.querySelectorAll("[data-go]").forEach((card) => {
+      const go = () => (location.hash = "#/" + card.dataset.go);
+      card.onclick = go;
+      card.onkeydown = (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); go(); } };
+    });
+  };
+  render();
+
+  el.onclick = async (ev) => {
+    const tabBtn = ev.target.closest("[data-dash-tab]");
+    if (tabBtn) { state.dashTokenTab = tabBtn.dataset.dashTab; render(); return; }
+    const dayBtn = ev.target.closest("[data-dash-days]");
+    if (dayBtn) {
+      state.dashDays = Number(dayBtn.dataset.dashDays);
+      try { data = await fetchData(); } catch {}
+      render();
+      return;
+    }
+    const chip = ev.target.closest("[data-dash-model]");
+    if (chip) { state.dashModel = chip.dataset.dashModel; render(); }
+  };
+
+  if (state.pageTimer) { clearInterval(state.pageTimer); state.pageTimer = null; }
+  state.pageTimer = setInterval(async () => {
+    if (state.page !== "dashboard") return;
+    const active = document.activeElement;
+    if (active && ["INPUT", "TEXTAREA", "SELECT"].includes(active.tagName)) return;
+    try { data = await fetchData(); render(); } catch {}
+  }, 5000);
 };
 
 // ---------------- 通用工作台辅助 ----------------

@@ -780,6 +780,178 @@ pub async fn dashboard_overview(
     json_ok(RuoYi::ok_data(overview))
 }
 
+/// GET /business/dashboard/summary?days=30 — 仪表盘聚合数据（总览 / Token 消耗 / 活动流 / 最近发现）。
+/// 对齐 Pojun 仪表盘：一次请求拿齐首屏数据，避免多接口瀑布；聚合在后端完成，前端只负责渲染。
+pub async fn dashboard_summary(
+    State(state): State<AppState>,
+    Extension(_user): Extension<CurrentUser>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResp {
+    let days = q
+        .get("days")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(30)
+        .clamp(1, 365);
+    let mut overview = state.db.dashboard_overview().map_err(db_err)?;
+    if let Some(obj) = overview.as_object_mut() {
+        obj.insert(
+            "trafficCount".into(),
+            json!(
+                state
+                    .db
+                    .query_i64("SELECT COUNT(*) FROM biz_traffic", &[])
+                    .unwrap_or(0)
+            ),
+        );
+        obj.insert(
+            "trafficSessions".into(),
+            json!(
+                state
+                    .db
+                    .query_i64("SELECT COUNT(DISTINCT session) FROM biz_traffic", &[])
+                    .unwrap_or(0)
+            ),
+        );
+        obj.insert("onlineUsers".into(), json!(state.tokens.list().len()));
+        obj.insert(
+            "babelteleBus".into(),
+            serde_json::to_value(state.bus.stats()).unwrap_or(Value::Null),
+        );
+    }
+
+    // Token 明细（按时间窗口过滤，后端聚合日 / 模型 / 总量）
+    // days 已 clamp 到 1..365，直接内联避免驱动把 i64 绑定到 INT4 参数导致的类型错误
+    let token_sql = format!(
+        "SELECT task_id AS taskId, model, agent, prompt_tokens AS promptTokens, completion_tokens AS completionTokens, total_tokens AS totalTokens, saved_tokens AS savedTokens, create_time AS createTime FROM biz_token_usage WHERE create_time >= to_char(NOW() - make_interval(days => {days}::int), 'YYYY-MM-DD HH24:MI:SS') ORDER BY create_time ASC"
+    );
+    let rows = state.db.query_json(&token_sql, &[]).map_err(db_err)?;
+    let mut by_day: HashMap<String, Value> = HashMap::new();
+    let mut by_day_model: HashMap<String, Value> = HashMap::new();
+    let mut by_model: HashMap<String, Value> = HashMap::new();
+    let mut input = 0i64;
+    let mut output = 0i64;
+    let mut saved = 0i64;
+    let mut tasks: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    for r in &rows {
+        let p = r["promptTokens"].as_i64().unwrap_or(0);
+        let c = r["completionTokens"].as_i64().unwrap_or(0);
+        let sv = r["savedTokens"].as_i64().unwrap_or(0);
+        input += p;
+        output += c;
+        saved += sv;
+        if let Some(t) = r["taskId"].as_i64() {
+            tasks.insert(t);
+        }
+        let day = r["createTime"]
+            .as_str()
+            .unwrap_or("")
+            .chars()
+            .take(10)
+            .collect::<String>();
+        let day_obj = by_day.entry(day.clone()).or_insert_with(
+            || json!({ "day": day, "input": 0, "output": 0, "total": 0, "calls": 0 }),
+        );
+        day_obj["input"] = json!(day_obj["input"].as_i64().unwrap_or(0) + p);
+        day_obj["output"] = json!(day_obj["output"].as_i64().unwrap_or(0) + c);
+        day_obj["total"] = json!(day_obj["total"].as_i64().unwrap_or(0) + p + c);
+        day_obj["calls"] = json!(day_obj["calls"].as_i64().unwrap_or(0) + 1);
+        let model = r["model"].as_str().unwrap_or("").trim().to_string();
+        let model = if model.is_empty() {
+            "未指定模型".into()
+        } else {
+            model
+        };
+        let m_obj = by_model.entry(model.clone()).or_insert_with(
+            || json!({ "model": model, "input": 0, "output": 0, "total": 0, "calls": 0 }),
+        );
+        m_obj["input"] = json!(m_obj["input"].as_i64().unwrap_or(0) + p);
+        m_obj["output"] = json!(m_obj["output"].as_i64().unwrap_or(0) + c);
+        m_obj["total"] = json!(m_obj["total"].as_i64().unwrap_or(0) + p + c);
+        m_obj["calls"] = json!(m_obj["calls"].as_i64().unwrap_or(0) + 1);
+        let dk = format!("{day}\u{0001}{model}");
+        let dm = by_day_model.entry(dk).or_insert_with(
+            || json!({ "day": day, "model": model, "input": 0, "output": 0, "total": 0 }),
+        );
+        dm["input"] = json!(dm["input"].as_i64().unwrap_or(0) + p);
+        dm["output"] = json!(dm["output"].as_i64().unwrap_or(0) + c);
+        dm["total"] = json!(dm["total"].as_i64().unwrap_or(0) + p + c);
+    }
+    let mut daily_models: Vec<Value> = by_day_model.into_values().collect();
+    daily_models.sort_by(|a, b| {
+        a["day"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(b["day"].as_str().unwrap_or(""))
+    });
+    // 定价表判定免费 / 收费（无定价按免费展示，与 Pojun 一致）
+    let prices = state
+        .db
+        .query_json("SELECT model, input_per_m AS inputPerM, output_per_m AS outputPerM FROM biz_model_price", &[])
+        .unwrap_or_default();
+    let mut models: Vec<Value> = by_model.into_values().collect();
+    for m in models.iter_mut() {
+        let name = m["model"].as_str().unwrap_or("");
+        let price = prices
+            .iter()
+            .find(|p| p["model"].as_str().unwrap_or("") == name);
+        let paid = price
+            .map(|p| {
+                p["inputPerM"].as_f64().unwrap_or(0.0) > 0.0
+                    || p["outputPerM"].as_f64().unwrap_or(0.0) > 0.0
+            })
+            .unwrap_or(false);
+        m["paid"] = json!(paid);
+    }
+    models.sort_by(|a, b| {
+        b["total"]
+            .as_i64()
+            .unwrap_or(0)
+            .cmp(&a["total"].as_i64().unwrap_or(0))
+    });
+    let mut daily: Vec<Value> = by_day.into_values().collect();
+    daily.sort_by(|a, b| {
+        a["day"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(b["day"].as_str().unwrap_or(""))
+    });
+
+    let activity = state
+        .db
+        .query_json(
+            "SELECT activity_id AS activityId, task_id AS taskId, kind, actor, message, create_time AS createTime FROM biz_activity ORDER BY activity_id DESC LIMIT 30",
+            &[],
+        )
+        .map_err(|e| { db_err(e) })?;
+    let findings = state
+        .db
+        .query_json(
+            "SELECT finding_id AS findingId, task_id AS taskId, title, severity, status, evidence_level AS evidenceLevel, create_time AS createTime FROM biz_finding ORDER BY finding_id DESC LIMIT 8",
+            &[],
+        )
+        .map_err(|e| { db_err(e) })?;
+
+    json_ok(RuoYi::ok_data(json!({
+        "overview": overview,
+        "token": {
+            "days": days,
+            "input": input,
+            "output": output,
+            "total": input + output,
+            "saved": saved,
+            "calls": rows.len(),
+            "taskCount": tasks.len(),
+            "cacheRead": 0,
+            "cacheHitRate": 0,
+            "daily": daily,
+            "dailyModels": daily_models,
+            "models": models
+        },
+        "activity": activity,
+        "findings": findings
+    })))
+}
+
 pub async fn token_usage(
     State(state): State<AppState>,
     Extension(_user): Extension<CurrentUser>,

@@ -676,6 +676,10 @@ pub fn build_router(state: AppState) -> Router {
             "/business/dashboard/overview",
             get(routes::platform::dashboard_overview),
         )
+        .route(
+            "/business/dashboard/summary",
+            get(routes::platform::dashboard_summary),
+        )
         .route("/business/token/usage", get(routes::platform::token_usage))
         .route("/business/token/daily", get(routes::platform::token_daily))
         .route(
