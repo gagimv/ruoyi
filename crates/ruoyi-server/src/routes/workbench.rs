@@ -247,7 +247,9 @@ pub async fn task_workbench(
         .db
         .query_one("SELECT conversation_id AS conversationId, title, pinned, agent_key AS agentKey, update_time AS updateTime FROM biz_conversation WHERE task_id = ? ORDER BY pinned DESC, conversation_id DESC LIMIT 1", &[json!(task_id)])
         .map_err(db_err)?;
-    let llm = task_llm_value(&state, task_id, extra["llmProfileId"].as_i64().unwrap_or(0));
+    let bound_pid = extra["llmProfileId"].as_i64().unwrap_or(0);
+    let (_cpid, chain_ids, chain_active) = task_llm_chain(&state, task_id);
+    let llm = task_llm_value(&state, task_id, bound_pid, &chain_ids, chain_active);
     let mut task_json = serde_json::to_value(&task).unwrap_or(json!({}));
     if let Some(obj) = task_json.as_object_mut() {
         obj.insert("llmProfileId".into(), extra["llmProfileId"].clone());
@@ -1151,7 +1153,40 @@ pub async fn task_constraint_delete(
 
 // ==================== 任务级 LLM 绑定 ====================
 
-fn task_llm_value(state: &AppState, task_id: i64, bound_id: i64) -> Value {
+/// 解析任务 LLM 配置链（biz_task.llm_profile_ids JSON 数组 + active_llm_profile_id）。
+/// 返回 (绑定通道, 有序配置链, 当前生效通道)；兼容旧的单值 llm_profile_id。
+pub(crate) fn task_llm_chain(state: &AppState, task_id: i64) -> (i64, Vec<i64>, i64) {
+    let row = state
+        .db
+        .query_one(
+            "SELECT llm_profile_id AS pid, llm_profile_ids AS ids, active_llm_profile_id AS active FROM biz_task WHERE task_id = ?",
+            &[json!(task_id)],
+        )
+        .ok()
+        .flatten();
+    let Some(row) = row else {
+        return (0, Vec::new(), 0);
+    };
+    let pid = row["pid"].as_i64().unwrap_or(0);
+    let raw = row["ids"].as_str().unwrap_or("");
+    let mut chain: Vec<i64> = serde_json::from_str::<Vec<i64>>(raw).unwrap_or_default();
+    if chain.is_empty() && pid > 0 {
+        chain.push(pid);
+    }
+    let mut active = row["active"].as_i64().unwrap_or(0);
+    if !chain.contains(&active) {
+        active = chain.first().copied().unwrap_or(0);
+    }
+    (pid, chain, active)
+}
+
+fn task_llm_value(
+    state: &AppState,
+    task_id: i64,
+    bound_id: i64,
+    chain_ids: &[i64],
+    active_id: i64,
+) -> Value {
     let profiles = state
         .db
         .query_json("SELECT profile_id AS profileId, profile_name AS profileName, model, role, base_url AS baseUrl, priority, status FROM biz_llm_profile ORDER BY priority DESC, is_default DESC, profile_id", &[])
@@ -1163,13 +1198,26 @@ fn task_llm_value(state: &AppState, task_id: i64, bound_id: i64) -> Value {
             json!({ "profileId": p["profileId"], "profileName": p["profileName"], "model": p["model"], "role": p["role"], "mock": mock, "priority": p["priority"], "status": p["status"] })
         })
         .collect();
-    let bound = if bound_id > 0 {
+    let effective_active = if active_id > 0 { active_id } else { bound_id };
+    let bound = if effective_active > 0 {
         safe.iter()
-            .find(|p| p["profileId"].as_i64() == Some(bound_id))
+            .find(|p| p["profileId"].as_i64() == Some(effective_active))
             .cloned()
     } else {
         None
     };
+    // 配置链解析结果（保持顺序；已删除的通道标记 missing，由前端提示）
+    let chain: Vec<Value> = chain_ids
+        .iter()
+        .map(|id| {
+            safe.iter()
+                .find(|p| p["profileId"].as_i64() == Some(*id))
+                .cloned()
+                .unwrap_or_else(|| {
+                    json!({ "profileId": id, "profileName": format!("配置 #{id}"), "model": "", "role": "", "mock": true, "status": "deleted", "missing": true })
+                })
+        })
+        .collect();
     let by_role = |role: &str| -> Option<Value> {
         safe.iter()
             .find(|p| p["role"].as_str() == Some(role) && p["status"] == "0")
@@ -1178,14 +1226,17 @@ fn task_llm_value(state: &AppState, task_id: i64, bound_id: i64) -> Value {
     };
     json!({
         "taskId": task_id,
-        "boundProfileId": bound_id,
+        "boundProfileId": effective_active,
         "bound": bound,
+        "profileIds": chain_ids,
+        "activeProfileId": effective_active,
+        "chain": chain,
         "resolution": {
             "planner": bound.clone().or_else(|| by_role("planner")),
             "worker": bound.clone().or_else(|| by_role("worker")),
             "mainagent": bound.clone().or_else(|| by_role("mainagent")),
             "judge": bound.clone().or_else(|| by_role("judge")),
-            "note": if bound.is_some() { "任务级绑定优先；未绑定角色的调用回退通用通道" } else { "未绑定任务级通道：按角色路由（role=planner/worker/mainagent/judge）后回退通用通道" }
+            "note": if bound.is_some() { "任务级 LLM 配置链优先；当前生效通道不可用时按链顺序故障转移" } else { "未绑定任务级通道：按角色路由（role=planner/worker/mainagent/judge）后回退通用通道" }
         },
         "profiles": safe
     })
@@ -1200,14 +1251,10 @@ pub async fn task_llm_get(
     if state.db.get_task(task_id).map_err(db_err)?.is_none() {
         return Err(ApiError::not_found("任务不存在"));
     }
-    let bound = state
-        .db
-        .query_i64(
-            "SELECT llm_profile_id FROM biz_task WHERE task_id = ?",
-            &[json!(task_id)],
-        )
-        .unwrap_or(0);
-    json_ok(RuoYi::ok_data(task_llm_value(&state, task_id, bound)))
+    let (pid, chain, active) = task_llm_chain(&state, task_id);
+    json_ok(RuoYi::ok_data(task_llm_value(
+        &state, task_id, pid, &chain, active,
+    )))
 }
 
 pub async fn task_llm_put(
@@ -1220,37 +1267,80 @@ pub async fn task_llm_put(
     if state.db.get_task(task_id).map_err(db_err)?.is_none() {
         return Err(ApiError::not_found("任务不存在"));
     }
-    let pid = body_i64(&body, "profileId");
-    if pid > 0 {
+    // 支持 profileIds（有序配置链）+ activeProfileId，兼容旧的单值 profileId
+    let mut raw_ids: Vec<i64> = Vec::new();
+    if let Some(arr) = body.get("profileIds").and_then(|v| v.as_array()) {
+        for v in arr {
+            let id = v
+                .as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                .unwrap_or(0);
+            if id > 0 && !raw_ids.contains(&id) {
+                raw_ids.push(id);
+            }
+        }
+    } else if body.get("profileIds").is_some() {
+        // 显式传入空数组 = 清空配置链
+    } else if let Some(pid) = body.get("profileId").and_then(|v| v.as_i64()) {
+        if pid > 0 {
+            raw_ids.push(pid);
+        }
+    } else if body.get("profileId").is_none() {
+        return Err(ApiError::bad_request(
+            "请提供 profileIds（配置链数组）或 profileId",
+        ));
+    }
+    for id in &raw_ids {
         let exists = state
             .db
             .query_i64(
                 "SELECT COUNT(*) FROM biz_llm_profile WHERE profile_id = ?",
-                &[json!(pid)],
+                &[json!(id)],
             )
             .unwrap_or(0);
         if exists == 0 {
-            return Err(ApiError::not_found("LLM 通道不存在"));
+            return Err(ApiError::not_found(format!("LLM 通道 #{id} 不存在")));
         }
     }
+    let mut active = body
+        .get("activeProfileId")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    if !raw_ids.contains(&active) {
+        active = raw_ids.first().copied().unwrap_or(0);
+    }
+    let chain_json = if raw_ids.is_empty() {
+        String::new()
+    } else {
+        serde_json::to_string(&raw_ids).unwrap_or_default()
+    };
     state
         .db
         .execute(
-            "UPDATE biz_task SET llm_profile_id = ? WHERE task_id = ?",
-            &[json!(pid), json!(task_id)],
+            "UPDATE biz_task SET llm_profile_id = ?::bigint, llm_profile_ids = ?::text, active_llm_profile_id = ?::bigint WHERE task_id = ?",
+            &[json!(active), json!(chain_json), json!(active), json!(task_id)],
         )
         .map_err(db_err)?;
+    let summary = if raw_ids.is_empty() {
+        "解除任务级 LLM 配置链（按角色/通道池路由）".to_string()
+    } else {
+        format!(
+            "任务级 LLM 配置链更新为 {} 项（当前生效 #{}）",
+            raw_ids.len(),
+            active
+        )
+    };
     record_activity(
         &state,
         task_id,
         "llm_binding",
         &user.user_name,
-        &format!("任务级 LLM 绑定更新为 #{}", pid),
-        json!({ "profileId": pid }),
+        &summary,
+        json!({ "profileIds": raw_ids, "activeProfileId": active }),
     );
     json_ok(RuoYi::ok_msg_data(
-        "任务级 LLM 绑定已保存",
-        task_llm_value(&state, task_id, pid),
+        "任务级 LLM 配置链已保存",
+        task_llm_value(&state, task_id, active, &raw_ids, active),
     ))
 }
 

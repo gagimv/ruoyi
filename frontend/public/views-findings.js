@@ -362,7 +362,7 @@ views.intercept = async (el) => {
     '<input id="ic-method" value="DELETE" placeholder="HTTP 方法（仅 http）" style="width:100px" />' +
     '<input id="ic-value" placeholder="命令文本 / URL / 资产主机" />' +
     '<button class="btn btn-primary" id="ic-check">检查</button></div><div id="ic-result" style="margin-top:12px"></div></div></div>' +
-    '<div class="card"><div class="card-head"><b>资产拦截（全局黑名单）</b><span class="hint">命中的域名 / IP / URL / 网段，不对其执行任何 HTTP 操作，也不允许资产入库；默认内置拦截政务（.gov/.gov.cn）与教育（.edu/.edu.cn）域名</span></div><div class="card-body">' +
+    '<div class="card" id="asset-intercept-section"><div class="card-head"><b>资产拦截（全局黑名单）</b><span class="hint">命中的域名 / IP / URL / 网段，不对其执行任何 HTTP 操作，也不允许资产入库；默认内置拦截政务（.gov/.gov.cn）与教育（.edu/.edu.cn）域名</span></div><div class="card-body">' +
     '<div class="form-grid" style="margin-bottom:8px"><select id="ai-type">' + RULE_TYPES.map(([v, l]) => '<option value="' + v + '">' + esc(l) + "</option>").join("") + '</select><input id="ai-pattern" placeholder="匹配内容，如 .gov.cn / example.com / 10.0.0.0/8"/><input id="ai-remark" placeholder="备注"/><button class="btn btn-primary btn-sm" id="ai-add">新建规则</button></div>' +
     dataTable(["ID", "类型", "匹配内容", "备注", "启用", "内置", "操作"], assetRules, (r) =>
       "<tr><td>#" + r.ruleId + "</td><td>" + esc(rtLabel(r.ruleType)) + '</td><td class="mono"><b>' + esc(r.pattern) + "</b></td><td>" + esc(r.remark || "") + "</td><td>" +

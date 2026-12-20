@@ -8,7 +8,7 @@
  *   openWorkbench: (id:any)=>Promise<void>, state: any,
  * }} deps
  */
-export function createTaskWizard({ humanUI, api, apiMultipart, esc, toast, navigate, openWorkbench }) {
+export function createTaskWizard({ humanUI, api, apiMultipart, esc, toast, navigate, openWorkbench, llmChain }) {
   const UPLOAD_MARKER = "【上传文件（绝对路径）】";
   function fmtBytes(n) {
     if (n >= 1 << 20) return (n / (1 << 20)).toFixed(1) + " MB";
@@ -41,7 +41,8 @@ export function createTaskWizard({ humanUI, api, apiMultipart, esc, toast, navig
       mode: "llm",
       category: "默认",
       babelTier: "BT-L2",
-      llmProfileId: 0,
+      llmProfileIds: [],
+      activeLlmProfileId: 0,
       timeoutMin: "",
       maxRounds: 0,
       tokenBudget: 0,
@@ -63,6 +64,7 @@ export function createTaskWizard({ humanUI, api, apiMultipart, esc, toast, navig
       f.babelTier = t.babelTier || f.babelTier;
       if (!f.name) f.name = `${t.templateName} · ${f.target.replace(/^https?:\/\//, "").slice(0, 24)}`;
       humanUI.rerender();
+      rebind();
     }
 
     const stepHtml = humanUI.steps(["选模板", "填目标", "确认创建"], f.step);
@@ -106,15 +108,11 @@ export function createTaskWizard({ humanUI, api, apiMultipart, esc, toast, navig
         "</div>" +
         humanUI.field("BabelTele 档位", '<select class="hu-input" id="w-tier">' +
           ["BT-L2", "BT-L1", "BT-L3"].map((x) => '<option value="' + x + '"' + (f.babelTier === x ? " selected" : "") + ">" + x + "</option>").join("") + "</select>") +
-        // LLM 配置链：对齐 Pojun 新建任务弹窗，按列表顺序故障转移；首项绑定为任务通道。
-        humanUI.field("LLM 配置链", '<select class="hu-input" id="w-llm-profile">' +
-          '<option value="0"' + (f.llmProfileId === 0 ? " selected" : "") + ">自动路由（按角色 / 通道池优先级）</option>" +
-          profiles.map((p) => '<option value="' + esc(p.profileId) + '"' + (f.llmProfileId === Number(p.profileId) ? " selected" : "") + ">" +
-            esc(p.profileName || ("通道 " + p.profileId)) + " · " + esc(p.model || "-") + (p.status === "0" || p.isDefault ? "（默认）" : "") + "</option>").join("") +
-          "</select>",
+        // LLM 配置链：对齐 Pojun 新建任务弹窗（多选有序链），按列表顺序故障转移；首项为当前配置。
+        humanUI.field("LLM 配置链", '<div id="w-llm-chain"></div>',
           profiles.length === 0
             ? "尚未配置通道：请先到「LLM 通道池」新增并激活，否则任务无法推进"
-            : "按通道池顺序故障转移；选择后本任务优先使用该通道",
+            : "按列表顺序故障转移，第一项为当前配置，仅在明确额度不足时切换下一项。",
           profiles.length === 0) +
         '<div class="hu-grid-2">' +
         humanUI.field("任务超时（分钟，0=不限）", '<input class="hu-input" id="w-timeout" type="number" min="0" value="' + esc(f.timeoutMin) + '" placeholder="留空 = 不限时"/>', "到点后优雅收尾并进入 timeout 终态") +
@@ -138,7 +136,9 @@ export function createTaskWizard({ humanUI, api, apiMultipart, esc, toast, navig
         '<div class="hu-hint">描述：' + esc(f.description || "(空)") + "</div>" +
         '<div class="hu-hint">验收目标：' + esc(f.goal || "(空)") + "</div>" +
         '<div class="hu-hint">分类：' + esc(f.category) + " · 档位：" + esc(f.babelTier) + "</div>" +
-        '<div class="hu-hint">LLM 通道：' + esc((profiles.find((p) => Number(p.profileId) === f.llmProfileId) || {}).profileName || "自动路由") +
+        '<div class="hu-hint">LLM 配置链：' + esc(f.llmProfileIds.length
+          ? f.llmProfileIds.map((id) => (profiles.find((p) => Number(p.profileId) === Number(id)) || {}).profileName || ("#" + id)).join(" → ")
+          : "跟随 Agent / 全局激活配置") +
           " · 超时：" + (Number(f.timeoutMin) > 0 ? esc(f.timeoutMin) + " 分钟" : "不限") +
           " · 最大轮次：" + (Number(f.maxRounds) > 0 ? esc(f.maxRounds) : "默认") + "</div>" +
         (f.seedFirstIntent ? '<div class="hu-hint">已开启「直接下发首个意图」，worker 创建后立即可开跑</div>' : "") +
@@ -157,7 +157,11 @@ export function createTaskWizard({ humanUI, api, apiMultipart, esc, toast, navig
       set("tokenBudget", "w-token-budget"); set("usdBudget", "w-usd-budget");
       set("minuteBudget", "w-minute-budget");
       const t = v("w-tier"); if (t) f.babelTier = t;
-      const p = v("w-llm-profile"); if (p !== undefined) f.llmProfileId = Number(p) || 0;
+      if (chainCtl) {
+        const cv = chainCtl.getValue();
+        f.llmProfileIds = cv.profileIds || [];
+        f.activeLlmProfileId = cv.activeProfileId || 0;
+      }
       const cb = document.getElementById("w-seed-first");
       if (cb) f.seedFirstIntent = !!cb.checked;
     }
@@ -196,12 +200,10 @@ export function createTaskWizard({ humanUI, api, apiMultipart, esc, toast, navig
     async function create() {
       sync();
       if (!f.name.trim() || !f.target.trim() || !f.goal.trim()) { toast("请填写任务名称、目标与验收目标", "err"); return; }
-      if (profiles.length > 0 && f.llmProfileId === 0) {
-        toast("请选择一个 LLM 通道（或先到「LLM 通道池」配置通道）", "err");
-        return;
-      }
       const advanced = {
-        llmProfileId: f.llmProfileId,
+        llmProfileIds: f.llmProfileIds,
+        activeLlmProfileId: f.activeLlmProfileId || (f.llmProfileIds[0] || 0),
+        llmProfileId: f.activeLlmProfileId || (f.llmProfileIds[0] || 0),
         timeoutSeconds: Math.max(0, Math.floor(Number(f.timeoutMin) || 0)) * 60,
         maxRounds: Math.max(0, Math.floor(Number(f.maxRounds) || 0)),
         tokenBudget: Math.max(0, Math.floor(Number(f.tokenBudget) || 0)),
@@ -269,8 +271,31 @@ export function createTaskWizard({ humanUI, api, apiMultipart, esc, toast, navig
       dirty: () => !!(f.name || f.target !== "http://127.0.0.1:8080" || f.goal || f.description),
     });
 
+    let chainCtl = null;
+    function mountChain() {
+      const host = document.getElementById("w-llm-chain");
+      if (!host || !llmChain) return;
+      chainCtl = llmChain.mount(host, {
+        profiles: profiles.map((p) => ({
+          profileId: p.profileId,
+          profileName: p.profileName || ("通道 " + p.profileId),
+          model: p.model || "",
+          isDefault: !!p.isDefault,
+          status: p.status,
+        })),
+        value: f.llmProfileIds,
+        activeId: f.activeLlmProfileId,
+        inputId: "w-llm-chain-input",
+        onChange: (ids, active) => {
+          f.llmProfileIds = ids;
+          f.activeLlmProfileId = active;
+        },
+      });
+    }
+
     function rebind() {
       setTimeout(() => {
+        mountChain();
         document.querySelectorAll("#hu-sheet-body [data-tpl]").forEach((el) => {
           el.onclick = () => {
             const t = templates.find((x) => String(x.templateId) === el.dataset.tpl);

@@ -122,7 +122,7 @@ impl AppState {
             }
         }
         Self {
-            db,
+            db: db.clone(),
             config: Arc::new(config),
             captcha: Arc::new(CaptchaStore::default()),
             tokens,
@@ -140,7 +140,30 @@ impl AppState {
             telemetry: Arc::new(crate::telemetry::Metrics::new(otel_endpoint)),
             rate_limit: Arc::new(Mutex::new(HashMap::new())),
             inflight: Arc::new(Mutex::new(HashMap::new())),
-            logs: Arc::new(LogRing::default()),
+            logs: {
+                let ring = Arc::new(LogRing::default());
+                // 启动恢复：把最近 100 条持久化日志塞回环形缓冲（重启后日志页仍有历史上下文）
+                if let Ok(mut rows) = db.query_json(
+                    "SELECT log_id AS id, level, target, message, create_time AS ct FROM biz_app_log ORDER BY log_id DESC LIMIT 100",
+                    &[],
+                ) {
+                    rows.reverse();
+                    let restored: Vec<(i64, String, String, String, String)> = rows
+                        .iter()
+                        .map(|r| {
+                            (
+                                r["id"].as_i64().unwrap_or(0),
+                                r["level"].as_str().unwrap_or("info").to_string(),
+                                r["target"].as_str().unwrap_or("").to_string(),
+                                r["message"].as_str().unwrap_or("").to_string(),
+                                r["ct"].as_str().unwrap_or("").to_string(),
+                            )
+                        })
+                        .collect();
+                    ring.restore(&restored);
+                }
+                ring
+            },
             mcp_health_started: Arc::new(AtomicBool::new(false)),
             hostenv_cache: Arc::new(Mutex::new(None)),
             tunnels: Arc::new(Mutex::new(HashMap::new())),
@@ -168,7 +191,9 @@ pub struct Counters {
     pub task_runs: AtomicU64,
 }
 
-/// 实时日志环形缓冲（最多 500 条）。
+/// 实时日志环形缓冲（最多 3000 条，对齐 Pojun logSink）：
+/// 保留最近日志供 SSE 回放与 `/business/logs/recent`，并通过 `pending` 队列异步落库
+/// 到 `biz_app_log`；重启时从库中恢复最近 100 条作为历史上下文。
 #[derive(Default)]
 pub struct LogRing {
     inner: Mutex<std::collections::VecDeque<serde_json::Value>>,
@@ -177,19 +202,46 @@ pub struct LogRing {
 }
 
 impl LogRing {
-    pub fn push(&self, level: &str, target: &str, message: &str) {
-        let seq = self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-        let entry = serde_json::json!({
+    pub const CAP: usize = 3000;
+
+    fn build_entry(
+        seq: u64,
+        level: &str,
+        target: &str,
+        message: &str,
+        db_id: i64,
+    ) -> serde_json::Value {
+        let now = ruoyi_core::time::now_string();
+        // tag 优先取 target（task:1 → task-1），target 为空时尝试消息前缀 [tag]
+        let tag = if target.trim().is_empty() {
+            message
+                .strip_prefix('[')
+                .and_then(|r| r.split_once(']'))
+                .map(|(t, _)| t.trim().to_string())
+                .unwrap_or_default()
+        } else {
+            target.trim().replace(':', "-")
+        };
+        serde_json::json!({
             "seq": seq,
+            "dbId": db_id,
             "level": level,
             "target": target,
+            "tag": tag,
             "message": message,
-            "time": ruoyi_core::time::now_string(),
-        });
+            "text": message,
+            "time": now,
+            "ts": now,
+        })
+    }
+
+    pub fn push(&self, level: &str, target: &str, message: &str) {
+        let seq = self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let entry = Self::build_entry(seq, level, target, message, 0);
         {
             let mut q = self.inner.lock();
             q.push_back(entry.clone());
-            while q.len() > 500 {
+            while q.len() > Self::CAP {
                 q.pop_front();
             }
         }
@@ -199,6 +251,31 @@ impl LogRing {
             p.pop_front();
         }
     }
+
+    /// 启动时从 `biz_app_log` 恢复最近日志（rows 为按时间升序的 (log_id, level, target, message, create_time)）。
+    pub fn restore(&self, rows: &[(i64, String, String, String, String)]) {
+        let mut q = self.inner.lock();
+        for (log_id, level, target, message, _ctime) in rows {
+            let seq = self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            let entry = Self::build_entry(seq, level, target, message, *log_id);
+            q.push_back(entry);
+        }
+        while q.len() > Self::CAP {
+            q.pop_front();
+        }
+    }
+
+    /// 回填落库后的 db_id（供历史分页游标使用）。
+    pub fn set_db_id(&self, seq: u64, db_id: i64) {
+        let mut q = self.inner.lock();
+        for v in q.iter_mut().rev() {
+            if v["seq"].as_u64() == Some(seq) {
+                v["dbId"] = serde_json::json!(db_id);
+                break;
+            }
+        }
+    }
+
     /// 取出最多 `max` 条尚未落库的日志（供调度循环批量持久化）。
     pub fn drain_pending(&self, max: usize) -> Vec<serde_json::Value> {
         let mut p = self.pending.lock();

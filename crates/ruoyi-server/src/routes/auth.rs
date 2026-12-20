@@ -503,6 +503,24 @@ fn log_login(state: &AppState, username: &str, status: &str, msg: &str) {
     let _ = state
         .db
         .insert_login_info(username, &random_ip(), &browser, &os, status, msg);
+    if status == "0" {
+        state.logs.push(
+            "info",
+            "auth",
+            &format!(
+                "用户 {username} 登录成功{}",
+                if msg.is_empty() {
+                    String::new()
+                } else {
+                    format!("（{msg}）")
+                }
+            ),
+        );
+    } else {
+        state
+            .logs
+            .push("warn", "auth", &format!("用户 {username} 登录失败：{msg}"));
+    }
 }
 
 fn fail_login(state: &AppState, username: &str, ip: &str, msg: &str) -> ApiError {

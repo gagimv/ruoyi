@@ -1106,6 +1106,70 @@ pub async fn logs_recent(
     ))
 }
 
+/// GET /business/logs/history?before=<dbId>&limit=200
+/// 从 `biz_app_log` 读取更早的持久化日志（按时间升序返回，`hasMore` 表示还有更早的行）。
+pub async fn logs_history(
+    State(state): State<AppState>,
+    Extension(user): Extension<CurrentUser>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResp {
+    require(&user, "business:task:query")?;
+    let before = q
+        .get("before")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+    let limit = q
+        .get("limit")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(200)
+        .clamp(1, 500);
+    let rows = if before > 0 {
+        state.db.query_json(
+            "SELECT log_id AS dbId, seq, level, target, message, create_time AS ct FROM biz_app_log WHERE log_id < ? ORDER BY log_id DESC LIMIT ?",
+            &[json!(before), json!(limit + 1)],
+        )
+    } else {
+        state.db.query_json(
+            "SELECT log_id AS dbId, seq, level, target, message, create_time AS ct FROM biz_app_log ORDER BY log_id DESC LIMIT ?",
+            &[json!(limit + 1)],
+        )
+    }
+    .map_err(db_err)?;
+    let has_more = rows.len() as i64 > limit;
+    let mut items: Vec<Value> = rows.into_iter().take(limit as usize).collect();
+    items.reverse();
+    let items: Vec<Value> = items
+        .into_iter()
+        .map(|r| {
+            let target = r["target"].as_str().unwrap_or("").to_string();
+            let msg = r["message"].as_str().unwrap_or("").to_string();
+            let tag = if target.trim().is_empty() {
+                msg.strip_prefix('[')
+                    .and_then(|x| x.split_once(']'))
+                    .map(|(t, _)| t.trim().to_string())
+                    .unwrap_or_default()
+            } else {
+                target.trim().replace(':', "-")
+            };
+            let ct = r["ct"].as_str().unwrap_or("").to_string();
+            json!({
+                "dbId": r["dbId"],
+                "seq": 0,
+                "level": r["level"],
+                "target": target,
+                "tag": tag,
+                "message": msg,
+                "text": msg,
+                "time": ct,
+                "ts": ct
+            })
+        })
+        .collect();
+    json_ok(RuoYi::ok_data(
+        json!({ "items": items, "hasMore": has_more }),
+    ))
+}
+
 /// GET /business/diagnostics/export — 一键导出诊断包 zip（配置脱敏，不含密钥）
 pub async fn diagnostics_export(
     State(state): State<AppState>,

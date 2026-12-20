@@ -181,19 +181,54 @@ pub(crate) fn apply_task_advanced_options(
     body: &Value,
     task: &Task,
 ) -> Result<(), ApiError> {
-    // `llmProfileId` 优先；兼容 Pojun 的 `llmProfileIds` 链，取其首项作为任务绑定通道。
-    let mut llm_profile_id = body
+    // LLM 配置链（对齐 Pojun `llm_profile_ids` 有序数组）：首项为初始生效配置，
+    // 后续项仅在当前配置明确额度不足时按顺序故障转移；兼容旧的单值 `llmProfileId`。
+    let mut raw_chain: Vec<i64> = Vec::new();
+    if let Some(arr) = body.get("llmProfileIds").and_then(|v| v.as_array()) {
+        for v in arr {
+            let id = v
+                .as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                .unwrap_or(0);
+            if id > 0 && !raw_chain.contains(&id) {
+                raw_chain.push(id);
+            }
+        }
+    }
+    let single = body
         .get("llmProfileId")
         .and_then(|v| v.as_i64())
         .unwrap_or(0);
-    if llm_profile_id <= 0 {
-        llm_profile_id = body
-            .get("llmProfileIds")
-            .and_then(|v| v.as_array())
-            .and_then(|a| a.first())
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
+    if raw_chain.is_empty() && single > 0 {
+        raw_chain.push(single);
     }
+    // 校验通道存在：已删除/不存在的 ID 忽略，避免任务因脏配置无法创建
+    let mut chain: Vec<i64> = Vec::new();
+    for id in &raw_chain {
+        let exists = state
+            .db
+            .query_i64(
+                "SELECT COUNT(*) FROM biz_llm_profile WHERE profile_id = ?",
+                &[json!(id)],
+            )
+            .unwrap_or(0);
+        if exists > 0 {
+            chain.push(*id);
+        }
+    }
+    let mut active = body
+        .get("activeLlmProfileId")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    if !chain.contains(&active) {
+        active = chain.first().copied().unwrap_or(0);
+    }
+    let llm_profile_id = active;
+    let chain_json = if chain.is_empty() {
+        String::new()
+    } else {
+        serde_json::to_string(&chain).unwrap_or_default()
+    };
     let timeout_seconds = body
         .get("timeoutSeconds")
         .and_then(|v| v.as_i64())
@@ -223,12 +258,14 @@ pub(crate) fn apply_task_advanced_options(
     state
         .db
         .execute(
-            "UPDATE biz_task SET llm_profile_id = ?::bigint, timeout_seconds = ?::bigint, \
+            "UPDATE biz_task SET llm_profile_id = ?::bigint, llm_profile_ids = ?::text, active_llm_profile_id = ?::bigint, timeout_seconds = ?::bigint, \
              max_rounds = CASE WHEN ?::bigint > 0 THEN ?::bigint ELSE max_rounds END, \
              token_budget = ?::bigint, usd_budget = ?::double precision, minute_budget = ?::bigint \
              WHERE task_id = ?::bigint",
             &[
                 json!(llm_profile_id),
+                json!(chain_json),
+                json!(active),
                 json!(timeout_seconds),
                 json!(max_rounds),
                 json!(max_rounds),

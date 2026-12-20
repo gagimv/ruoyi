@@ -6,6 +6,7 @@ import { esc, fmtTime, fmtSizeBytes, mdLite } from "./ui-utils.js";
 import { createHumanUI } from "./human-ui.js";
 import { registerLlmViews } from "./llm-workbench.js";
 import { createTaskWizard } from "./task-wizard.js";
+import { createLlmChain } from "./llm-chain.js";
 import { registerAgentViews } from "./agent-workbench.js";
 import { enhanceSettings } from "./settings-enhancer.js";
 import { enhanceAssets } from "./assets-enhancer.js";
@@ -27,6 +28,8 @@ import { CHAT_SEND_MODE_OPTIONS, chatSendModeHint, getChatSendMode, setChatSendM
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+// LLM 配置链多选控件（任务向导与任务工作台设置共用）
+const llmChain = createLlmChain({ esc });
 
 /** @type {any} */
 let openArtifactPreviewModal = null;
@@ -513,47 +516,61 @@ async function enterApp() {
 
 // ---------------- 导航与外壳 ----------------
 const NAV = [
-  { group: "工作台", items: [{ key: "dashboard", title: "仪表盘", icon: "◈" }, { key: "workbench", title: "任务工作台", icon: "▣", perm: "business:task:query" }] },
   {
-    group: "业务管理",
+    group: "功能",
     items: [
-      { key: "tasks", title: "任务管理", icon: "⚑", perm: "business:task:list" },
-      { key: "findings", title: "问题管理", icon: "◉", perm: "business:finding:list" },
-      { key: "assets", title: "资产管理", icon: "▤", perm: "business:asset:list" },
-      { key: "scopes", title: "范围管理", icon: "◎", perm: "business:scope:list" },
-      { key: "intercept", title: "拦截规则", icon: "⛨", perm: "business:intercept:list" },
-      { key: "reports", title: "报告管理", icon: "▦", perm: "business:report:list" },
-      { key: "agents", title: "智能体", icon: "✦", perm: "business:agent:list" },
-      { key: "harness", title: "Harness 图谱", icon: "⌘", perm: "business:harness:query" },
-      { key: "babel", title: "BabelTele 通信", icon: "⇄", perm: "business:babel:list" },
+      { key: "dashboard", title: "仪表盘", icon: "▦" },
+      { key: "chat", title: "对话", icon: "▢", perm: "business:task:query" },
+      { key: "tasks", title: "任务", icon: "◎", perm: "business:task:list" },
+      { key: "findings", title: "发现", icon: "◉", perm: "business:finding:list" },
+      { key: "traffic", title: "流量", icon: "≋", perm: "business:task:query" },
+      { key: "commands", title: "工具执行", icon: "≡", perm: "business:task:query" },
+      { key: "llmrecords", title: "LLM 录制", icon: "◫", perm: "business:task:query" },
+      { key: "assets", title: "资产", icon: "▤", perm: "business:asset:list" },
+      { key: "sync", title: "资产同步", icon: "⇅", perm: "business:task:query" },
+      { key: "workspace", title: "工作空间", icon: "▢", perm: "business:task:query" },
     ],
   },
   {
-    group: "扩展能力",
+    group: "系统",
     items: [
-      { key: "chat", title: "主智能体对话", icon: "✉", perm: "business:task:query" },
+      { key: "llm", title: "LLM", icon: "⚡", perm: "business:task:query" },
+      { key: "agents", title: "Agent", icon: "✦", perm: "business:agent:list" },
+      { key: "mcp", title: "MCP", icon: "◈", perm: "business:agent:list" },
+      { key: "skills", title: "Skill", icon: "✦", perm: "business:agent:list" },
+      { key: "toolmgr", title: "工具", icon: "⚙", perm: "business:task:query" },
+      { key: "notify", title: "通知推送", icon: "✉", perm: "business:task:query" },
+      { key: "vulnintel", title: "漏洞情报", icon: "◈", perm: "business:task:query" },
+      { key: "knowledge", title: "知识库", icon: "▤", perm: "business:task:query" },
+      { key: "help", title: "帮助", icon: "？", perm: "business:task:query" },
+      { key: "proxy", title: "代理池", icon: "◍", perm: "business:task:query" },
+      { key: "clash", title: "Clash 节点管理", icon: "☍", perm: "business:task:query" },
+      { key: "ssh", title: "SSH 跳板", icon: "⇥", perm: "business:task:query" },
+      { key: "tools", title: "宿主环境", icon: "⚒", perm: "business:task:query" },
+      { key: "c2", title: "监听器 / C2", icon: "◉", perm: "business:task:query" },
+      { key: "payload", title: "载荷实验室", icon: "⚗", perm: "business:task:query" },
+      { key: "webshells", title: "WebShell 台账", icon: "⌗", perm: "business:task:query" },
+      { key: "intercept", title: "拦截规则", icon: "⛨", perm: "business:intercept:list" },
+      { key: "asset-intercept", title: "资产拦截", icon: "⛨", perm: "business:intercept:list" },
+      { key: "approvals", title: "拦截审批", icon: "✓", perm: "business:intercept:list" },
+      { key: "logs", title: "日志", icon: "≋", perm: "business:task:query" },
+      { key: "settings", title: "系统配置", icon: "⚙", perm: "business:task:query" },
+    ],
+  },
+  {
+    group: "扩展功能",
+    items: [
+      { key: "workbench", title: "任务工作台", icon: "▣", perm: "business:task:query" },
+      { key: "scopes", title: "范围管理", icon: "◎", perm: "business:scope:list" },
+      { key: "reports", title: "报告管理", icon: "▦", perm: "business:report:list" },
+      { key: "harness", title: "Harness 图谱", icon: "⌘", perm: "business:harness:query" },
+      { key: "babel", title: "BabelTele 通信", icon: "⇄", perm: "business:babel:list" },
       { key: "engine", title: "引擎与活动", icon: "◐", perm: "business:task:query" },
-      { key: "traffic", title: "流量与回放", icon: "⇄", perm: "business:task:query" },
-      { key: "approvals", title: "审批队列", icon: "✓", perm: "business:intercept:list" },
       { key: "credentials", title: "凭据与约束", icon: "⚿", perm: "business:task:query" },
       { key: "templates", title: "任务模板", icon: "▤", perm: "business:task:list" },
-      { key: "skills", title: "技能与 MCP", icon: "✦", perm: "business:agent:list" },
-      { key: "llm", title: "LLM 通道池", icon: "⚡", perm: "business:task:query" },
-      { key: "intel", title: "知识库", icon: "◈", perm: "business:task:query" },
       { key: "eval", title: "评测自检", icon: "✔", perm: "business:task:query" },
       { key: "lateral", title: "资源调度", icon: "⇥", perm: "business:task:query" },
-      { key: "proxy", title: "代理池与出口", icon: "◍", perm: "business:task:query" },
-      { key: "redteam", title: "连接管理", icon: "☍", perm: "business:task:query" },
       { key: "ops", title: "证书 / 宿主 / 更新", icon: "⛭", perm: "business:task:query" },
-      { key: "commands", title: "命令审计", icon: "≡", perm: "business:task:query" },
-      { key: "logs", title: "实时日志", icon: "≋", perm: "business:task:query" },
-      { key: "workspace", title: "工作空间", icon: "▤", perm: "business:task:query" },
-      { key: "webshells", title: "会话台账", icon: "⌗", perm: "business:task:query" },
-      { key: "tools", title: "宿主环境", icon: "⚒", perm: "business:task:query" },
-      { key: "toolmgr", title: "工具管理", icon: "⚙", perm: "business:task:query" },
-      { key: "sync", title: "数据同步", icon: "⇅", perm: "business:task:query" },
-      { key: "settings", title: "系统设置", icon: "⚙", perm: "business:task:query" },
-      { key: "help", title: "帮助", icon: "？", perm: "business:task:query" },
     ],
   },
   {
@@ -590,21 +607,21 @@ function renderShell() {
   const displayName = state.user.nickName || state.user.userName;
   $("#app").innerHTML =
     '<div class="layout' + (state.sidebarCollapsed ? " collapsed" : "") + '">' +
-    '<aside class="sidebar"><div class="brand"><img class="brand-logo-img" src="/ruoyi.png" alt="若依"/><div class="brand-text"><div class="brand-name">若依 后台管理</div><div class="brand-sub">RuoYi Admin System</div></div>' +
+    '<aside class="sidebar"><div class="brand"><img class="brand-logo-img" src="/ruoyi.png" alt="若依"/><div class="brand-text"><div class="brand-name">若依</div></div>' +
     '<button class="icon-btn sidebar-collapse" id="btn-collapse" title="折叠侧边栏" aria-label="折叠或展开侧边栏" aria-expanded="true">☰</button></div>' +
     '<nav class="nav" aria-label="主导航">' + groupsHtml + "</nav>" +
-    '<div class="sidebar-foot">Workers 前端 · Actions 后端<br/>Cloudflare Tunnel · PostgreSQL</div></aside>' +
-    '<div class="main"><header class="topbar"><div class="topbar-left"><span class="crumb" id="crumb">仪表盘</span></div>' +
-    '<div class="topbar-search"><span class="search-ico">⌕</span><input id="global-search" placeholder="搜索任务 / 问题 / 资源 / 会话…（Ctrl+K）" aria-label="全局搜索" autocomplete="off"/></div>' +
-    '<div class="topbar-right">' +
-    '<button class="icon-btn" id="btn-update" title="检查更新" aria-label="检查更新" style="display:none">↻<span class="dot"></span></button>' +
-    '<button class="icon-btn" id="btn-theme" title="切换主题" aria-label="切换明暗主题">' + (state.theme === "dark" ? "☀" : "☾") + "</button>" +
-    '<select id="lang-select" class="lang-select" title="界面语言">' + LOCALES.map((l) => '<option value="' + l + '"' + (state.lang === l ? " selected" : "") + ">" + l + "</option>").join("") + "</select>" +
-    '<div class="user-menu-wrap"><button class="user-chip" id="btn-user" aria-haspopup="menu" aria-expanded="false">' + esc(displayName) + ' <em>' + esc((state.roles || []).join(",")) + "</em> ▾</button>" +
+    '<div class="side-user-wrap"><button class="side-user" id="btn-user" aria-haspopup="menu" aria-expanded="false"><span class="side-avatar">' + esc(String(displayName || "R").slice(0, 1).toUpperCase()) + '</span><span class="side-uname">' + esc(displayName) + '</span><span class="side-more">⋮</span></button>' +
     '<div class="user-menu" id="user-menu" role="menu" style="display:none">' +
     '<div class="user-menu-head"><b>' + esc(displayName) + "</b><span>" + esc(state.user.userName) + "</span></div>" +
     '<button data-act="profile">个人资料</button><button data-act="pwd">修改密码</button><button data-act="mfa">MFA 与恢复码</button><button data-act="revoke">吊销登录会话</button>' +
-    '<button id="btn-logout" data-act="logout" class="danger">退出登录</button></div></div>' +
+    '<button id="btn-logout" data-act="logout" class="danger">退出登录</button></div></div></aside>' +
+    '<div class="main"><header class="topbar"><div class="topbar-left"><span class="crumb" id="crumb">仪表盘</span></div>' +
+    '<div class="topbar-search"><span class="search-ico">⌕</span><input id="global-search" placeholder="搜索任务 / 问题 / 资源 / 会话…（Ctrl+K）" aria-label="全局搜索" autocomplete="off"/></div>' +
+    '<div class="topbar-right">' +
+    '<span class="ver-tag">版本 · dev</span>' +
+    '<button class="icon-btn" id="btn-update" title="检查更新" aria-label="检查更新" style="display:none">↻<span class="dot"></span></button>' +
+    '<select id="lang-select" class="lang-select" title="界面语言">' + LOCALES.map((l) => '<option value="' + l + '"' + (state.lang === l ? " selected" : "") + ">" + l + "</option>").join("") + "</select>" +
+    '<button class="icon-btn" id="btn-theme" title="切换主题" aria-label="切换明暗主题">' + (state.theme === "dark" ? "☀" : "☾") + "</button>" +
     "</div></header>" +
     '<main class="content" id="content" role="main" tabindex="-1"></main></div></div>';
   const langSel = $("#lang-select");
@@ -1960,9 +1977,9 @@ views.workbench = async (el, params = {}) => {
       '<div class="form-row"><input id="pp-allowed" placeholder="allowedHosts（JSON 数组或逗号分隔）" value="' + esc(JSON.stringify(pp.allowedHosts || [])) + '"/><input id="pp-denied" placeholder="deniedHosts（JSON 数组）" value="' + esc(JSON.stringify(pp.deniedHosts || [])) + '"/></div>' +
       '<div class="form-row"><input id="pp-rps" placeholder="rps 限速" value="' + (pp.rps ?? 0) + '"/><input id="pp-conc" placeholder="maxConcurrent" value="' + (pp.maxConcurrent ?? 2) + '"/><input id="pp-ws" placeholder="windowStart" value="' + esc(pp.windowStart || "") + '"/><input id="pp-we" placeholder="windowEnd" value="' + esc(pp.windowEnd || "") + '"/><label><input type="checkbox" id="pp-dry"' + (pp.dryRun ? " checked" : "") + '/> dryRun</label></div>' +
       '<button class="btn btn-primary btn-sm" id="pp-save">保存 Program Profile</button></div></div></div>' +
-      '<div class="card"><div class="card-head"><b>任务级 LLM 绑定</b></div><div class="card-body">' +
-      '<div class="form-stack"><select id="wb-llm">' + '<option value="0">不绑定（按角色路由）</option>' + profiles.map((p) => '<option value="' + p.profileId + '"' + (llm.boundProfileId === p.profileId ? " selected" : "") + ">#" + p.profileId + " " + esc(p.profileName) + " (" + esc(p.model) + (p.role ? " / " + esc(p.role) : "") + (p.mock ? " / 未配置" : "") + ")</option>").join("") + '</select>' +
-      '<button class="btn btn-primary btn-sm" id="wb-llm-save">保存绑定</button>' +
+      '<div class="card"><div class="card-head"><b>任务级 LLM 配置链</b><span class="hint">多选并排序；按列表顺序故障转移，第一项为当前配置，仅在明确额度不足时切换下一项</span></div><div class="card-body">' +
+      '<div class="form-stack"><div id="wb-llm-chain"></div>' +
+      '<div class="ops"><button class="btn btn-primary btn-sm" id="wb-llm-save">保存配置链</button><button class="btn btn-sm" id="wb-to-llm-2">前往 LLM 通道池</button></div>' +
       '<pre class="code">' + esc(JSON.stringify(llm.resolution || {}, null, 2)) + "</pre></div></div></div></div>" +
       '<div class="card"><div class="card-head"><b>任务元数据</b></div><div class="card-body"><div class="form-row"><input id="wb-meta-cat" placeholder="分类" value="' + esc(d.task.category || "") + '"/><input id="wb-meta-tags" placeholder="标签（逗号分隔）" value="' + esc(d.task.tags || "") + '"/><input id="wb-meta-remark" placeholder="备注" value="' + esc(d.task.remark || "") + '"/><button class="btn btn-sm btn-primary" id="wb-meta-save">保存</button></div></div></div>' +
       '<div class="card"><div class="card-head"><b>任务级 LLM 绑定</b></div><div class="card-body"><button class="btn btn-sm" id="wb-to-llm">前往 LLM 通道池</button></div></div>';
@@ -1994,10 +2011,21 @@ views.workbench = async (el, params = {}) => {
         reload();
       } catch (e) { toast(e.message, "err"); }
     };
+    let wbChainCtl = null;
+    const wbChainHost = $("#wb-llm-chain");
+    if (wbChainHost && typeof llmChain !== "undefined" && llmChain) {
+      wbChainCtl = llmChain.mount(wbChainHost, {
+        profiles: profiles.map((p) => ({ profileId: p.profileId, profileName: p.profileName, model: p.model, isDefault: !!p.isDefault, status: p.status, missing: !!p.missing })),
+        value: Array.isArray(llm.profileIds) && llm.profileIds.length ? llm.profileIds : (llm.boundProfileId ? [llm.boundProfileId] : []),
+        activeId: llm.activeProfileId || llm.boundProfileId || 0,
+        inputId: "wb-llm-chain-input",
+      });
+    }
     $("#wb-llm-save").onclick = async () => {
       try {
-        await api("/business/task/" + tid + "/llm", { method: "PUT", body: { profileId: Number($("#wb-llm").value) } });
-        toast("LLM 绑定已保存");
+        const cv = wbChainCtl ? wbChainCtl.getValue() : { profileIds: [], activeProfileId: 0 };
+        await api("/business/task/" + tid + "/llm", { method: "PUT", body: { profileIds: cv.profileIds, activeProfileId: cv.activeProfileId } });
+        toast("LLM 配置链已保存");
         reload();
       } catch (e) { toast(e.message, "err"); }
     };
@@ -2008,7 +2036,7 @@ views.workbench = async (el, params = {}) => {
         reload();
       } catch (e) { toast(e.message, "err"); }
     };
-    const toLlm = $("#wb-to-llm");
+    const toLlm = $("#wb-to-llm") || $("#wb-to-llm-2");
     if (toLlm) toLlm.onclick = () => (location.hash = "#/llm");
   };
 
@@ -2266,62 +2294,244 @@ views.commands = async (el) => {
 };
 
 views.logs = async (el) => {
-  const first = await api("/business/logs/recent?since=0&limit=200");
-  let seq = first.data.lastSeq || 0;
-  el.innerHTML =
-    '<div class="card"><div class="card-head"><b>实时日志（SSE 流式）</b><span class="toolbar"><select id="lg-mode"><option value="logs">服务日志 SSE</option><option value="activity">任务活动 SSE</option></select> <input id="lg-task" value="1" style="width:80px" placeholder="任务 ID"/> <button class="btn btn-sm btn-primary" id="lg-conn">连接</button> <button class="btn btn-sm" id="lg-pause">暂停</button> <button class="btn btn-sm" id="lg-clear">清屏</button></span></div><div class="card-body"><pre class="code" id="lg-box" style="max-height:70vh;overflow:auto">' +
-    esc((first.data.logs || []).map((l) => (l.time || l.createTime || "") + " [" + (l.level || "info") + "] " + (l.message || "")).join("\n")) + "</pre></div></div>";
-  let paused = false;
-  const append = (line) => {
-    if (paused) return;
-    const box = $("#lg-box");
-    if (!box) return;
-    box.textContent += (box.textContent ? "\n" : "") + line;
-    box.scrollTop = box.scrollHeight;
+  // 系统日志（对齐 Pojun /system/logs）：后端实时日志流 + 过滤/级别/暂停/清空/加载更早日志；
+  // 额外保留「任务活动」SSE 视图（原 ruoyi 新增能力）。
+  const levelLabel = { info: "info", warn: "warn", error: "error" };
+  const S = {
+    lines: [],
+    seen: new Set(),
+    q: "",
+    level: "all",
+    paused: false,
+    hasMore: false,
+    loadingHistory: false,
+    mode: "logs",
+    taskId: state.logsTask || 1,
   };
-  const connect = async () => {
-    if (state.sseAbort) {
-      try {
-        state.sseAbort.abort();
-      } catch {}
-      state.sseAbort = null;
+  state.logs = S;
+  const fmtTs = (v) => {
+    if (!v) return "";
+    const s = String(v).replace("T", " ").replace(/\.\d+Z?$/, "").replace(/Z$/, "");
+    return s.length >= 19 ? s.slice(0, 19) : s;
+  };
+  const normLog = (x) => {
+    const level = String(x.level || "info").toLowerCase() === "warning" ? "warn" : String(x.level || "info").toLowerCase();
+    const text = x.text ?? x.message ?? "";
+    let tag = x.tag || "";
+    if (!tag) {
+      const target = x.target || "";
+      tag = target ? String(target).replace(/:/g, "-") : "";
     }
-    const mode = $("#lg-mode").value;
+    return {
+      key: "l" + (x.dbId || x.seq || Math.random()),
+      seq: Number(x.seq || 0),
+      dbId: Number(x.dbId || 0),
+      level: ["info", "warn", "error"].includes(level) ? level : "info",
+      tag: String(tag).slice(0, 24),
+      text: String(text),
+      time: fmtTs(x.ts || x.time || x.createTime || ""),
+    };
+  };
+  const normAct = (x) => {
+    let isErr = false;
+    try {
+      const p = typeof x.payload === "string" ? JSON.parse(x.payload || "{}") : (x.payload || {});
+      isErr = !!(p && (p.isError || p.is_error || p.error));
+    } catch {}
+    const kind = String(x.kind || "activity");
+    return {
+      key: "a" + (x.activityId || x.seq || Math.random()),
+      seq: Number(x.seq || 0),
+      dbId: 0,
+      level: isErr || /error|fail|blocked/i.test(kind) ? "error" : /warn|ask|blocked/i.test(kind) ? "warn" : "info",
+      tag: kind.slice(0, 24),
+      text: (x.actor ? "@" + x.actor + " " : "") + String(x.message || ""),
+      time: fmtTs(x.createTime || x.time || ""),
+    };
+  };
+  const rowHtml = (l) =>
+    '<div class="log-row log-' + l.level + '"><span class="log-dot dot-' + l.level + '"></span>' +
+    '<span class="log-time">' + esc(l.time) + "</span>" +
+    (l.tag ? '<span class="log-tag">' + esc(l.tag) + "</span>" : "") +
+    '<span class="log-text">' + esc(l.text) + "</span></div>";
+  const match = (l) => {
+    if (S.level !== "all" && l.level !== S.level) return false;
+    if (!S.q) return true;
+    const n = S.q.toLowerCase();
+    return l.text.toLowerCase().includes(n) || l.tag.toLowerCase().includes(n);
+  };
+  el.innerHTML =
+    '<div class="pg-head"><h1 class="pg-title">' + t("logs.title", "系统日志") + '</h1><p class="pg-sub">' + t("logs.subtitle", "后端实时日志流(planner / worker / 数据库 / 流量 …)") + "</p></div>" +
+    '<div class="log-toolbar">' +
+    '<input id="lg-q" class="log-filter" placeholder="' + t("logs.filterPh", "过滤(文本 / tag)…") + '"/>' +
+    '<div class="log-levels">' +
+    ["all", "info", "warn", "error"].map((lv) => '<button type="button" class="btn btn-sm lg-level' + (lv === "all" ? " btn-primary active" : "") + '" data-level="' + lv + '">' + (lv === "all" ? t("logs.all", "全部") : levelLabel[lv]) + "</button>").join("") +
+    "</div>" +
+    '<button type="button" class="btn btn-sm" id="lg-pause">' + t("logs.pause", "暂停") + "</button>" +
+    '<button type="button" class="btn btn-sm" id="lg-clear">' + t("logs.clear", "清空") + "</button>" +
+    '<select id="lg-mode" class="log-mode" title="' + t("logs.source", "数据源") + '"><option value="logs">' + t("logs.modeLogs", "后端日志") + '</option><option value="activity">' + t("logs.modeActivity", "任务活动") + "</option></select>" +
+    '<input id="lg-task" class="log-task" value="' + esc(String(S.taskId)) + '" placeholder="' + t("logs.taskId", "任务 ID") + '" style="display:none"/>' +
+    '<span class="log-counts" id="lg-counts"></span>' +
+    "</div>" +
+    '<div class="log-panel" id="lg-panel">' +
+    '<div class="log-more" id="lg-more-wrap" style="display:none"><button type="button" class="btn btn-sm" id="lg-more">' + t("logs.loadOlder", "加载更早日志") + "</button></div>" +
+    '<div class="log-list" id="lg-list"></div>' +
+    "</div>";
+  const listEl = $("#lg-list");
+  const panelEl = $("#lg-panel");
+  const countsEl = $("#lg-counts");
+  const moreWrap = $("#lg-more-wrap");
+  const emptyHtml = '<p class="log-empty">' + t("logs.empty", "暂无日志。") + "</p>";
+  const updateCounts = () => {
+    let warn = 0, error = 0;
+    for (const l of S.lines) { if (l.level === "warn") warn++; else if (l.level === "error") error++; }
+    countsEl.innerHTML = S.lines.length + " 行 · <span class=\"log-c-warn\">" + warn + " 警告</span> · <span class=\"log-c-err\">" + error + " 错误</span>";
+  };
+  const updateMore = () => {
+    let minDb = 0;
+    for (const l of S.lines) if (l.dbId && (minDb === 0 || l.dbId < minDb)) minDb = l.dbId;
+    S.hasMore = S.mode === "logs" && minDb > 1;
+    moreWrap.style.display = S.hasMore ? "flex" : "none";
+    const btn = $("#lg-more");
+    if (btn) { btn.disabled = S.loadingHistory; btn.textContent = S.loadingHistory ? t("logs.loading", "加载中…") : t("logs.loadOlder", "加载更早日志"); }
+  };
+  const renderAll = () => {
+    const rows = S.lines.filter(match);
+    listEl.innerHTML = rows.length ? rows.map(rowHtml).join("") : emptyHtml;
+    updateCounts();
+    updateMore();
+    if (stick) panelEl.scrollTop = panelEl.scrollHeight;
+  };
+  const appendLines = (items) => {
+    if (!items.length) return;
+    let added = false;
+    const frag = [];
+    for (const l of items) {
+      if (S.seen.has(l.key)) continue;
+      S.seen.add(l.key);
+      S.lines.push(l);
+      added = true;
+      if (match(l)) frag.push(l);
+    }
+    while (S.lines.length > 5000) {
+      const drop = S.lines.shift();
+      if (drop) S.seen.delete(drop.key);
+    }
+    if (!added) return;
+    if (!listEl.querySelector(".log-row") && frag.length) listEl.innerHTML = "";
+    if (frag.length) {
+      listEl.insertAdjacentHTML("beforeend", frag.map(rowHtml).join(""));
+      if (listEl.querySelector(".log-empty")) {
+        const e = listEl.querySelector(".log-empty");
+        if (e && listEl.querySelector(".log-row")) e.remove();
+      }
+    }
+    updateCounts();
+    updateMore();
+    if (stick) panelEl.scrollTop = panelEl.scrollHeight;
+  };
+  let stick = true;
+  panelEl.onscroll = () => {
+    stick = panelEl.scrollHeight - panelEl.scrollTop - panelEl.clientHeight < 48;
+  };
+  // 工具栏事件
+  $("#lg-q").oninput = (ev) => { S.q = ev.target.value.trim(); renderAll(); };
+  el.querySelectorAll(".lg-level").forEach((b) => {
+    b.onclick = () => {
+      S.level = b.dataset.level;
+      el.querySelectorAll(".lg-level").forEach((x) => x.classList.toggle("btn-primary", x === b));
+      renderAll();
+    };
+  });
+  $("#lg-pause").onclick = () => {
+    S.paused = !S.paused;
+    const b = $("#lg-pause");
+    b.textContent = S.paused ? t("logs.paused", "已暂停") : t("logs.pause", "暂停");
+    b.classList.toggle("btn-primary", S.paused);
+  };
+  $("#lg-clear").onclick = () => { S.lines = []; S.seen.clear(); renderAll(); };
+  const loadOlder = async () => {
+    if (S.loadingHistory || S.mode !== "logs") return;
+    let minDb = 0;
+    for (const l of S.lines) if (l.dbId && (minDb === 0 || l.dbId < minDb)) minDb = l.dbId;
+    if (!minDb) return;
+    S.loadingHistory = true;
+    updateMore();
+    try {
+      const r = await api("/business/logs/history?before=" + minDb + "&limit=200");
+      const items = ((r.data && r.data.items) || []).map(normLog);
+      const older = [];
+      for (const l of items) {
+        if (S.seen.has(l.key)) continue;
+        S.seen.add(l.key);
+        older.push(l);
+      }
+      S.lines = older.concat(S.lines);
+      S.hasMore = !!(r.data && r.data.hasMore);
+      S.loadingHistory = false;
+      const prevTop = panelEl.scrollTop;
+      const prevHeight = panelEl.scrollHeight;
+      renderAll();
+      panelEl.scrollTop = prevTop + (panelEl.scrollHeight - prevHeight);
+      stick = false;
+    } catch (e) {
+      S.loadingHistory = false;
+      toast("加载历史日志失败：" + e.message, "err");
+      updateMore();
+    }
+  };
+  $("#lg-more").onclick = loadOlder;
+  $("#lg-mode").onchange = (ev) => {
+    S.mode = ev.target.value;
+    $("#lg-task").style.display = S.mode === "activity" ? "" : "none";
+    if (S.mode === "logs") { S.lines = []; S.seen.clear(); renderAll(); connect(); }
+    else { S.lines = []; S.seen.clear(); renderAll(); connect(); }
+  };
+  $("#lg-task").onchange = (ev) => { S.taskId = Number(ev.target.value) || 1; state.logsTask = S.taskId; if (S.mode === "activity") { S.lines = []; S.seen.clear(); renderAll(); connect(); } };
+  // SSE 连接（断线自动重连；切换页面时由 navigate 中止）
+  let connect = () => {};
+  const startStream = () => {
+    if (state.sseAbort) { try { state.sseAbort.abort(); } catch {} state.sseAbort = null; }
     const ctrl = new AbortController();
     state.sseAbort = ctrl;
     let actSeq = 0;
-    const path = mode === "logs" ? "/business/logs/stream?since=" + seq : "/business/task/" + (Number($("#lg-task").value) || 1) + "/activity/stream?since=" + actSeq;
-    try {
-      await apiStream(path, {
-        method: "GET",
-        signal: ctrl.signal,
-        onEvent: (ev, data) => {
-          const arr = Array.isArray(data) ? data : [];
-          for (const x of arr) {
-            if (mode === "logs") {
-              seq = Math.max(seq, x.seq || 0);
-              append((x.time || x.createTime || "") + " [" + (x.level || "info") + "] " + (x.message || ""));
-            } else {
-              actSeq = Math.max(actSeq, x.seq || 0);
-              append("#" + (x.seq ?? "") + " [" + (x.kind || "") + "] " + (x.actor || "") + " " + (x.message || ""));
-            }
-          }
-        },
-      });
-    } catch (e) {
-      if (e && e.name !== "AbortError") toast("日志流断开：" + e.message, "err");
-    }
+    const mode = S.mode;
+    const path = mode === "logs" ? "/business/logs/stream?since=0" : "/business/task/" + (Number(S.taskId) || 1) + "/activity/stream?since=0";
+    (async () => {
+      while (!ctrl.signal.aborted) {
+        try {
+          await apiStream(path, {
+            method: "GET",
+            signal: ctrl.signal,
+            onEvent: (_ev, data) => {
+              if (ctrl.signal.aborted || S.paused || S.mode !== mode) return;
+              const arr = Array.isArray(data) ? data : [data];
+              if (mode === "logs") appendLines(arr.map(normLog));
+              else {
+                const items = [];
+                for (const x of arr) {
+                  const seq = Number(x.seq || 0);
+                  if (seq && seq <= actSeq) continue;
+                  if (seq) actSeq = seq;
+                  items.push(normAct(x));
+                }
+                appendLines(items);
+              }
+            },
+          });
+        } catch (e) {
+          if (ctrl.signal.aborted || (e && e.name === "AbortError")) return;
+        }
+        if (ctrl.signal.aborted) return;
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+    })();
   };
-  $("#lg-conn").onclick = connect;
-  $("#lg-pause").onclick = () => {
-    paused = !paused;
-    $("#lg-pause").textContent = paused ? "继续" : "暂停";
-  };
-  $("#lg-clear").onclick = () => {
-    $("#lg-box").textContent = "";
-  };
-  connect();
+  connect = startStream;
+  renderAll();
+  startStream();
 };
+
 
 // ---------------- 系统设置（可编辑：安全加固 / 搜索与视觉 / 范围与流量 / 峰谷 / LLM / 能力 / 诊断） ----------------
 views.workspace = async (el) => {
@@ -2881,7 +3091,7 @@ registerAdminViews({ views, api, esc, dataTable, badge, toast, openModal, closeM
   openArtifactDataModal = artifactMod.openArtifactDataModal;
   const humanUI = createHumanUI({ $, esc, toast });
   // 新建任务改为模板引导 + 三步向导（对齐 Pojun）
-  const taskWizard = createTaskWizard({ humanUI, api, apiMultipart, esc, toast, navigate, openWorkbench });
+  const taskWizard = createTaskWizard({ humanUI, api, apiMultipart, esc, toast, navigate, openWorkbench, llmChain });
   openTaskQuickCreate = taskWizard.openTaskQuickCreate;
   const ctx = { humanUI, formatMessage, tf, shouldSubmitOnKey, $$, $, CHANNEL_LABEL, CHAT_SEND_MODE_OPTIONS, LOCALES, NAV, SEV_LABEL, STATUS_LABEL, api, apiMultipart, apiStream, applyTheme, badge, bindExchangeActions, chatSendModeHint, classifyArtifact, clearSession, closeModal, coverageGraphSvg, dataTable, downloadWithAuth, enterApp, esc, exchangeHtml, fmtSizeBytes, fmtTime, getChatSendMode, hasPerm, headersTable, loadCaptcha, lookup, mdLite, navigate, normalizeLang, openArtifactDataModal, openArtifactPreviewModal, openChangePasswordModal, openFindingDetail, openMfaModal, openModal, openProfileModal, openRevokeModal, openSearchModal, openTaskBatchCreate, openTaskQuickCreate, openTrafficExchangeModal, openWorkbench, parseHash, prettyBody, progressBar, registerAgentsViews, registerArtifactViewer, registerChatViews, registerFindingsViews, registerInfraViews, registerIntelViews, registerMonitorViews, registerSettingsViews, registerTrafficViews, renderShell, setChatSendMode, sevBadge, showLogin, state, statusBadge, subscribeChatSendMode, t, toast, tr, uiKey, views };
   registerAdminViews(ctx);
@@ -2902,6 +3112,196 @@ registerAdminViews({ views, api, esc, dataTable, badge, toast, openModal, closeM
   enhanceScopes(ctx); // 范围页卡片网格 + 新增抽屉
   const chatMod = registerChatViews(ctx);
   mountChatPanel = chatMod.mountChatPanel;
+
+  // ---------- Pojun 原版导航补齐：LLM 录制 / 通知推送 / MCP 独立页 + 分区定位别名 ----------
+  const pgHead = (title, sub) => '<div class="pg-head"><h1 class="pg-title">' + esc(title) + '</h1><p class="pg-sub">' + esc(sub) + "</p></div>";
+
+  views.llmrecords = async (el) => {
+    const st = state.llmRec || (state.llmRec = { taskId: "", failed: false, kw: "" });
+    const load = async () => {
+      const [tasksRes, recRes] = await Promise.all([
+        api("/business/task/list?pageSize=200").catch(() => ({ rows: [] })),
+        api("/business/llm/records?limit=200&raw=1" + (st.taskId ? "&taskId=" + encodeURIComponent(st.taskId) : "")).catch(() => ({ data: [] })),
+      ]);
+      const tasks = tasksRes.rows || [];
+      let rows = Array.isArray(recRes.data) ? recRes.data : [];
+      if (st.failed) rows = rows.filter((r) => r.status !== "success");
+      const kw = (st.kw || "").toLowerCase();
+      if (kw) rows = rows.filter((r) => [r.agent, r.profileName, r.model, r.error, r.taskId].join(" ").toLowerCase().includes(kw));
+      const total = rows.length;
+      el.innerHTML =
+        pgHead("LLM 录制", "每次模型调用的请求 / 响应录制（按任务筛选，可查看原始请求与响应）") +
+        '<div class="card"><div class="card-body">' +
+        '<div class="toolbar" style="margin-bottom:10px;flex-wrap:wrap;gap:8px">' +
+        '<select id="lr-task" style="min-width:200px"><option value="">选择任务…</option>' + tasks.map((t) => '<option value="' + t.taskId + '"' + (String(st.taskId) === String(t.taskId) ? " selected" : "") + ">#" + t.taskId + " " + esc((t.taskName || "").slice(0, 26)) + "</option>").join("") + "</select>" +
+        '<input id="lr-kw" placeholder="搜索 Agent / Profile / Model / 错误…" value="' + esc(st.kw) + '" style="flex:1;min-width:200px"/>' +
+        '<label class="sub" style="display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="lr-failed"' + (st.failed ? " checked" : "") + "/> 仅失败</label>" +
+        '<button class="btn btn-sm btn-primary" id="lr-refresh">刷新</button>' +
+        '<span class="sub" style="margin-left:auto">共 ' + total + " 条</span></div>" +
+        dataTable(["时间", "任务", "Agent", "Profile", "Model", "延迟", "Tokens", "状态", "操作"], rows, (r) =>
+          '<tr><td class="mono">' + esc(fmtTime(r.createTime)) + "</td><td>" + (r.taskId ? "#" + r.taskId : "-") + "</td><td>" + esc(r.agent || "-") + "</td><td>" + esc(r.profileName || "-") + '</td><td class="mono">' + esc(r.model || "-") + "</td><td>" + (r.latencyMs ?? 0) + "ms</td><td>" + (r.totalTokens ?? 0) + "</td><td>" + badge(r.status || "-", r.status === "success" ? "st-completed" : "st-failed") +
+          '</td><td class="ops"><button class="btn btn-sm" data-lrview="' + r.callId + '">查看</button></td></tr>', "暂无 LLM 调用记录") +
+        "</div></div>";
+      const byId = new Map(rows.map((r) => [String(r.callId), r]));
+      $("#lr-refresh").onclick = () => { st.kw = $("#lr-kw").value.trim(); st.failed = $("#lr-failed").checked; st.taskId = $("#lr-task").value; load(); };
+      $("#lr-task").onchange = () => { st.kw = $("#lr-kw").value.trim(); st.failed = $("#lr-failed").checked; st.taskId = $("#lr-task").value; load(); };
+      $("#lr-failed").onchange = () => { st.kw = $("#lr-kw").value.trim(); st.failed = $("#lr-failed").checked; st.taskId = $("#lr-task").value; load(); };
+      el.onclick = (ev) => {
+        const b = ev.target.closest("button[data-lrview]");
+        if (!b) return;
+        const r = byId.get(String(b.dataset.lrview)) || {};
+        const pretty = (s) => { try { return JSON.stringify(typeof s === "string" ? JSON.parse(s) : s, null, 2); } catch { return String(s || ""); } };
+        openModal("LLM 录制 · #" + r.callId + " · " + (r.agent || ""),
+          '<div class="meta-row">' + badge("任务 #" + (r.taskId ?? 0), "tier") + badge(r.profileName || "-", "tier") + badge(r.model || "-", "tier") + badge(r.status || "-", r.status === "success" ? "st-completed" : "st-failed") + badge("延迟 " + (r.latencyMs ?? 0) + "ms", "tier") + badge("Tokens " + (r.totalTokens ?? 0), "tier") + "</div>" +
+          (r.error ? '<div class="banner banner-warn">' + esc(r.error) + "</div>" : "") +
+          '<h4>请求（request）</h4><pre class="code" style="max-height:30vh;overflow:auto">' + esc(pretty(r.requestJson) || "(未录制)") + "</pre>" +
+          '<h4>响应（response）</h4><pre class="code" style="max-height:30vh;overflow:auto">' + esc(pretty(r.responseJson) || "(未录制)") + "</pre>", true);
+      };
+    };
+    await load();
+  };
+
+  views.notify = async (el) => {
+    const load = async () => {
+      const [metaR, setR, chR, delR] = await Promise.all([
+        api("/business/notify/meta").catch(() => ({ data: {} })),
+        api("/business/notify/settings").catch(() => ({ data: {} })),
+        api("/business/notify/channel/list").catch(() => ({ data: [] })),
+        api("/business/notify/delivery/list?limit=50").catch(() => ({ data: [] })),
+      ]);
+      const meta = metaR.data || {};
+      const st = setR.data || {};
+      const kinds = meta.kinds || [];
+      const chs = chR.data || [];
+      const dels = Array.isArray(delR.data) ? delR.data : [];
+      const stats = meta.stats || {};
+      el.innerHTML =
+        pgHead("通知推送", "发现漏洞时推送到钉钉 / 飞书 / 企业微信等渠道 · 每个渠道可独立设推送时机与过滤规则") +
+        '<div class="stat-grid">' +
+        '<div class="stat"><div class="stat-label">渠道</div><div class="stat-num">' + (stats.enabled ?? 0) + " / " + (stats.channels ?? chs.length) + '</div><div class="stat-sub">启用 / 总数</div></div>' +
+        '<div class="stat"><div class="stat-label">投递记录</div><div class="stat-num">' + (stats.deliveries ?? dels.length) + '</div><div class="stat-sub">累计</div></div>' +
+        '<div class="stat"><div class="stat-label">失败</div><div class="stat-num">' + (stats.failed ?? 0) + '</div><div class="stat-sub">可重试</div></div>' +
+        '<div class="stat"><div class="stat-label">总开关</div><div class="stat-num">' + (st.enabled === false ? "关" : "开") + '</div><div class="stat-sub">全局通知派发</div></div>' +
+        "</div>" +
+        '<div class="card"><div class="card-head"><b>全局设置</b><span class="hint">回链地址与汇总周期；关闭总开关后不再派发新通知</span></div><div class="card-body">' +
+        '<div class="form-grid"><label>推送总开关<select id="nt-en"><option value="true"' + (st.enabled !== false ? " selected" : "") + '>开启</option><option value="false"' + (st.enabled === false ? " selected" : "") + '>关闭</option></select></label>' +
+        '<label>回链地址<input id="nt-base" value="' + esc(st.publicBaseUrl || "") + '" placeholder="https://ruoyi.example.com"/></label>' +
+        '<label>汇总周期（分钟）<input id="nt-digest" value="' + esc(String(st.digestIntervalMin ?? 30)) + '"/></label>' +
+        '<button class="btn btn-primary btn-sm" id="nt-save">保存全局设置</button></div></div></div>' +
+        '<div class="card"><div class="card-head"><b>渠道（' + chs.length + '）</b><span class="hint">' + esc(meta.rateLimitNote || "") + "</span></div><div class='card-body'>" +
+        '<div class="form-grid" style="margin-bottom:10px"><input id="nt-name" placeholder="渠道名称"/><select id="nt-kind">' + kinds.map((k) => '<option value="' + esc(k.kind) + '">' + esc((k.label || k.kind) + "（" + (k.fields || []).join(", ") + "）") + "</option>").join("") + '</select><input id="nt-cfg" placeholder="配置 JSON，如 {&quot;url&quot;:&quot;https://...&quot;}" style="min-width:220px"/><input id="nt-interval" value="0" placeholder="最小间隔(秒)" style="width:110px"/><button class="btn btn-primary btn-sm" id="nt-add">添加渠道</button></div>' +
+        dataTable(["ID", "名称", "类型", "最小间隔(s)", "启用", "时间", "操作"], chs, (c) =>
+          "<tr><td>" + c.channelId + "</td><td><b>" + esc(c.name) + "</b></td><td>" + badge(c.kind, "tier") + '</td><td class="mono">' + (c.minIntervalS ?? 0) + "</td><td>" + (c.enabled ? badge("启用", "st-completed") : badge("停用", "tier")) + '</td><td class="mono">' + esc(c.createTime || "") + '</td><td class="ops"><button class="btn btn-sm" data-nttest="' + c.channelId + '">测试</button><button class="btn btn-sm btn-danger" data-ntdel="' + c.channelId + '">删除</button></td></tr>', "暂无通知渠道") +
+        "</div></div>" +
+        '<div class="card"><div class="card-head"><b>投递记录（最近 ' + dels.length + " 条）</b></div><div class='card-body'>" +
+        dataTable(["ID", "渠道", "任务", "标题", "状态", "错误", "时间", "操作"], dels, (x) =>
+          "<tr><td>#" + x.deliveryId + "</td><td>#" + x.channelId + "</td><td>#" + (x.taskId ?? 0) + "</td><td>" + esc((x.title || "").slice(0, 40)) + "</td><td>" + badge(x.status || "", String(x.status || "").indexOf("fail") >= 0 ? "st-failed" : "st-completed") + '</td><td class="sub">' + esc((x.error || "").slice(0, 60)) + '</td><td class="mono">' + esc(x.createTime || "") + '</td><td class="ops"><button class="btn btn-sm" data-ntretry="' + x.deliveryId + '">重试</button></td></tr>', "暂无投递记录") +
+        "</div></div>";
+      $("#nt-save").onclick = async () => {
+        try {
+          await api("/business/notify/settings", { method: "PUT", body: { enabled: $("#nt-en").value === "true", publicBaseUrl: $("#nt-base").value.trim(), digestIntervalMin: Number($("#nt-digest").value) || 30 } });
+          toast("通知推送设置已保存");
+          load();
+        } catch (e) { toast(e.message, "err"); }
+      };
+      $("#nt-add").onclick = async () => {
+        try {
+          let cfg = {};
+          try { cfg = JSON.parse($("#nt-cfg").value.trim() || "{}"); } catch { return toast("配置 JSON 格式错误", "err"); }
+          await api("/business/notify/channel", { method: "POST", body: { name: $("#nt-name").value.trim() || $("#nt-kind").value, kind: $("#nt-kind").value, config: cfg, minIntervalS: Number($("#nt-interval").value) || 0 } });
+          toast("渠道已添加");
+          load();
+        } catch (e) { toast(e.message, "err"); }
+      };
+      el.onclick = async (ev) => {
+        const b = ev.target.closest("button");
+        if (!b) return;
+        try {
+          if (b.dataset.ntdel) { await api("/business/notify/channel/" + b.dataset.ntdel, { method: "DELETE" }); toast("删除成功"); return load(); }
+          if (b.dataset.nttest) { const r = await api("/business/notify/channel/" + b.dataset.nttest + "/test", { method: "POST", body: {} }); toast("测试结果：" + (r.data && (r.data.status || r.msg) || "已发送")); return; }
+          if (b.dataset.ntretry) { await api("/business/notify/delivery/" + b.dataset.ntretry + "/retry", { method: "POST", body: {} }); toast("已重试"); return load(); }
+        } catch (e) { toast(e.message, "err"); }
+      };
+    };
+    await load();
+  };
+
+  views.mcp = async (el) => {
+    const load = async () => {
+      const [mcpR, preR] = await Promise.all([api("/business/mcp/list").catch(() => ({ data: [] })), api("/business/mcp/presets").catch(() => ({ data: [] }))]);
+      const rows = mcpR.data || [];
+      const presets = preR.data || [];
+      el.innerHTML =
+        pgHead("MCP", "外部 MCP 工具服务器 · 按 Agent 授权可见（stdio / http 传输，支持刷新 tools/list 与真实调用 tools/call）") +
+        '<div class="card"><div class="card-head"><b>常用 MCP 预设</b><span class="hint">点击即填充配置，确认后再保存</span></div><div class="card-body"><div class="hu-grid">' +
+        presets.map((p, i) => '<button type="button" class="hu-card mcp-preset" data-mcp-preset="' + i + '" style="text-align:left"><div class="hu-card-title">' + esc(p.name || "") + '</div><div class="hu-card-note">' + esc(p.description || "") + '</div><div class="hu-card-meta">' + esc(p.transport || "stdio") + (p.command ? " · " + esc(p.command) : "") + "</div></button>").join("") +
+        (presets.length ? "" : '<p class="hu-hint">暂无预设</p>') +
+        "</div></div></div>" +
+        '<div class="card"><div class="card-head"><b>MCP 服务（' + rows.length + '）</b></div><div class="card-body">' +
+        '<div class="form-grid" style="margin-bottom:10px"><input id="mc-name" placeholder="名称"/><select id="mc-transport"><option value="stdio">stdio</option><option value="http">http</option></select><input id="mc-cmd" placeholder="command（stdio）"/><input id="mc-url" placeholder="url（http）"/><input id="mc-headers" placeholder="headers JSON（http）"/><button class="btn btn-primary" id="mc-add">添加 MCP</button></div>' +
+        dataTable(["ID", "名称", "传输", "命令/URL", "状态", "工具数", "操作"], rows, (m) =>
+          "<tr><td>" + m.serverId + "</td><td><b>" + esc(m.name) + "</b></td><td>" + badge(m.transport, "tier") + '</td><td class="mono">' + esc(m.command || m.url) + "</td><td>" + badge(m.status || "-", "badge") + "</td><td>" + (m.toolCount ?? (m.tools || []).length) + '</td><td class="ops"><button class="btn btn-sm btn-primary" data-mrefresh="' + m.serverId + '">刷新</button><button class="btn btn-sm" data-mcall="' + m.serverId + '">调用</button><button class="btn btn-sm" data-mtest="' + m.serverId + '">测试</button><button class="btn btn-sm btn-danger" data-mdel="' + m.serverId + '">删除</button></td></tr>', "暂无 MCP 服务") +
+        "</div></div>";
+      el.querySelectorAll("[data-mcp-preset]").forEach((b) => {
+        b.onclick = () => {
+          const p = presets[Number(b.dataset.mcpPreset)] || {};
+          $("#mc-name").value = p.name || "";
+          $("#mc-transport").value = p.transport || "stdio";
+          $("#mc-cmd").value = p.command || "";
+          $("#mc-url").value = p.url || "";
+          $("#mc-headers").value = JSON.stringify(p.headers || p.env || {});
+          toast("已填充预设：" + (p.name || ""));
+        };
+      });
+      $("#mc-add").onclick = async () => {
+        try {
+          await api("/business/mcp", { method: "POST", body: { name: $("#mc-name").value.trim(), transport: $("#mc-transport").value, command: $("#mc-cmd").value.trim(), url: $("#mc-url").value.trim(), headers: $("#mc-headers").value.trim() || "{}" } });
+          toast("MCP 服务已添加");
+          load();
+        } catch (e) { toast(e.message, "err"); }
+      };
+      el.onclick = async (ev) => {
+        const b = ev.target.closest("button");
+        if (!b) return;
+        const d = b.dataset;
+        try {
+          if (d.mrefresh) { const r = await api("/business/mcp/" + d.mrefresh + "/refresh", { method: "POST" }); const x = r.data || {}; toast("刷新：" + (x.status || (x.ok ? "ok" : "failed")) + "（工具 " + (x.toolCount ?? 0) + "）"); return load(); }
+          if (d.mcall) {
+            const tool = prompt("工具名");
+            if (!tool) return;
+            const argsTxt = prompt("arguments JSON", "{}");
+            if (argsTxt === null) return;
+            let args = {};
+            try { args = JSON.parse(argsTxt || "{}"); } catch { return toast("arguments 不是合法 JSON", "err"); }
+            const r = await api("/business/mcp/" + d.mcall + "/call", { method: "POST", body: { tool: tool.trim(), arguments: args } });
+            openModal("MCP 调用结果 · " + tool, '<div class="meta-row">' + badge((r.data && r.data.ok) ? "成功" : "失败", (r.data && r.data.ok) ? "st-completed" : "st-failed") + badge("耗时 " + ((r.data && r.data.latencyMs) ?? 0) + "ms", "tier") + '</div><pre class="code">' + esc(JSON.stringify(r.data, null, 2)) + "</pre>", true);
+            return;
+          }
+          if (d.mtest) { const r = await api("/business/mcp/" + d.mtest + "/test", { method: "POST" }); toast("MCP 测试：" + r.data.status + "（tools " + r.data.toolsCount + "）"); return load(); }
+          if (d.mdel) { await api("/business/mcp/" + d.mdel, { method: "DELETE" }); toast("删除成功"); return load(); }
+        } catch (e) { toast(e.message, "err"); }
+      };
+    };
+    await load();
+  };
+
+  // 分区定位别名：原版导航项直达对应页面的分区（功能只多不少，样式保持原版信息架构）
+  const aliasView = (target, sel) => async (el, params = {}) => {
+    const base = views[target];
+    if (!base) return;
+    await base(el, params);
+    if (sel) {
+      const node = el.querySelector(sel);
+      if (node && node.scrollIntoView) node.scrollIntoView({ block: "start" });
+    }
+  };
+  views.vulnintel = aliasView("intel", "#vi-section");
+  views.knowledge = aliasView("intel", "#kb-section");
+  views.clash = aliasView("proxy", "#clash-section");
+  views.ssh = aliasView("proxy", "#ssh-section");
+  views.c2 = aliasView("redteam", "#c2-section");
+  views.payload = aliasView("redteam", "#payload-section");
+  views["asset-intercept"] = aliasView("intercept", "#asset-intercept-section");
 }
 
 // ---------------- 启动 ----------------

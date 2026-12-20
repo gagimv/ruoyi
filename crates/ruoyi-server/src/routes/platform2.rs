@@ -1074,6 +1074,93 @@ pub(crate) async fn send_notify(
     }
 }
 
+/// 通知推送全局设置（对齐 Pojun notify：总开关 / 回链地址 / 汇总周期）。
+pub(crate) fn notify_settings_value(state: &AppState) -> Value {
+    let g = |k: &str| state.settings.lock().get(k).cloned().unwrap_or_default();
+    let enabled = g("biz.notify.enabled");
+    let enabled = !(enabled == "false" || enabled == "0");
+    let digest = g("biz.notify.digest_interval_min")
+        .parse::<i64>()
+        .unwrap_or(30)
+        .max(0);
+    json!({
+        "enabled": enabled,
+        "publicBaseUrl": g("biz.notify.public_base_url"),
+        "digestIntervalMin": digest
+    })
+}
+
+/// GET /business/notify/settings
+pub async fn notify_settings_get(
+    State(state): State<AppState>,
+    Extension(user): Extension<CurrentUser>,
+) -> ApiResp {
+    require(&user, "business:task:query")?;
+    json_ok(RuoYi::ok_data(notify_settings_value(&state)))
+}
+
+/// PUT /business/notify/settings  { enabled, publicBaseUrl, digestIntervalMin }
+pub async fn notify_settings_put(
+    State(state): State<AppState>,
+    Extension(user): Extension<CurrentUser>,
+    Json(body): Json<Value>,
+) -> ApiResp {
+    require(&user, "business:task:edit")?;
+    let mut pairs: Vec<(&str, String)> = Vec::new();
+    if let Some(v) = body.get("enabled") {
+        let b = v
+            .as_bool()
+            .unwrap_or_else(|| v.as_str().map(|s| s == "true" || s == "1").unwrap_or(true));
+        pairs.push(("biz.notify.enabled", b.to_string()));
+    }
+    if let Some(v) = body
+        .get("publicBaseUrl")
+        .or_else(|| body.get("public_base_url"))
+    {
+        let u = v
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        if !u.is_empty() && !(u.starts_with("http://") || u.starts_with("https://")) {
+            return Err(ApiError::bad_request(
+                "回链地址必须以 http:// 或 https:// 开头",
+            ));
+        }
+        pairs.push(("biz.notify.public_base_url", u));
+    }
+    if let Some(v) = body
+        .get("digestIntervalMin")
+        .or_else(|| body.get("digest_interval_min"))
+    {
+        let n = v
+            .as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+            .unwrap_or(30)
+            .clamp(1, 1440);
+        pairs.push(("biz.notify.digest_interval_min", n.to_string()));
+    }
+    for (k, v) in &pairs {
+        state.db.execute(
+            "INSERT INTO sys_config (config_name, config_key, config_value, config_type, create_time) VALUES (?, ?, ?, 'N', ?) ON CONFLICT (config_key) DO UPDATE SET config_value = EXCLUDED.config_value",
+            &[json!(k), json!(k), json!(v), json!(now_string())],
+        ).map_err(db_err)?;
+        state.settings.lock().insert(k.to_string(), v.clone());
+    }
+    crate::audit::record(
+        &state,
+        &user.user_name,
+        "notify_settings",
+        "notify",
+        json!({ "updated": pairs.len() }),
+    );
+    json_ok(RuoYi::ok_msg_data(
+        "通知推送设置已保存",
+        notify_settings_value(&state),
+    ))
+}
+
 /// 引擎任务完成时向启用的通知渠道派发消息（best-effort）。
 pub async fn dispatch_notifications(
     state: &AppState,
@@ -1081,6 +1168,16 @@ pub async fn dispatch_notifications(
     title: &str,
     content: &str,
 ) -> Result<usize, ApiError> {
+    // 全局总开关关闭时不派发
+    let enabled = state
+        .settings
+        .lock()
+        .get("biz.notify.enabled")
+        .cloned()
+        .unwrap_or_default();
+    if enabled == "false" || enabled == "0" {
+        return Ok(0);
+    }
     let rows = state
         .db
         .query_json("SELECT channel_id AS id, kind, config, min_interval_s AS minIntervalS, last_sent_at AS lastSentAt FROM biz_notify_channel WHERE enabled = 1", &[])

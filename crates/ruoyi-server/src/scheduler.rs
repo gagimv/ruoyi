@@ -97,29 +97,43 @@ pub fn lease_renew_once(state: &AppState) -> usize {
     ids.len()
 }
 
-/// 将内存日志缓冲批量落库（biz_app_log），返回本次写入条数。
+/// 将内存日志缓冲批量落库（biz_app_log），返回本次写入条数；写入后把 db_id 回填到环形缓冲。
 pub fn flush_logs(state: &AppState) -> usize {
-    let items = state.logs.drain_pending(200);
+    let items = state.logs.drain_pending(500);
     let mut n = 0usize;
     for it in items {
-        let ok = state
-            .db
-            .insert(
-                "biz_app_log",
-                &[
-                    ("seq", json!(it["seq"].as_u64().unwrap_or(0) as i64)),
-                    ("level", json!(it["level"].as_str().unwrap_or(""))),
-                    ("target", json!(it["target"].as_str().unwrap_or(""))),
-                    ("message", json!(it["message"].as_str().unwrap_or(""))),
-                    ("create_time", json!(it["time"].as_str().unwrap_or(""))),
-                ],
-            )
-            .is_ok();
-        if ok {
-            n += 1;
+        let seq = it["seq"].as_u64().unwrap_or(0);
+        match state.db.insert(
+            "biz_app_log",
+            &[
+                ("seq", json!(seq as i64)),
+                ("level", json!(it["level"].as_str().unwrap_or(""))),
+                ("target", json!(it["target"].as_str().unwrap_or(""))),
+                ("message", json!(it["message"].as_str().unwrap_or(""))),
+                ("create_time", json!(it["time"].as_str().unwrap_or(""))),
+            ],
+        ) {
+            Ok(id) => {
+                state.logs.set_db_id(seq, id);
+                n += 1;
+            }
+            Err(_) => {}
         }
     }
     n
+}
+
+/// 日志落库专用循环（约 1.5 秒一次），让 `/business/logs/history` 的历史游标及时可用。
+pub fn spawn_log_flusher(state: AppState) {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            flush_logs(&state);
+        }
+    });
 }
 
 /// 执行一次调度 tick（供后台循环与测试直接调用）。

@@ -271,7 +271,10 @@ CREATE TABLE IF NOT EXISTS biz_task (
   create_by TEXT NOT NULL DEFAULT '',
   create_time TEXT NOT NULL DEFAULT '',
   update_time TEXT NOT NULL DEFAULT '',
-  remark TEXT NOT NULL DEFAULT ''
+  remark TEXT NOT NULL DEFAULT '',
+  llm_profile_id BIGINT NOT NULL DEFAULT 0,
+  llm_profile_ids TEXT NOT NULL DEFAULT '',
+  active_llm_profile_id BIGINT NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS biz_goal (
@@ -1164,6 +1167,8 @@ ALTER TABLE biz_notify_channel ADD COLUMN IF NOT EXISTS min_interval_s BIGINT NO
 ALTER TABLE biz_notify_channel ADD COLUMN IF NOT EXISTS last_sent_at BIGINT NOT NULL DEFAULT 0;
 -- P0 WebUI 工作台：任务 LLM 绑定/置顶、会话 agent/归档、MFA 恢复码
 ALTER TABLE biz_task ADD COLUMN IF NOT EXISTS llm_profile_id BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE biz_task ADD COLUMN IF NOT EXISTS llm_profile_ids TEXT NOT NULL DEFAULT '';
+ALTER TABLE biz_task ADD COLUMN IF NOT EXISTS active_llm_profile_id BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE biz_task ADD COLUMN IF NOT EXISTS pinned BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE sys_user ADD COLUMN IF NOT EXISTS mfa_recovery_codes TEXT NOT NULL DEFAULT '[]';
 ALTER TABLE biz_conversation ADD COLUMN IF NOT EXISTS agent_key TEXT NOT NULL DEFAULT '';

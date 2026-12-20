@@ -1341,6 +1341,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/business/audit/tools", get(routes::ops::tool_audit_list))
         .route("/business/logs/recent", get(routes::ops::logs_recent))
+        .route("/business/logs/history", get(routes::ops::logs_history))
         .route(
             "/business/diagnostics/export",
             get(routes::ops::diagnostics_export),
@@ -1836,6 +1837,10 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::p1::knowledge_facets),
         )
         .route("/business/notify/meta", get(routes::p1::notify_meta))
+        .route(
+            "/business/notify/settings",
+            get(routes::platform2::notify_settings_get).put(routes::platform2::notify_settings_put),
+        )
         .route("/business/report/{report_id}", put(routes::p1::report_edit))
         .route(
             "/business/resource",
@@ -1985,6 +1990,7 @@ pub fn build_router(state: AppState) -> Router {
         runtime_prefix.trim().trim_end_matches('/').to_string()
     };
     let metrics = state.telemetry.clone();
+    let log_ring = state.logs.clone();
     let health_state = state.clone();
     let guard_state = state.clone();
     let app = public
@@ -1994,17 +2000,43 @@ pub fn build_router(state: AppState) -> Router {
         .layer(middleware::from_fn(
             move |req: axum::extract::Request, next: middleware::Next| {
                 let m = metrics.clone();
+                let logs = log_ring.clone();
                 async move {
                     let method = req.method().as_str().to_string();
                     let path = req.uri().path().to_string();
                     let started = std::time::Instant::now();
                     let resp = next.run(req).await;
-                    m.record(
-                        &method,
-                        &path,
-                        resp.status().as_u16(),
-                        started.elapsed().as_millis() as u64,
-                    );
+                    let status = resp.status().as_u16();
+                    let ms = started.elapsed().as_millis() as u64;
+                    m.record(&method, &path, status, ms);
+                    // 写入实时日志环：变更类请求与所有错误响应（跳过健康检查/指标/SSE 长连接）
+                    let skip = path == "/health"
+                        || path == "/readyz"
+                        || path == "/metrics"
+                        || path.contains("/logs/stream")
+                        || path.contains("/stream");
+                    if !skip {
+                        let is_mutation = !matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS");
+                        if status >= 500 {
+                            logs.push(
+                                "error",
+                                "api",
+                                &format!("{method} {path} -> {status} ({ms}ms)"),
+                            );
+                        } else if status >= 400 {
+                            logs.push(
+                                "warn",
+                                "api",
+                                &format!("{method} {path} -> {status} ({ms}ms)"),
+                            );
+                        } else if is_mutation {
+                            logs.push(
+                                "info",
+                                "api",
+                                &format!("{method} {path} -> {status} ({ms}ms)"),
+                            );
+                        }
+                    }
                     resp
                 }
             },
@@ -2021,7 +2053,16 @@ pub fn build_router(state: AppState) -> Router {
             .route("/health", get(health))
             .nest(&prefix, app)
     };
+    health_state.logs.push(
+        "info",
+        "server",
+        &format!(
+            "ruoyi 服务已就绪（{}，监听管理面 API；日志落库间隔 1.5s）",
+            health_state.started_time
+        ),
+    );
     routes::ops::spawn_mcp_health_loop(health_state.clone());
+    scheduler::spawn_log_flusher(health_state.clone());
     engine::spawn_recovery(health_state.clone());
     scheduler::spawn_scheduler(health_state);
     app

@@ -150,7 +150,7 @@ views.intel = async (el) => {
       stat("EPSS 已评分", fmtNum(cnt.epssScored), "") +
       stat("覆盖率", pct1((cov.pct || 0) / 100), "分母 " + fmtNum(cov.total || cnt.cves || 0)) +
       "</div>" +
-      '<div class="card"><div class="card-head"><b>漏洞情报</b><span class="hint">NVD / KEV / GHSA + EPSS / PoC / nuclei 模板</span>' +
+      '<div class="card" id="vi-section"><div class="card-head"><b>漏洞情报</b><span class="hint">NVD / KEV / GHSA + EPSS / PoC / nuclei 模板</span>' +
       '<span class="ops">' +
       '<button class="btn btn-sm" id="vi-toggle">' + (cfg.enabled ? "同步开启" : "同步关闭") + "</button>" +
       '<button class="btn btn-sm" id="vi-probe">测试连通性</button>' +
@@ -209,7 +209,7 @@ views.intel = async (el) => {
           (i.pocAvailable ? badge("有", "st-completed") : badge("无", "tier")) + "</td></tr>",
       ) +
       "</div></div>" +
-      '<div class="card"><div class="card-head"><b>知识库</b><span class="hint">' + fmtNum(ktotal) + ' 条 · 分层 · 状态 · 质量 · 采纳</span><button class="btn btn-sm btn-primary" id="kb-new">新建</button></div><div class="card-body">' +
+      '<div class="card" id="kb-section"><div class="card-head"><b>知识库</b><span class="hint">' + fmtNum(ktotal) + ' 条 · 分层 · 状态 · 质量 · 采纳</span><button class="btn btn-sm btn-primary" id="kb-new">新建</button></div><div class="card-body">' +
       '<div class="stat-grid">' +
       stat("知识库", fmtNum(ks.total ?? ktotal), "") +
       stat("已采纳", fmtNum(kc.approved ?? 0), "") +

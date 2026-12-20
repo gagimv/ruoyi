@@ -2641,7 +2641,11 @@ pub async fn notify_meta(
             &[],
         )
         .unwrap_or(0);
+    let ns = crate::routes::platform2::notify_settings_value(&state);
     json_ok(RuoYi::ok_data(json!({
+        "enabled": ns["enabled"],
+        "publicBaseUrl": ns["publicBaseUrl"],
+        "digestIntervalMin": ns["digestIntervalMin"],
         "kinds": [
             { "kind": "webhook", "label": "通用 Webhook", "fields": ["url"] },
             { "kind": "dingtalk", "label": "钉钉机器人", "fields": ["webhook"] },

@@ -13,7 +13,7 @@ use crate::agent_tools::AgentToolExecutor;
 use crate::context::{
     add_graph_edge, build_index, build_summary, ensure_goal_node, upsert_graph_node,
 };
-use crate::llm::{complete_with_pool, has_real_llm};
+use crate::llm::{complete_with_pool, has_real_llm_for_task};
 use crate::routes::business::record_babel_message;
 use crate::routes::run::{ensure_assets, ensure_findings};
 use crate::state::{AppState, EngineHandle};
@@ -488,7 +488,7 @@ async fn plan_round(
     if !task.description.trim().is_empty() {
         goal_text = format!("{goal_text}\n任务描述：\n{}", task.description.trim());
     }
-    let use_llm = task.mode == "llm" && has_real_llm(state);
+    let use_llm = task.mode == "llm" && has_real_llm_for_task(state, task.task_id);
     let summaries: Vec<String> = if use_llm {
         let unmet: Vec<String> = gate
             .iter()
@@ -1078,7 +1078,7 @@ async fn execute_intent(
         .with_resume(can_resume)
         .with_observer(observer);
     opts.transcript_path = transcript_path.clone();
-    let use_real = task.mode == "llm" && has_real_llm(state);
+    let use_real = task.mode == "llm" && has_real_llm_for_task(state, task.task_id);
     let provider: Box<dyn ModelProvider> = if use_real || !state.config.allow_mock_execution {
         Box::new(PoolProvider {
             state: state.clone(),
@@ -1327,7 +1327,8 @@ async fn run_engine(
     let started = std::time::Instant::now();
 
     // ---------- 真实化前置检查：不再静默回退 Mock ----------
-    let use_real = task.mode == "llm" && has_real_llm(&state);
+    let task_has_llm = has_real_llm_for_task(&state, task_id);
+    let use_real = task.mode == "llm" && task_has_llm;
     if !use_real && !state.config.allow_mock_execution {
         let reason = if task.mode != "llm" {
             "任务执行模式不是 llm（离线 mock 模式已停用），请在任务设置中改为 llm 并配置真实 LLM 通道"
@@ -1340,7 +1341,7 @@ async fn run_engine(
             "engine_blocked",
             &actor,
             reason,
-            json!({ "mode": task.mode, "hasRealLlm": has_real_llm(&state) }),
+            json!({ "mode": task.mode, "hasRealLlm": task_has_llm }),
         );
         let _ = state.db.set_task_status(task_id, "failed", None);
         *handle.phase.lock() = "failed".into();

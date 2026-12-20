@@ -46,7 +46,7 @@ views.proxy = async (el) => {
       '<tr><td>' + p.proxyId + '</td><td class="mono">' + esc(p.url) + "</td><td>" + esc(p.kind) + "</td><td>" + esc(p.source) + "</td><td>" + stateLabel(p.status) + '</td><td class="mono">' + (p.latencyMs ?? "-") + "</td><td>" + (p.enabled ? badge("启用", "st-completed") : badge("停用", "tier")) + "</td><td>" + esc(p.remark || "") +
       '</td><td class="ops"><button class="btn btn-sm" data-pcheck="' + p.proxyId + '">检测</button><button class="btn btn-sm" data-ptoggle="' + p.proxyId + '" data-en="' + (p.enabled ? "1" : "0") + '">' + (p.enabled ? "停用" : "启用") + '</button><button class="btn btn-sm" data-pdel="' + p.proxyId + '">删除</button></td></tr>') +
     "</div></div>" +
-    '<div class="split"><div class="card"><div class="card-head"><b>mihomo / Clash 内核</b>' + (m.running ? badge("运行中", "st-completed") : badge("未运行", "tier")) + '</div><div class="card-body">' +
+    '<div class="split"><div class="card" id="clash-section"><div class="card-head"><b>mihomo / Clash 内核</b>' + (m.running ? badge("运行中", "st-completed") : badge("未运行", "tier")) + '</div><div class="card-body">' +
     '<div class="meta-row">' + badge("内核 " + (m.installed ? "已安装" : "未安装"), m.installed ? "st-completed" : "tier") + badge("启用代理 " + (m.enabledProxies ?? 0), "tier") + badge("mixed-port " + (m.mixedPort ?? 7890), "tier") + "</div>" +
     '<p class="hint">' + esc(m.note || "") + '</p><div style="margin:8px 0"><button class="btn btn-sm btn-primary" id="mh-cfg">生成并查看配置</button> <button class="btn btn-sm" id="mh-install">检测内核</button> <button class="btn btn-sm" id="mh-start">启动</button> <button class="btn btn-sm" id="mh-stop">停止</button></div>' +
     '<pre class="code" id="mh-yaml" style="display:none"></pre></div></div>' +
@@ -54,7 +54,7 @@ views.proxy = async (el) => {
     '<div class="meta-row">' + badge("代理地址 " + (mitm.proxyUrl || "-"), "tier") + badge("CA " + (mitm.caReady ? "就绪" : "未生成"), mitm.caReady ? "st-completed" : "tier") + badge("叶证书缓存 " + (mitm.leafCacheSize ?? 0), "tier") + "</div>" +
     '<div class="form-grid" style="margin:8px 0"><input id="mitm-port" value="0" placeholder="端口（0=随机）"/><button class="btn btn-primary" id="mitm-start">启动代理</button><button class="btn" id="mitm-stop">停止</button><button class="btn" id="mitm-ca">下载 CA 证书</button></div>' +
     '<p class="hint">客户端信任 ruoyi MITM CA 后，HTTPS 流量可被解密并落库到「流量与回放」（source=mitm_https / mitm_http）。</p></div></div></div>' +
-    '<div class="card"><div class="card-head"><b>SSH 跳板出口（' + egress.length + '）</b><span class="hint">任务出口回执在「任务管理」详情或 GET /business/task/{id}/egress 查看</span></div><div class="card-body">' +
+    '<div class="card" id="ssh-section"><div class="card-head"><b>SSH 跳板出口（' + egress.length + '）</b><span class="hint">任务出口回执在「任务管理」详情或 GET /business/task/{id}/egress 查看</span></div><div class="card-body">' +
     '<div class="form-grid" style="margin-bottom:8px"><input id="eg-name" placeholder="名称"/><input id="eg-host" placeholder="主机"/><input id="eg-port" value="22" placeholder="端口"/><input id="eg-user" placeholder="用户名"/><input id="eg-secret" type="password" placeholder="口令/密钥"/><button class="btn btn-primary" id="eg-add">新增</button></div>' +
     dataTable(["ID", "名称", "地址", "用户", "认证", "状态", "当前", "操作"], egress, (g) =>
       "<tr><td>" + g.egressId + "</td><td><b>" + esc(g.name) + '</b></td><td class="mono">' + esc(g.host) + ":" + g.port + "</td><td>" + esc(g.username) + "</td><td>" + esc(g.authType) + "</td><td>" + stateLabel(g.status) + "</td><td>" + (g.active ? badge("当前出口", "st-completed") : "-") +
@@ -150,12 +150,12 @@ views.redteam = async (el) => {
   const oastRows = oasts.data || [];
   const c2Badge = (s) => (s === "approved" || s === "done" || s === "active" ? badge(s, "st-completed") : s === "rejected" || s === "failed" || s === "disabled" ? badge(s, "st-failed") : badge(s, "tier"));
   el.innerHTML =
-    '<div class="card"><div class="card-head"><b>Listener 回连（' + listeners.length + '）</b><span class="hint">TCP 回连接收器，记录对端地址与首包预览</span></div><div class="card-body">' +
+    '<div class="card" id="c2-section"><div class="card-head"><b>Listener 回连（' + listeners.length + '）</b><span class="hint">TCP 回连接收器，记录对端地址与首包预览</span></div><div class="card-body">' +
     '<div class="form-grid" style="margin-bottom:8px"><input id="ln-name" placeholder="名称（可空）"/><input id="ln-port" value="0" placeholder="端口（0=随机）"/><button class="btn btn-primary" id="ln-start">启动 listener</button></div>' +
     dataTable(["名称", "监听地址", "会话数", "状态", "操作"], listeners, (l) =>
       '<tr><td><b>' + esc(l.name) + '</b></td><td class="mono">' + esc(l.addr) + "</td><td>" + l.sessions + '</td><td>' + badge("运行中", "st-completed") + '</td><td class="ops"><button class="btn btn-sm" data-lnsess="' + esc(l.name) + '">查看会话</button><button class="btn btn-sm" data-lnstop="' + esc(l.name) + '">停止</button></td></tr>') +
     '<pre class="code" id="ln-sessions" style="display:none;margin-top:8px"></pre></div></div>' +
-    '<div class="card"><div class="card-head"><b>原生 C2（HTTP Beacon · 人工审批）</b><span class="hint">植入体注册需审批；命令下发后需批准才会在下次轮询下发</span></div><div class="card-body">' +
+    '<div class="card" id="c2n-section"><div class="card-head"><b>原生 C2（HTTP Beacon · 人工审批）</b><span class="hint">植入体注册需审批；命令下发后需批准才会在下次轮询下发</span></div><div class="card-body">' +
     '<div class="form-grid" style="margin-bottom:8px"><input id="c2-name" placeholder="listener 名称（默认 native-http）"/><input id="c2-path" value="/c2/beacon" placeholder="Beacon 路径"/><select id="c2-mode"><option value="direct">direct</option><option value="manual">manual</option><option value="ssh">ssh</option></select><input id="c2-callback" placeholder="回调地址（manual 时使用，可空）"/><button class="btn btn-primary" id="c2-add">创建 C2 listener</button></div>' +
     dataTable(["ID", "名称", "Token", "路径", "状态", "操作"], c2Listeners, (l) =>
       "<tr><td>" + l.listenerId + "</td><td><b>" + esc(l.name) + '</b></td><td class="mono">' + esc(l.token) + '</td><td class="mono">' + esc(l.path) + "</td><td>" + c2Badge(l.status) +
@@ -171,8 +171,8 @@ views.redteam = async (el) => {
       "<tr><td>" + t.taskId + "</td><td>" + t.sessionId + '</td><td class="mono">' + esc(t.command) + "</td><td>" + c2Badge(t.status) + '</td><td class="mono">' + esc((t.output || "").slice(0, 80)) +
       '</td><td class="ops">' + (t.status === "pending" ? '<button class="btn btn-sm btn-primary" data-tapprove="' + t.taskId + '">批准</button><button class="btn btn-sm" data-tcancel="' + t.taskId + '">取消</button>' : "") + "</td></tr>") +
     "</div></div>" +
-    '<div class="split"><div class="card"><div class="card-head"><b>Payload Lab</b><span class="hint">模板渲染 + 静态风险扫描（仅授权演练）</span></div><div class="card-body">' +
-    '<div class="form-grid" style="margin-bottom:8px"><select id="pl-tpl">' + templates.map((t) => '<option value="' + esc(t.id) + '">' + esc(t.name) + "</option>").join("") + '</select><input id="pl-callback" placeholder="回调基地址（可空）"/><input id="pl-implant" placeholder="implantId（可空）"/><input id="pl-token" placeholder="C2/OAST token"/><input id="pl-lhost" placeholder="lhost"/><input id="pl-lport" placeholder="lport"/><button class="btn btn-primary" id="pl-build">构建</button></div>' +
+    '<div class="split"><div class="card" id="payload-section"><div class="card-head"><b>载荷实验室 · Payload Lab</b><span class="hint">模板渲染 + 静态风险扫描（仅授权演练）</span></div><div class="card-body">' +
+    '<div class="form-grid" style="margin-bottom:8px"><select id="pl-tpl">' + templates.map((t) => '<option value="' + esc(t.id) + '">' + esc(t.name) + "</option>").join("") + '</select><input id="pl-param" placeholder="模板参数 param（命令 / 参数名）"/><input id="pl-url" placeholder="模板参数 url（加载器地址）"/><select id="pl-enc"><option value="">不编码</option><option value="base64">base64</option><option value="hex">hex</option></select><input id="pl-callback" placeholder="回调基地址（可空）"/><input id="pl-implant" placeholder="implantId（可空）"/><input id="pl-token" placeholder="C2/OAST token"/><input id="pl-lhost" placeholder="lhost"/><input id="pl-lport" placeholder="lport"/><button class="btn btn-primary" id="pl-build">构建</button></div>' +
     '<pre class="code" id="pl-result" style="display:none"></pre>' +
     dataTable(["ID", "模板", "SHA256", "风险", "构建人", "时间", "操作"], buildRows, (b) =>
       "<tr><td>" + b.buildId + "</td><td>" + esc(b.template) + '</td><td class="mono">' + esc((b.sha256 || "").slice(0, 12)) + "</td><td>" + badge((b.scanResult && b.scanResult.risk) || "-", (b.scanResult && b.scanResult.risk) === "high" ? "st-failed" : "tier") +
@@ -220,6 +220,8 @@ views.redteam = async (el) => {
       const r = await api("/business/payload-lab/build", { method: "POST", body: {
         template: $("#pl-tpl").value, callback: $("#pl-callback").value.trim(), implant: $("#pl-implant").value.trim(),
         token: $("#pl-token").value.trim(), lhost: $("#pl-lhost").value.trim(), lport: Number($("#pl-lport").value) || 0,
+        params: { param: $("#pl-param").value.trim(), url: $("#pl-url").value.trim() },
+        param: $("#pl-param").value.trim(), url: $("#pl-url").value.trim(), encoding: $("#pl-enc").value,
       } });
       const d = r.data;
       const pre = $("#pl-result");

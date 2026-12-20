@@ -47,14 +47,32 @@ async function proxy(req, res) {
       init.body = Buffer.concat(chunks);
     }
     const upstream = await fetch(target, init);
-    const buf = Buffer.from(await upstream.arrayBuffer());
     const outHeaders = {};
     upstream.headers.forEach((v, k) => {
       if (["content-encoding", "content-length", "transfer-encoding", "connection"].includes(k.toLowerCase())) return;
       outHeaders[k] = v;
     });
     res.writeHead(upstream.status, outHeaders);
-    res.end(buf);
+    // 流式转发（SSE / 长连接 / 大文件下载）：逐块写出，避免整体缓冲导致日志流与活动流永远收不到数据
+    const isStream = String(outHeaders["content-type"] || "").includes("text/event-stream") || !upstream.body;
+    if (!upstream.body) return res.end();
+    const reader = upstream.body.getReader();
+    res.flushHeaders?.();
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value && value.length) {
+          if (!res.write(Buffer.from(value))) {
+            await new Promise((resolve) => res.once("drain", resolve));
+          }
+          if (isStream) res.flushHeaders?.();
+        }
+      }
+    } catch (e) {
+      // 客户端提前断开或上游中断：结束响应即可
+    }
+    res.end();
   } catch (err) {
     sendJson(res, 502, { code: 502, msg: "后端不可达（本地 dev-server）：" + String(err), backend: BACKEND_ORIGIN });
   }
