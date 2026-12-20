@@ -3312,6 +3312,34 @@ pub async fn llm_records(
             params.push(json!(a.trim()));
         }
     }
+    if let Some(k) = q.get("keyword").or_else(|| q.get("q")) {
+        let k = k.trim();
+        if !k.is_empty() {
+            where_sql.push_str(
+                " AND (agent LIKE ? OR profile_name LIKE ? OR model LIKE ? OR error LIKE ? OR role LIKE ?)",
+            );
+            for _ in 0..5 {
+                params.push(json!(format!("%{k}%")));
+            }
+        }
+    }
+    if let Some(f) = q.get("failed") {
+        if f == "1" || f.eq_ignore_ascii_case("true") {
+            where_sql.push_str(" AND status <> 'success'");
+        }
+    }
+    let paged = q.contains_key("page") || q.contains_key("pageSize");
+    let page = q
+        .get("page")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let page_size = q
+        .get("pageSize")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(limit)
+        .clamp(1, 200);
+    let offset = if paged { (page - 1) * page_size } else { 0 };
     let raw = q
         .get("raw")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -3322,11 +3350,68 @@ pub async fn llm_records(
         ""
     };
     let sql = format!(
-        "SELECT call_id AS callId, task_id AS taskId, agent, role, profile_id AS profileId, profile_name AS profileName, model, status, error, prompt_tokens AS promptTokens, completion_tokens AS completionTokens, total_tokens AS totalTokens, latency_ms AS latencyMs, cost_usd AS costUsd{raw_cols}, create_time AS createTime FROM biz_llm_call WHERE {where_sql} ORDER BY call_id DESC LIMIT ?"
+        "SELECT call_id AS callId, task_id AS taskId, agent, role, profile_id AS profileId, profile_name AS profileName, model, status, error, prompt_tokens AS promptTokens, completion_tokens AS completionTokens, total_tokens AS totalTokens, latency_ms AS latencyMs, cost_usd AS costUsd{raw_cols}, create_time AS createTime FROM biz_llm_call WHERE {where_sql} ORDER BY call_id DESC LIMIT ? OFFSET ?"
     );
-    params.push(json!(limit));
-    let rows = state.db.query_json(&sql, &params).map_err(db_err)?;
-    json_ok(RuoYi::ok_data(Value::Array(rows)))
+    let mut p2 = params.clone();
+    p2.push(json!(page_size));
+    p2.push(json!(offset));
+    let rows = state.db.query_json(&sql, &p2).map_err(db_err)?;
+    if paged {
+        let total = state
+            .db
+            .query_i64(
+                &format!("SELECT COUNT(*) FROM biz_llm_call WHERE {where_sql}"),
+                &params,
+            )
+            .unwrap_or(0);
+        json_ok(RuoYi::ok_data(json!({
+            "rows": rows,
+            "total": total,
+            "page": page,
+            "pageSize": page_size
+        })))
+    } else {
+        json_ok(RuoYi::ok_data(Value::Array(rows)))
+    }
+}
+
+/// 删除某任务的全部对话（会话 + 消息），用于 LLM 录制页「删除任务对话」。
+pub async fn llm_delete_task_chat(
+    State(state): State<AppState>,
+    Extension(user): Extension<CurrentUser>,
+    Json(body): Json<Value>,
+) -> ApiResp {
+    require(&user, "business:task:edit")?;
+    let task_id = body.get("taskId").and_then(|v| v.as_i64()).unwrap_or(0);
+    if task_id <= 0 {
+        return Err(ApiError::bad_request("taskId 不能为空"));
+    }
+    let msgs = state
+        .db
+        .execute(
+            "DELETE FROM biz_conversation_message WHERE conversation_id IN (SELECT conversation_id FROM biz_conversation WHERE task_id = ?)",
+            &[json!(task_id)],
+        )
+        .map_err(db_err)?;
+    let convs = state
+        .db
+        .execute(
+            "DELETE FROM biz_conversation WHERE task_id = ?",
+            &[json!(task_id)],
+        )
+        .map_err(db_err)?;
+    crate::engine::record_activity(
+        &state,
+        task_id,
+        "chat_delete",
+        &user.user_name,
+        &format!("删除任务 #{task_id} 的对话：会话 {convs} 个，消息 {msgs} 条"),
+        json!({ "conversations": convs, "messages": msgs }),
+    );
+    json_ok(RuoYi::ok_msg_data(
+        &format!("已删除任务 #{task_id} 的对话（会话 {convs} 个，消息 {msgs} 条）"),
+        json!({ "conversations": convs, "messages": msgs }),
+    ))
 }
 
 pub async fn llm_quota_refresh(

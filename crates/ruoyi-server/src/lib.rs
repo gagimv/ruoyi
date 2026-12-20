@@ -1040,6 +1040,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/business/llm/records", get(routes::platform2::llm_records))
         .route(
+            "/business/llm/records/delete-task-chat",
+            post(routes::platform2::llm_delete_task_chat),
+        )
+        .route(
             "/business/llm/quota/refresh",
             post(routes::platform2::llm_quota_refresh),
         )

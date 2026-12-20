@@ -23,6 +23,7 @@ import { registerTrafficViews } from "./views-traffic.js";
 import { registerAgentsViews } from "./views-agents.js";
 import { registerIntelViews } from "./views-intel.js";
 import { registerFindingsViews } from "./views-findings.js";
+import { registerPojunViews } from "./views-pojun.js";
 import { registerAdminViews } from "./views-admin.js";
 import { CHAT_SEND_MODE_OPTIONS, chatSendModeHint, getChatSendMode, setChatSendMode, shouldSubmitOnKey, subscribeChatSendMode } from "./chat-prefs.js";
 
@@ -180,11 +181,12 @@ function statusBadge(s) {
 }
 
 function dataTable(cols, rows, renderRow, empty = "暂无数据") {
-  if (!rows || !rows.length) return '<div class="empty">' + esc(empty) + "</div>";
+  const head = "<thead><tr>" + cols.map((c) => "<th>" + esc(c) + "</th>").join("") + "</tr></thead>";
+  if (!rows || !rows.length) {
+    return '<div class="table-wrap"><table class="data">' + head + '<tbody><tr><td colspan="' + cols.length + '" class="empty">' + esc(empty) + "</td></tr></tbody></table></div>";
+  }
   return (
-    '<div class="table-wrap"><table class="data"><thead><tr>' +
-    cols.map((c) => "<th>" + esc(c) + "</th>").join("") +
-    "</tr></thead><tbody>" +
+    '<div class="table-wrap"><table class="data">' + head + "<tbody>" +
     rows.map(renderRow).join("") +
     "</tbody></table></div>"
   );
@@ -949,7 +951,7 @@ async function navigate(raw) {
   const known = new Set([...NAV.flatMap((g) => g.items.map((it) => it.key)), "workbench", "chat", "commands", "logs", "notfound"]);
   if (!known.has(page)) {
     state.page = "notfound";
-    if (views.notfound) await views.notfound(content, { path });
+    if (views.notfound) await views.notfound(content, { path: "#/" + page });
     return;
   }
   state.page = page;
@@ -976,9 +978,12 @@ const views = {};
 
 views.notfound = async (el, params = {}) => {
   const path = params.path || "";
+  const hint = path
+    ? "地址 " + path + " 没有对应页面，请检查链接或使用下方按钮返回。"
+    : t("error.notfound.hint", "地址没有对应页面，请检查链接或使用下方按钮返回。");
   el.innerHTML =
     '<div class="card"><div class="card-head"><b>' + esc(t("error.notfound.title", "页面不存在")) + '</b></div><div class="card-body">' +
-    '<p class="hint">' + esc(t("error.notfound.hint", "地址 " + path + " 没有对应页面，请检查链接或使用下方按钮返回。")) + '</p>' +
+    '<p class="hint">' + esc(hint) + '</p>' +
     '<div class="ops"><button class="btn btn-primary" id="nf-home">' + esc(t("error.notfound.home", "返回首页")) + '</button><button class="btn" id="nf-retry">' + esc(t("common.retry", "重试")) + '</button></div></div></div>';
   $("#nf-home").onclick = () => (location.hash = "#/dashboard");
   $("#nf-retry").onclick = () => navigate(state.page || "dashboard");
@@ -3303,6 +3308,9 @@ registerAdminViews({ views, api, esc, dataTable, badge, toast, openModal, closeM
   views.c2 = aliasView("redteam", "#c2-section");
   views.payload = aliasView("redteam", "#payload-section");
   views["asset-intercept"] = aliasView("intercept", "#asset-intercept-section");
+
+  // 原版 Pojun 页面补齐：发现 / LLM 录制 / 通知推送 / 系统配置版本更新 / Agent 全链路
+  registerPojunViews(ctx);
 }
 
 // ---------------- 启动 ----------------

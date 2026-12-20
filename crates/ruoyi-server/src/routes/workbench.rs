@@ -2464,6 +2464,8 @@ const EDITABLE_KEYS: &[(&str, &str)] = &[
         "范围自动审批策略（all/covered/off）",
     ),
     ("biz.traffic.retention_days", "流量保留天数（0=关闭）"),
+    ("biz.update.proxy", "版本更新专用代理（留空跟随回退链）"),
+    ("biz.update.mirror", "版本更新下载镜像候选（逗号分隔）"),
     ("biz.scheduler.peak_valley", "峰谷调度配置 JSON"),
     (
         "sys.admin.hostAllow",
