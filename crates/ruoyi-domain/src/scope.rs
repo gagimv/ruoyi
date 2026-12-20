@@ -96,8 +96,7 @@ fn host_matches_target(host: &str, target: &str, include_subdomains: bool) -> bo
     }
     if let Some(base) = t.strip_prefix("*.") {
         let base = base.trim_end_matches('.');
-        return !base.is_empty()
-            && (host == base || host.ends_with(&format!(".{base}")));
+        return !base.is_empty() && (host == base || host.ends_with(&format!(".{base}")));
     }
     if host == t {
         return true;

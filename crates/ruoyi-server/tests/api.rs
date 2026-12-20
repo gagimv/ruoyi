@@ -1632,7 +1632,11 @@ async fn task_creation_expands_wildcard_scope_and_persists_advanced_options() {
             &[json!(task_id)],
         )
         .unwrap();
-    assert_eq!(scopes.len(), 1, "wildcard scope must be registered: {scopes:?}");
+    assert_eq!(
+        scopes.len(),
+        1,
+        "wildcard scope must be registered: {scopes:?}"
+    );
     assert_eq!(scopes[0]["target"], "*.qiumeiapp.com");
     assert_eq!(scopes[0]["state"], "approved");
     assert!(ruoyi_domain::scope_allows_host(

@@ -390,8 +390,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/business/task", put(routes::business::task_edit))
         .route(
             "/business/task/upload",
-            post(routes::business::task_upload)
-                .layer(axum::extract::DefaultBodyLimit::disable()),
+            post(routes::business::task_upload).layer(axum::extract::DefaultBodyLimit::disable()),
         )
         .route("/business/task/{task_id}/run", post(routes::run::task_run))
         .route(
@@ -773,8 +772,7 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/business/task/{task_id}/artifacts",
             get(routes::tools::artifact_list).post(
-                routes::tools::artifact_upload
-                    .layer(axum::extract::DefaultBodyLimit::disable()),
+                routes::tools::artifact_upload.layer(axum::extract::DefaultBodyLimit::disable()),
             ),
         )
         .route(
