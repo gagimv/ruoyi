@@ -116,23 +116,39 @@ pub fn heuristic_plan(goal: &str, target: &str, asset_ids: &[i64]) -> Vec<Planne
     } else {
         format!("验证目标核心业务接口的安全边界：{goal}")
     };
-    vec![
-        PlannedIntent {
-            summary: format!("资产梳理与接口探测（{target}）"),
+    // `*.root.example` 表示根域名及其所有层级的子域名：先展开实际存在的子域，
+    // 再逐个探测，不能把通配符当作字面主机名。
+    let wildcard_root = target
+        .trim()
+        .to_lowercase()
+        .strip_prefix("*.")
+        .map(|s| s.trim_end_matches('.').to_string());
+    let mut plans = Vec::new();
+    if let Some(root) = wildcard_root {
+        plans.push(PlannedIntent {
+            summary: format!(
+                "按授权范围 *.{root} 递归枚举所有层级子域名（含根域名 {root}），逐个验证可达性并登记为资产"
+            ),
             asset_ids: asset_ids.to_vec(),
             parents: vec![],
-        },
-        PlannedIntent {
-            summary: verify,
-            asset_ids: asset_ids.to_vec(),
-            parents: vec![],
-        },
-        PlannedIntent {
-            summary: "登记证据、完成证据分级并生成中文报告".into(),
-            asset_ids: asset_ids.to_vec(),
-            parents: vec![],
-        },
-    ]
+        });
+    }
+    plans.push(PlannedIntent {
+        summary: format!("资产梳理与接口探测（{target}）"),
+        asset_ids: asset_ids.to_vec(),
+        parents: vec![],
+    });
+    plans.push(PlannedIntent {
+        summary: verify,
+        asset_ids: asset_ids.to_vec(),
+        parents: vec![],
+    });
+    plans.push(PlannedIntent {
+        summary: "登记证据、完成证据分级并生成中文报告".into(),
+        asset_ids: asset_ids.to_vec(),
+        parents: vec![],
+    });
+    plans
 }
 
 // ==================== 目标闸门 ====================

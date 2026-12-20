@@ -230,7 +230,7 @@
   "settings.pref.hint": "发送快捷键仅保存在本地浏览器，跨标签页 / 跨页面实时同步；中文输入法组合输入期间不会误发送",
   "settings.pref.sendMode": "对话发送方式",
   "settings.art.title": "附件配额与文档预览",
-  "settings.art.hint": "对齐后台可配置：附件数量 / 容量上限（0=不限制）与多页预览最大页数",
+  "settings.art.hint": "默认不限制数量与容量；留空或 0 表示不限制，仅填写正数才启用配额",
   "settings.art.count": "每任务附件数量上限",
   "settings.art.mb": "每任务容量上限（MB）",
   "settings.art.pages": "文档预览最大页数",

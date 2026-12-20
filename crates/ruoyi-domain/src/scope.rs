@@ -3,7 +3,10 @@
 //! - **授权谓词**：`state == "approved" && source != "auto"`
 //! - **覆盖谓词**：`state == "approved" || state == "coverage"`
 //! - Agent 申请的范围默认落 `pending`（`source="agent"`），批准前不放行；
-//! - 拒绝公共后缀、通配符与过宽网段（IPv4 前缀 < 16 拒绝）。
+//! - 拒绝公共后缀与过宽网段（IPv4 前缀 < 16 拒绝）；
+//! - 支持前导通配符 `*.example.com`：按实际递归匹配所有层级的子域名
+//!   （`a.example.com`、`a.b.example.com`、`a.b.c.example.com` …），
+//!   同时包含根域名本身。其它形式的通配符（如 `foo.*.com`）一律拒绝。
 
 use crate::models::ScopeEntry;
 
@@ -24,42 +27,82 @@ pub fn is_covered(state: &str) -> bool {
 }
 
 /// 校验范围条目的合法性；返回规范化后的目标字符串。
+///
+/// 仅接受前导通配符 `*.example.com`（域名/主机类型），表示根域名及其所有层级子域名；
+/// 其它形式的 `*` 一律拒绝。CIDR / URL 类型不接受通配符。
 pub fn validate_scope_entry(target: &str, scope_type: &str) -> Result<String, String> {
     let t = target.trim().to_lowercase();
     if t.is_empty() {
         return Err("范围目标不能为空".into());
     }
-    if t == "*" || t.contains('*') {
-        return Err("范围目标不允许使用通配符".into());
-    }
+    // 只允许 `*.` 前导通配符，且剩余部分不能再出现 `*`。
+    let (wildcard, base) = if let Some(rest) = t.strip_prefix("*.") {
+        if rest.is_empty() || rest.contains('*') {
+            return Err("范围目标只允许 *.example.com 形式的前导通配符".into());
+        }
+        (true, rest.to_string())
+    } else {
+        if t.contains('*') {
+            return Err("范围目标只允许 *.example.com 形式的前导通配符".into());
+        }
+        (false, t.clone())
+    };
     match scope_type {
         "cidr" => {
-            validate_cidr(&t)?;
-            Ok(t)
+            if wildcard {
+                return Err("CIDR 范围不支持通配符".into());
+            }
+            validate_cidr(&base)?;
+            Ok(base)
         }
         "domain" => {
-            let d = normalize_host(&t);
+            let d = normalize_host(&base);
             validate_domain(&d)?;
-            Ok(d)
+            Ok(if wildcard { format!("*.{d}") } else { d })
         }
         "host" => {
-            let h = normalize_host(&t);
+            let h = normalize_host(&base);
             if parse_ipv4(&h).is_some() {
+                if wildcard {
+                    return Err("IP 主机范围不支持通配符".into());
+                }
                 Ok(h)
             } else {
                 validate_domain(&h)?;
-                Ok(h)
+                Ok(if wildcard { format!("*.{h}") } else { h })
             }
         }
         "url" => {
-            let h = extract_host(&t).ok_or_else(|| "URL 缺少合法主机名".to_string())?;
+            if wildcard {
+                return Err("URL 范围不支持通配符".into());
+            }
+            let h = extract_host(&base).ok_or_else(|| "URL 缺少合法主机名".to_string())?;
             if parse_ipv4(&h).is_none() {
                 validate_domain(&h)?;
             }
-            Ok(t)
+            Ok(base)
         }
         other => Err(format!("不支持的范围类型: {other}")),
     }
+}
+
+/// host 是否命中范围目标。前导通配符 `*.example.com` 递归匹配
+/// `a.example.com` / `a.b.example.com` / `a.b.c.example.com` 等所有层级，
+/// 并包含根域名本身；非通配符保持原有精确或后缀匹配语义。
+fn host_matches_target(host: &str, target: &str, include_subdomains: bool) -> bool {
+    let t = normalize_host(target);
+    if t.is_empty() {
+        return false;
+    }
+    if let Some(base) = t.strip_prefix("*.") {
+        let base = base.trim_end_matches('.');
+        return !base.is_empty()
+            && (host == base || host.ends_with(&format!(".{base}")));
+    }
+    if host == t {
+        return true;
+    }
+    include_subdomains && host.ends_with(&format!(".{t}"))
 }
 
 pub fn normalize_host(raw: &str) -> String {
@@ -206,14 +249,12 @@ pub fn scope_allows_host(entries: &[ScopeEntry], host: &str) -> bool {
         let target = e.target.trim().to_lowercase();
         match e.scope_type.as_str() {
             "host" => {
-                let t = normalize_host(&target);
-                if t == h {
+                if host_matches_target(&h, &target, false) {
                     return true;
                 }
             }
             "domain" => {
-                let t = normalize_host(&target);
-                if h == t || h.ends_with(&format!(".{t}")) {
+                if host_matches_target(&h, &target, true) {
                     return true;
                 }
             }
@@ -279,11 +320,30 @@ mod tests {
         assert!(validate_scope_entry("api.example.com", "domain").is_ok());
         assert!(validate_scope_entry("com", "domain").is_err());
         assert!(validate_scope_entry("com.cn", "domain").is_err());
-        assert!(validate_scope_entry("*.example.com", "domain").is_err());
+        // 前导通配符合法；其它形式/公共后缀通配非法
+        assert_eq!(
+            validate_scope_entry("*.example.com", "domain").unwrap(),
+            "*.example.com"
+        );
+        assert!(validate_scope_entry("*.com", "domain").is_err());
+        assert!(validate_scope_entry("foo.*.example.com", "domain").is_err());
+        assert!(validate_scope_entry("foo*.example.com", "domain").is_err());
+        assert!(validate_scope_entry("*.example.com", "cidr").is_err());
         assert!(validate_scope_entry("10.0.0.0/24", "cidr").is_ok());
         assert!(validate_scope_entry("10.0.0.0/8", "cidr").is_err());
         assert!(validate_scope_entry("0.0.0.0/0", "cidr").is_err());
         assert!(validate_scope_entry("http://shop.example.com:8080/a", "url").is_ok());
+    }
+
+    #[test]
+    fn scope_wildcard_matches_all_subdomain_levels() {
+        let entries = vec![entry("*.qiumeiapp.com", "domain", "approved", "manual")];
+        assert!(scope_allows_host(&entries, "qiumeiapp.com"));
+        assert!(scope_allows_host(&entries, "www.qiumeiapp.com"));
+        assert!(scope_allows_host(&entries, "a.b.qiumeiapp.com"));
+        assert!(scope_allows_host(&entries, "a.b.c.d.qiumeiapp.com"));
+        assert!(!scope_allows_host(&entries, "evilqiumeiapp.com"));
+        assert!(!scope_allows_host(&entries, "qiumeiapp.com.evil.com"));
     }
 
     #[test]

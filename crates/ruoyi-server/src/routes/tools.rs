@@ -1346,22 +1346,19 @@ pub async fn finding_lineage(
 
 // ==================== 证据附件 artifacts ====================
 
-/// 附件配额（可后台配置）：`biz.artifact.max_count`（默认 200 个，0=不限制）、
-/// `biz.artifact.max_bytes`（默认 50 MiB，0=不限制）。
+/// 附件配额（可后台配置）：`biz.artifact.max_count` 与 `biz.artifact.max_bytes`。
+/// 默认均为 0（不限制数量与容量）；只有显式配置为大于 0 时才执行配额检查。
 pub fn artifact_quota(state: &AppState) -> (i64, i64) {
-    let g = |k: &str, d: i64| {
+    let g = |k: &str| {
         state
             .settings
             .lock()
             .get(k)
             .and_then(|v| v.parse::<i64>().ok())
             .filter(|v| *v >= 0)
-            .unwrap_or(d)
+            .unwrap_or(0)
     };
-    (
-        g("biz.artifact.max_count", 200),
-        g("biz.artifact.max_bytes", 50 * 1024 * 1024),
-    )
+    (g("biz.artifact.max_count"), g("biz.artifact.max_bytes"))
 }
 
 /// POST /business/task/{task_id}/artifacts — multipart 上传（字段 file，可选字段 findingId）

@@ -27,7 +27,10 @@ export function createTaskWizard({ humanUI, api, apiMultipart, esc, toast, navig
   /** 打开新建任务向导 */
   async function openTaskQuickCreate() {
     let templates = [];
+    let profiles = [];
     try { const r = await api("/business/task-template/list"); templates = r.data || []; } catch {}
+    // LLM 配置链：创建时即可绑定通道，避免任务创建后因未绑定而卡在通道池路由。
+    try { const r = await api("/business/llm/profile/list"); profiles = r.data || []; } catch {}
     const f = {
       step: 1,
       templateId: "",
@@ -38,6 +41,13 @@ export function createTaskWizard({ humanUI, api, apiMultipart, esc, toast, navig
       mode: "llm",
       category: "默认",
       babelTier: "BT-L2",
+      llmProfileId: 0,
+      timeoutMin: "",
+      maxRounds: 0,
+      tokenBudget: 0,
+      usdBudget: 0,
+      minuteBudget: 0,
+      seedFirstIntent: false,
       draftId: "",
       uploadCount: 0,
       uploading: false,
@@ -95,7 +105,29 @@ export function createTaskWizard({ humanUI, api, apiMultipart, esc, toast, navig
         humanUI.field("分类", '<input class="hu-input" id="w-category" value="' + esc(f.category) + '"/>') +
         "</div>" +
         humanUI.field("BabelTele 档位", '<select class="hu-input" id="w-tier">' +
-          ["BT-L2", "BT-L1", "BT-L3"].map((x) => '<option value="' + x + '"' + (f.babelTier === x ? " selected" : "") + ">" + x + "</option>").join("") + "</select>");
+          ["BT-L2", "BT-L1", "BT-L3"].map((x) => '<option value="' + x + '"' + (f.babelTier === x ? " selected" : "") + ">" + x + "</option>").join("") + "</select>") +
+        // LLM 配置链：对齐 Pojun 新建任务弹窗，按列表顺序故障转移；首项绑定为任务通道。
+        humanUI.field("LLM 配置链", '<select class="hu-input" id="w-llm-profile">' +
+          '<option value="0"' + (f.llmProfileId === 0 ? " selected" : "") + ">自动路由（按角色 / 通道池优先级）</option>" +
+          profiles.map((p) => '<option value="' + esc(p.profileId) + '"' + (f.llmProfileId === Number(p.profileId) ? " selected" : "") + ">" +
+            esc(p.profileName || ("通道 " + p.profileId)) + " · " + esc(p.model || "-") + (p.status === "0" || p.isDefault ? "（默认）" : "") + "</option>").join("") +
+          "</select>",
+          profiles.length === 0
+            ? "尚未配置通道：请先到「LLM 通道池」新增并激活，否则任务无法推进"
+            : "按通道池顺序故障转移；选择后本任务优先使用该通道",
+          profiles.length === 0) +
+        '<div class="hu-grid-2">' +
+        humanUI.field("任务超时（分钟，0=不限）", '<input class="hu-input" id="w-timeout" type="number" min="0" value="' + esc(f.timeoutMin) + '" placeholder="留空 = 不限时"/>', "到点后优雅收尾并进入 timeout 终态") +
+        humanUI.field("最大轮次（0=默认）", '<input class="hu-input" id="w-max-rounds" type="number" min="0" value="' + esc(f.maxRounds) + '"/>') +
+        "</div>" +
+        '<div class="hu-grid-2">' +
+        humanUI.field("Token 预算（0=不限）", '<input class="hu-input" id="w-token-budget" type="number" min="0" value="' + esc(f.tokenBudget) + '"/>') +
+        humanUI.field("USD 预算（0=不限）", '<input class="hu-input" id="w-usd-budget" type="number" min="0" step="0.01" value="' + esc(f.usdBudget) + '"/>') +
+        "</div>" +
+        humanUI.field("分钟预算（0=不限）", '<input class="hu-input" id="w-minute-budget" type="number" min="0" value="' + esc(f.minuteBudget) + '"/>') +
+        '<label class="hu-check" style="display:flex;align-items:center;gap:8px;margin-top:8px">' +
+          '<input type="checkbox" id="w-seed-first"' + (f.seedFirstIntent ? " checked" : "") + "/> 直接下发首个意图（描述+目标）" +
+          '<span class="hu-hint">开启后 worker 免等首轮规划直接开跑</span></label>';
     }
 
     function renderStep3() {
@@ -106,6 +138,10 @@ export function createTaskWizard({ humanUI, api, apiMultipart, esc, toast, navig
         '<div class="hu-hint">描述：' + esc(f.description || "(空)") + "</div>" +
         '<div class="hu-hint">验收目标：' + esc(f.goal || "(空)") + "</div>" +
         '<div class="hu-hint">分类：' + esc(f.category) + " · 档位：" + esc(f.babelTier) + "</div>" +
+        '<div class="hu-hint">LLM 通道：' + esc((profiles.find((p) => Number(p.profileId) === f.llmProfileId) || {}).profileName || "自动路由") +
+          " · 超时：" + (Number(f.timeoutMin) > 0 ? esc(f.timeoutMin) + " 分钟" : "不限") +
+          " · 最大轮次：" + (Number(f.maxRounds) > 0 ? esc(f.maxRounds) : "默认") + "</div>" +
+        (f.seedFirstIntent ? '<div class="hu-hint">已开启「直接下发首个意图」，worker 创建后立即可开跑</div>' : "") +
         (f.uploadCount > 0 ? '<div class="hu-hint">已附带 ' + f.uploadCount + " 个上传文件（路径已写入描述，创建后迁入任务工作目录）</div>" : "") +
         "</div>" +
         (f.templateId ? '<p class="hu-hint">将套用模板 Playbook，创建时自动写入初始意图。</p>' : '<p class="hu-hint">未选模板：将创建一个空任务，可在工作台添加意图。</p>') +
@@ -117,7 +153,13 @@ export function createTaskWizard({ humanUI, api, apiMultipart, esc, toast, navig
       const set = (k, id) => { const x = v(id); if (x !== undefined) f[k] = x; };
       set("name", "w-name"); set("target", "w-target"); set("description", "w-desc");
       set("goal", "w-goal"); set("mode", "w-mode"); set("category", "w-category");
+      set("timeoutMin", "w-timeout"); set("maxRounds", "w-max-rounds");
+      set("tokenBudget", "w-token-budget"); set("usdBudget", "w-usd-budget");
+      set("minuteBudget", "w-minute-budget");
       const t = v("w-tier"); if (t) f.babelTier = t;
+      const p = v("w-llm-profile"); if (p !== undefined) f.llmProfileId = Number(p) || 0;
+      const cb = document.getElementById("w-seed-first");
+      if (cb) f.seedFirstIntent = !!cb.checked;
     }
 
     async function uploadFiles(files) {
@@ -154,6 +196,19 @@ export function createTaskWizard({ humanUI, api, apiMultipart, esc, toast, navig
     async function create() {
       sync();
       if (!f.name.trim() || !f.target.trim() || !f.goal.trim()) { toast("请填写任务名称、目标与验收目标", "err"); return; }
+      if (profiles.length > 0 && f.llmProfileId === 0) {
+        toast("请选择一个 LLM 通道（或先到「LLM 通道池」配置通道）", "err");
+        return;
+      }
+      const advanced = {
+        llmProfileId: f.llmProfileId,
+        timeoutSeconds: Math.max(0, Math.floor(Number(f.timeoutMin) || 0)) * 60,
+        maxRounds: Math.max(0, Math.floor(Number(f.maxRounds) || 0)),
+        tokenBudget: Math.max(0, Math.floor(Number(f.tokenBudget) || 0)),
+        usdBudget: Math.max(0, Number(f.usdBudget) || 0),
+        minuteBudget: Math.max(0, Math.floor(Number(f.minuteBudget) || 0)),
+        seedFirstIntent: !!f.seedFirstIntent,
+      };
       try {
         let r;
         if (f.templateId) {
@@ -161,12 +216,14 @@ export function createTaskWizard({ humanUI, api, apiMultipart, esc, toast, navig
             templateId: Number(f.templateId), taskName: f.name.trim(), target: f.target.trim(),
             description: f.description, goal: f.goal, mode: f.mode, category: f.category, babelTier: f.babelTier,
             uploadDraftId: f.draftId || undefined,
+            ...advanced,
           }});
         } else {
           r = await api("/business/task", { method: "POST", body: {
             taskName: f.name.trim(), target: f.target.trim(), goal: f.goal,
             description: f.description, mode: f.mode, category: f.category || "默认", babelTier: f.babelTier,
             uploadDraftId: f.draftId || undefined,
+            ...advanced,
           }});
         }
         toast("任务创建成功 #" + (r.data?.taskId ?? ""));

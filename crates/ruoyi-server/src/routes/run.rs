@@ -311,6 +311,13 @@ pub(crate) fn ensure_assets(state: &AppState, task: &Task) -> Result<(), ApiErro
     }
     let host =
         ruoyi_domain::scope::extract_host(&task.target).unwrap_or_else(|| task.target.clone());
+    // `*.example.com` 不能作为真实主机去探测：落库为根域名 example.com，
+    // 所有层级的子域名由侦察阶段实际发现后入库，并由 scope 通配符递归放行。
+    let host = host
+        .strip_prefix("*.")
+        .unwrap_or(&host)
+        .trim_end_matches('.')
+        .to_string();
     let port = task
         .target
         .split("://")

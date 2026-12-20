@@ -1592,3 +1592,86 @@ async fn tunnel_cors_and_session_persistence() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn task_creation_expands_wildcard_scope_and_persists_advanced_options() {
+    let _guard = lock_tests();
+    let (state, dir) = test_state();
+    let app = build_router(state.clone());
+    let token = login(&app, "admin", "admin123").await;
+
+    // 前导通配符目标：必须成功登记为 approved 范围，匹配任意层级子域。
+    let (_, created) = call(
+        &app,
+        Method::POST,
+        "/business/task",
+        Some(&token),
+        Some(json!({
+            "taskName": "通配范围任务",
+            "target": "*.qiumeiapp.com",
+            "goal": "枚举所有子域名",
+            "description": "授权范围 *.qiumeiapp.com",
+            "mode": "llm",
+            "llmProfileId": 0,
+            "timeoutSeconds": 1800,
+            "maxRounds": 6,
+            "tokenBudget": 100000,
+            "usdBudget": 2.5,
+            "minuteBudget": 45,
+            "seedFirstIntent": true
+        })),
+    )
+    .await;
+    assert_eq!(created["code"], 200, "{created}");
+    let task_id = created["data"]["taskId"].as_i64().unwrap();
+
+    let scopes = state
+        .db
+        .query_json(
+            "SELECT target, scope_type AS scopeType, state FROM biz_scope WHERE task_id = ?",
+            &[json!(task_id)],
+        )
+        .unwrap();
+    assert_eq!(scopes.len(), 1, "wildcard scope must be registered: {scopes:?}");
+    assert_eq!(scopes[0]["target"], "*.qiumeiapp.com");
+    assert_eq!(scopes[0]["state"], "approved");
+    assert!(ruoyi_domain::scope_allows_host(
+        &[ruoyi_domain::ScopeEntry {
+            target: scopes[0]["target"].as_str().unwrap().into(),
+            scope_type: scopes[0]["scopeType"].as_str().unwrap().into(),
+            state: scopes[0]["state"].as_str().unwrap().into(),
+            source: "manual".into(),
+            ..Default::default()
+        }],
+        "a.b.c.qiumeiapp.com"
+    ));
+
+    // 高级配置落库
+    let opts = state
+        .db
+        .query_one(
+            "SELECT timeout_seconds AS timeoutSeconds, max_rounds AS maxRounds, \
+             token_budget AS tokenBudget, usd_budget AS usdBudget, minute_budget AS minuteBudget \
+             FROM biz_task WHERE task_id = ?",
+            &[json!(task_id)],
+        )
+        .unwrap()
+        .expect("task row");
+    assert_eq!(opts["timeoutSeconds"], 1800, "{opts}");
+    assert_eq!(opts["maxRounds"], 6, "{opts}");
+    assert_eq!(opts["tokenBudget"], 100000, "{opts}");
+    assert_eq!(opts["usdBudget"], 2.5, "{opts}");
+    assert_eq!(opts["minuteBudget"], 45, "{opts}");
+
+    // 种子意图已下发
+    let intents = state
+        .db
+        .query_i64(
+            "SELECT COUNT(*) FROM biz_intent WHERE task_id = ? AND state = 'open'",
+            &[json!(task_id)],
+        )
+        .unwrap();
+    assert!(intents >= 1, "seedFirstIntent must create an open intent");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

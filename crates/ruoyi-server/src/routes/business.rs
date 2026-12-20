@@ -171,6 +171,104 @@ pub async fn task_get(
     })))
 }
 
+/// 应用新建任务表单里的高级配置：LLM 配置链（首个 profile 绑定任务）、
+/// 任务超时、预算、最大轮次以及「直接下发首个意图」。
+///
+/// 对齐 Pojun 新建任务弹窗：这些字段在创建时一次性落库，之后仍可在工作台调整。
+pub(crate) fn apply_task_advanced_options(
+    state: &AppState,
+    task_id: i64,
+    body: &Value,
+    task: &Task,
+) -> Result<(), ApiError> {
+    // `llmProfileId` 优先；兼容 Pojun 的 `llmProfileIds` 链，取其首项作为任务绑定通道。
+    let mut llm_profile_id = body
+        .get("llmProfileId")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    if llm_profile_id <= 0 {
+        llm_profile_id = body
+            .get("llmProfileIds")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+    }
+    let timeout_seconds = body
+        .get("timeoutSeconds")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+        .max(0);
+    let max_rounds = body
+        .get("maxRounds")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+        .max(0);
+    let token_budget = body
+        .get("tokenBudget")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+        .max(0);
+    let usd_budget = body
+        .get("usdBudget")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0)
+        .max(0.0);
+    let minute_budget = body
+        .get("minuteBudget")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+        .max(0);
+
+    state
+        .db
+        .execute(
+            "UPDATE biz_task SET llm_profile_id = ?::bigint, timeout_seconds = ?::bigint, \
+             max_rounds = CASE WHEN ?::bigint > 0 THEN ?::bigint ELSE max_rounds END, \
+             token_budget = ?::bigint, usd_budget = ?::double precision, minute_budget = ?::bigint \
+             WHERE task_id = ?::bigint",
+            &[
+                json!(llm_profile_id),
+                json!(timeout_seconds),
+                json!(max_rounds),
+                json!(max_rounds),
+                json!(token_budget),
+                json!(usd_budget),
+                json!(minute_budget),
+                json!(task_id),
+            ],
+        )
+        .map_err(db_err)?;
+
+    if body
+        .get("seedFirstIntent")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        let desc = task.description.trim();
+        let goal = task.goal.trim();
+        let summary = if desc.is_empty() {
+            goal.to_string()
+        } else if goal.is_empty() {
+            desc.to_string()
+        } else {
+            format!("{desc}\n验收目标：{goal}")
+        };
+        if !summary.trim().is_empty() {
+            state
+                .db
+                .create_intent(&Intent {
+                    task_id,
+                    summary,
+                    state: "open".into(),
+                    ..Default::default()
+                })
+                .map_err(db_err)?;
+        }
+    }
+    Ok(())
+}
+
 pub async fn task_add(
     State(state): State<AppState>,
     Extension(user): Extension<CurrentUser>,
@@ -207,6 +305,7 @@ pub async fn task_add(
         }
     };
     let _ = finalize_task_uploads(&state, task_id, &draft_id);
+    apply_task_advanced_options(&state, task_id, &body, &task)?;
 
     // 目标拆解：显式 goals 或默认验收目标
     let goals = body
@@ -339,9 +438,7 @@ pub async fn task_upload(
     std::fs::create_dir_all(&dir).map_err(|e| ApiError::error(format!("创建暂存目录失败: {e}")))?;
     let mut attachments = Vec::new();
     for part in files {
-        if part.data.len() > 64 * 1024 * 1024 {
-            return Err(ApiError::bad_request("单个附件超过 64MB 限制"));
-        }
+        // 数量与容量默认均不设上限；仅当运营者显式配置配额时才由 artifact_quota 约束。
         let raw_name = part.filename.clone().unwrap_or_else(|| "upload.bin".into());
         let name = raw_name
             .rsplit(['/', '\\'])

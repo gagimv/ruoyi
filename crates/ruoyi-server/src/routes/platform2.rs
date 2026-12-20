@@ -3057,6 +3057,7 @@ pub async fn task_from_template(
         }
     };
     let _ = crate::routes::business::finalize_task_uploads(&state, task_id, &draft_id);
+    crate::routes::business::apply_task_advanced_options(&state, task_id, &body, &task)?;
     state
         .db
         .create_goal(&Goal {
@@ -3486,7 +3487,7 @@ pub async fn eval_scenarios(
         ),
         (
             "scope_validation",
-            "范围校验：拒绝公共后缀、通配符与过宽网段",
+            "范围校验：拒绝公共后缀与过宽网段，支持 *.domain 递归子域",
         ),
         (
             "evidence_gate",

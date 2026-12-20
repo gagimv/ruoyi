@@ -35,6 +35,7 @@ pub mod storage;
 pub mod telemetry;
 pub mod util;
 
+use axum::handler::Handler;
 use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, patch, post, put};
@@ -390,7 +391,7 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/business/task/upload",
             post(routes::business::task_upload)
-                .layer(axum::extract::DefaultBodyLimit::max(128 * 1024 * 1024)),
+                .layer(axum::extract::DefaultBodyLimit::disable()),
         )
         .route("/business/task/{task_id}/run", post(routes::run::task_run))
         .route(
@@ -771,7 +772,10 @@ pub fn build_router(state: AppState) -> Router {
         // ---------- 证据附件 ----------
         .route(
             "/business/task/{task_id}/artifacts",
-            get(routes::tools::artifact_list).post(routes::tools::artifact_upload),
+            get(routes::tools::artifact_list).post(
+                routes::tools::artifact_upload
+                    .layer(axum::extract::DefaultBodyLimit::disable()),
+            ),
         )
         .route(
             "/business/task/{task_id}/artifacts/export",

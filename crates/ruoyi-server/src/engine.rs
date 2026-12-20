@@ -32,6 +32,7 @@ use ruoyi_harness::{
 };
 use serde_json::{Value, json};
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 
 /// 写入一条任务活动流水（供 `/business/activity/list` 与前端进度展示）。
 pub fn record_activity(
@@ -505,10 +506,15 @@ async fn plan_round(
             crate::routes::p1::agent_prompt_for(state, "planner", &vars),
             crate::routes::p1::agent_tool_note(state, "planner")
         );
+        let wildcard_note = if task.target.trim().to_lowercase().starts_with("*.") {
+            "\n注意：授权目标含前导通配符，表示根域名及其所有层级的子域名。必须先递归枚举实际存在的子域名并逐个登记为资产，不能把通配符当作字面主机名，也不要只查一层。"
+        } else {
+            ""
+        };
         let req = ModelRequest {
             model: "planner".into(),
             system: format!(
-                "{planner_prompt}\n基于任务图谱索引与未达成目标，输出 1-4 条新的中文探索意图，每行一条，不要编号与多余解释。不要重复已完成的意图。"
+                "{planner_prompt}\n基于任务图谱索引与未达成目标，输出 1-4 条新的中文探索意图，每行一条，不要编号与多余解释。不要重复已完成的意图。{wildcard_note}"
             ),
             messages: vec![TranscriptMessage::user(format!(
                 "任务目标：{}\n授权目标：{}\n{}\n未达成目标：{}\n已有意图：{}\n请输出下一轮意图。",
@@ -887,6 +893,7 @@ async fn execute_intent(
     round: i64,
     worker: String,
     intent: Intent,
+    last_error: &Arc<Mutex<String>>,
 ) -> bool {
     let workdir = state
         .config
@@ -1219,11 +1226,22 @@ async fn execute_intent(
             false
         }
         Err(e) => {
+            // 把真实错误（含通道名与 HTTP 状态码）透传给引擎收尾，避免只显示
+            // 笼统的 "LLM 通道池全部失败"，用户无法据此修正通道配置。
+            let fatal = crate::llm::is_fatal_llm_error(&e);
+            {
+                let mut slot = last_error.lock().unwrap_or_else(|p| p.into_inner());
+                if slot.is_empty() || fatal {
+                    *slot = e.clone();
+                }
+            }
             // LLM 暂不可用（中转 provider_error / 限流 / 超时 / 熔断）：不把意图判死，
             // 回退为 open 由下一轮重试（对齐 Pojun model_error 退避重跑）。
-            let llm_unavailable = e.contains("LLM 通道池全部失败")
-                || e.contains("未配置可用的 LLM 通道")
-                || crate::llm::is_transient_llm_error(&e);
+            // 认证/权限硬错误（401/403）不再重试，避免整任务无意义地空转三轮。
+            let llm_unavailable = !fatal
+                && (e.contains("LLM 通道池全部失败")
+                    || e.contains("未配置可用的 LLM 通道")
+                    || crate::llm::is_transient_llm_error(&e));
             if llm_unavailable {
                 let mut retry = intent.clone();
                 retry.state = "open".into();
@@ -1247,6 +1265,24 @@ async fn execute_intent(
                     json!({ "intentId": intent.intent_id, "error": e }),
                 );
                 return true;
+            }
+            if fatal {
+                let mut blocked = intent.clone();
+                blocked.state = "blocked".into();
+                blocked.stop_reason = format!("llm_auth_error: {e}");
+                let _ = state.db.update_intent(&blocked);
+                record_activity(
+                    state,
+                    task_id,
+                    "intent_failed",
+                    &worker,
+                    &format!(
+                        "意图 #{} 因 LLM 通道认证/权限错误终止（不会重试）：{}",
+                        intent.intent_id, e
+                    ),
+                    json!({ "intentId": intent.intent_id, "error": e, "fatal": true }),
+                );
+                return false;
             }
             let mut blocked = intent.clone();
             blocked.state = "blocked".into();
@@ -1346,6 +1382,8 @@ async fn run_engine(
     let mut stopped = false;
     let mut llm_fail_rounds: i64 = 0;
     let mut last_llm_error = String::new();
+    // Worker 并发执行时把真实 LLM 错误写入共享槽，收尾时用于生成可操作的 stopReason。
+    let last_error_slot: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
 
     'outer: while round < max_rounds {
         round += 1;
@@ -1461,6 +1499,21 @@ async fn run_engine(
                 .filter(|i| matches!(i.state.as_str(), "open" | "pending"))
                 .count();
             if open == 0 {
+                // Planner 因认证/权限硬错误失败：换通道才能恢复，直接明确失败原因。
+                if round_llm_failed && crate::llm::is_fatal_llm_error(&last_llm_error) {
+                    final_status = "failed";
+                    let short: String = last_llm_error.chars().take(240).collect();
+                    stop_reason = format!("llm_auth_error: {short}");
+                    record_activity(
+                        &state,
+                        task_id,
+                        "engine_failed",
+                        "engine",
+                        &format!("Planner 因 LLM 通道认证/权限错误终止：{short}"),
+                        json!({ "round": round, "error": short, "fatal": true }),
+                    );
+                    break 'outer;
+                }
                 if all_met_now || round >= max_rounds {
                     break;
                 }
@@ -1547,6 +1600,11 @@ async fn run_engine(
             if claimable.is_empty() {
                 break;
             }
+            // 每轮重置错误槽，避免上一轮的临时错误掩盖本轮结果。
+            last_error_slot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear();
             let worker_conc = state
                 .settings
                 .lock()
@@ -1590,8 +1648,10 @@ async fn run_engine(
                 stream::iter(prepared.into_iter().map(|(worker, intent)| {
                     let st = st.clone();
                     let task_ref = task_ref.clone();
+                    let slot = last_error_slot.clone();
                     async move {
-                        execute_intent(&st, &task_ref, task_id, tier, round, worker, intent).await
+                        execute_intent(&st, &task_ref, task_id, tier, round, worker, intent, &slot)
+                            .await
                     }
                 }))
                 .buffer_unordered(worker_conc)
@@ -1601,9 +1661,24 @@ async fn run_engine(
             let llm_failed_any = results.iter().any(|x| *x);
             if llm_failed_any {
                 round_llm_failed = true;
-                if last_llm_error.is_empty() {
-                    last_llm_error = "LLM 通道池全部失败".into();
-                }
+            }
+            // 用 Worker 写入的真实错误覆盖笼统兜底文案（认证错误优先）。
+            let worker_error = last_error_slot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            if !worker_error.is_empty()
+                && (last_llm_error.is_empty()
+                    || crate::llm::is_fatal_llm_error(&worker_error)
+                    || !crate::llm::is_fatal_llm_error(&last_llm_error))
+            {
+                last_llm_error = worker_error;
+            }
+            if crate::llm::is_fatal_llm_error(&last_llm_error) {
+                round_llm_failed = true;
+            }
+            if (llm_failed_any || round_llm_failed) && last_llm_error.is_empty() {
+                last_llm_error = "LLM 通道池全部失败".into();
             }
             let done_after = state
                 .db
@@ -1612,6 +1687,22 @@ async fn run_engine(
                     &[json!(task_id)],
                 )
                 .unwrap_or(0);
+            // 认证/权限硬错误（401/403）：即使本轮有部分意图完成，也必须立即终止，
+            // 因为后续轮次仍会撞上同一堵墙，只会继续烧 token 和时间。
+            if round_llm_failed && crate::llm::is_fatal_llm_error(&last_llm_error) {
+                final_status = "failed";
+                let short: String = last_llm_error.chars().take(240).collect();
+                stop_reason = format!("llm_auth_error: {short}");
+                record_activity(
+                    &state,
+                    task_id,
+                    "engine_failed",
+                    "engine",
+                    &format!("LLM 通道认证/权限错误，任务终止：{short}"),
+                    json!({ "round": round, "error": short, "fatal": true }),
+                );
+                break 'outer;
+            }
             if done_after > done_before {
                 llm_fail_rounds = 0;
             } else if round_llm_failed {
@@ -1619,7 +1710,7 @@ async fn run_engine(
                 llm_fail_rounds += 1;
                 if llm_fail_rounds >= 3 || round >= max_rounds {
                     final_status = "failed";
-                    let short: String = last_llm_error.chars().take(200).collect();
+                    let short: String = last_llm_error.chars().take(240).collect();
                     stop_reason = format!("llm_unavailable: {short}");
                     record_activity(
                         &state,

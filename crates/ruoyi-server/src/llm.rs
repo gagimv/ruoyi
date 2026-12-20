@@ -83,8 +83,39 @@ pub fn provider_for(p: &PoolProfile) -> Result<OpenAiCompatProvider, String> {
     OpenAiCompatProvider::new(&p.base_url, &p.api_key, &p.model).with_config(cfg)
 }
 
+/// 不可重试的认证 / 权限 / 配额硬错误：必须更换 Key、模型或通道才能恢复。
+/// 这类错误重试只会浪费时间并触发网关进一步封禁，应直接给出可操作的提示。
+pub fn is_fatal_llm_error(msg: &str) -> bool {
+    let m = msg.to_lowercase();
+    [
+        "http 401",
+        "http 403",
+        "unauthorized",
+        "forbidden",
+        "invalid api key",
+        "invalid_api_key",
+        "authentication",
+        "permission denied",
+        "access denied",
+        "insufficient_quota",
+        "quota exceeded",
+        "account deactivated",
+        "not authorized",
+        "key is invalid",
+        "模型无权限",
+        "密钥无效",
+        "鉴权失败",
+    ]
+    .iter()
+    .any(|k| m.contains(k))
+}
+
 /// 瞬时故障判定（中转 provider_error / 限流 / 5xx / 超时 / 断连）：值得退避重试。
+/// 认证类硬错误优先排除，避免把 403 当成瞬时故障反复重试。
 pub fn is_transient_llm_error(msg: &str) -> bool {
+    if is_fatal_llm_error(msg) {
+        return false;
+    }
     let m = msg.to_lowercase();
     [
         "provider_error",
@@ -336,9 +367,11 @@ pub async fn complete_with_pool(
     ordered.rotate_left(start);
     let req_json = request_summary(&req);
     let mut last_err = String::from("所有 LLM 通道均不可用");
+    let mut all_errors: Vec<String> = Vec::new();
     for p in ordered {
         if state.llm_pool.is_cooling(p.profile_id) {
             last_err = format!("通道「{}」熔断冷却中", p.profile_name);
+            all_errors.push(last_err.clone());
             continue;
         }
         if p.quota_limit > 0 && p.quota_used >= p.quota_limit {
@@ -346,6 +379,7 @@ pub async fn complete_with_pool(
                 "通道「{}」配额已用尽（{}/{}）",
                 p.profile_name, p.quota_used, p.quota_limit
             );
+            all_errors.push(last_err.clone());
             continue;
         }
         if p.base_url.trim().is_empty() && !state.config.allow_mock_execution {
@@ -353,6 +387,7 @@ pub async fn complete_with_pool(
                 "通道「{}」未配置 Base URL（离线 Mock 通道已停用）",
                 p.profile_name
             );
+            all_errors.push(last_err.clone());
             continue;
         }
         if p.base_url.trim().is_empty() {
@@ -486,10 +521,17 @@ pub async fn complete_with_pool(
                     return Ok(resp);
                 }
                 Err(e) => {
+                    let fatal = is_fatal_llm_error(&e);
                     last_err = format!(
-                        "通道「{}」第 {} 次调用失败：{e}",
+                        "通道「{}」第 {} 次调用失败：{}{}",
                         p.profile_name,
-                        attempt + 1
+                        attempt + 1,
+                        e,
+                        if fatal {
+                            "（认证/权限类硬错误，不会重试该通道）"
+                        } else {
+                            ""
+                        }
                     );
                     record_call(
                         state,
@@ -506,16 +548,17 @@ pub async fn complete_with_pool(
                         &req_json,
                         "",
                     );
-                    if attempt + 1 >= attempts {
+                    // 认证/权限/配额硬错误：立即放弃该通道，不再退避重试
+                    if fatal || attempt + 1 >= attempts {
                         profile_failed = true;
-                    } else {
-                        // 指数退避（0.5s → 1s → 2s → 4s → 8s 封顶）；瞬时故障加倍等待
-                        let mut delay = (500u64 << attempt.min(4)).min(8000);
-                        if is_transient_llm_error(&e) {
-                            delay = (delay * 2).min(15000);
-                        }
-                        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                        break;
                     }
+                    // 指数退避（0.5s → 1s → 2s → 4s → 8s 封顶）；瞬时故障加倍等待
+                    let mut delay = (500u64 << attempt.min(4)).min(8000);
+                    if is_transient_llm_error(&e) {
+                        delay = (delay * 2).min(15000);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
                 }
             }
         }
@@ -529,8 +572,21 @@ pub async fn complete_with_pool(
                 last_err = format!("{last_err}；该通道连续失败已触发熔断冷却 60 秒");
             }
         }
+        all_errors.push(last_err.clone());
     }
-    Err(ApiError::error(format!("LLM 通道池全部失败：{last_err}")))
+    // 保留每个通道的失败原因，避免只显示最后一个通道而丢失 403 等关键线索。
+    let detail = if all_errors.is_empty() {
+        last_err
+    } else {
+        all_errors
+            .iter()
+            .map(|e| e.chars().take(160).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("；")
+    };
+    Err(ApiError::error(format!(
+        "LLM 通道池全部失败：{detail}。请检查通道 Key / 模型权限 / 网关状态，或在 LLM 通道池更换可用通道"
+    )))
 }
 
 /// 通道池运行态 + 各通道状态（供 `/business/llm/pool/status`）。
@@ -670,4 +726,38 @@ pub async fn chat_stream(
         usage,
         finish_reason: "stop".into(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auth_errors_are_fatal_and_not_transient() {
+        let cases = [
+            "通道「免费1」第 3 次调用失败：LLM 网关返回 HTTP 403: 403 Forbidden",
+            "provider_error: HTTP 401 Unauthorized",
+            "invalid_api_key: supplied key is invalid",
+            "insufficient_quota: account balance too low",
+        ];
+        for c in cases {
+            assert!(is_fatal_llm_error(c), "should be fatal: {c}");
+            assert!(!is_transient_llm_error(c), "must not be retried: {c}");
+        }
+    }
+
+    #[test]
+    fn transient_errors_are_retried() {
+        let cases = [
+            "provider_error: upstream temporarily unavailable",
+            "HTTP 429 Too Many Requests",
+            "HTTP 502 Bad Gateway",
+            "connection reset by peer",
+            "request timeout",
+        ];
+        for c in cases {
+            assert!(!is_fatal_llm_error(c), "should be retryable: {c}");
+            assert!(is_transient_llm_error(c), "should be transient: {c}");
+        }
+    }
 }
