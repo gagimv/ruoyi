@@ -738,7 +738,28 @@ async fn listener_c2_payload_oast() {
         None,
     )
     .await;
-    assert_eq!(tpls["data"].as_array().unwrap().len(), 5);
+    // 12 个内置模板：Pojun 7 个 webshell/loader 模板 + ruoyi 5 个回连探测模板
+    assert_eq!(tpls["data"].as_array().unwrap().len(), 12);
+    for want in [
+        "php-eval",
+        "php-assert",
+        "jsp-runtime",
+        "aspx-process",
+        "py-exec",
+        "ps1-iex",
+        "sh-exec",
+        "http_beacon_bash",
+        "oast_ping",
+    ] {
+        assert!(
+            tpls["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["id"] == want),
+            "缺少模板 {want}"
+        );
+    }
     let (_, built) = call(
         &app,
         Method::POST,
