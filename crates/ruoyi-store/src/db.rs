@@ -47,14 +47,22 @@ impl ToSql for SqlParam {
     ) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
         match &self.0 {
             Value::Null => Ok(IsNull::Yes),
-            Value::Bool(b) => (*b as i64).to_sql(ty, out),
-            Value::Number(n) => {
-                if let Some(i) = n.as_i64() {
-                    i.to_sql(ty, out)
-                } else {
-                    n.as_f64().unwrap_or(0.0).to_sql(ty, out)
+            Value::Bool(b) => match ty.name() {
+                "text" | "varchar" | "bpchar" | "name" | "unknown" => b.to_string().to_sql(ty, out),
+                _ => (*b as i64).to_sql(ty, out),
+            },
+            Value::Number(n) => match ty.name() {
+                "text" | "varchar" | "bpchar" | "name" | "unknown" => n.to_string().to_sql(ty, out),
+                "float4" => (n.as_f64().unwrap_or(0.0) as f32).to_sql(ty, out),
+                "float8" | "numeric" => n.as_f64().unwrap_or(0.0).to_sql(ty, out),
+                _ => {
+                    if let Some(i) = n.as_i64() {
+                        i.to_sql(ty, out)
+                    } else {
+                        n.as_f64().unwrap_or(0.0).to_sql(ty, out)
+                    }
                 }
-            }
+            },
             Value::String(s) => s.to_sql(ty, out),
             other => other.to_string().to_sql(ty, out),
         }

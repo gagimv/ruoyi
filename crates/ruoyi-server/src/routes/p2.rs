@@ -23,7 +23,7 @@ use tokio::net::TcpListener;
 
 // ==================== 通用辅助 ====================
 
-fn base_url(state: &AppState) -> String {
+pub(crate) fn base_url(state: &AppState) -> String {
     if !state.config.public_base_url.is_empty() {
         state.config.public_base_url.clone()
     } else {
@@ -1648,7 +1648,7 @@ pub async fn c2_beacon(
 
 // ==================== Payload Lab ====================
 
-fn builtin_payload_templates() -> Vec<Value> {
+pub(crate) fn builtin_payload_templates() -> Vec<Value> {
     vec![
         // 以下 7 个模板对齐 Pojun payload 包（webshell / loader 参数化模板，仅授权测试）
         json!({
@@ -1747,7 +1747,7 @@ fn builtin_payload_templates() -> Vec<Value> {
     ]
 }
 
-fn scan_payload(content: &str) -> Value {
+pub(crate) fn scan_payload(content: &str) -> Value {
     let mut findings = Vec::new();
     let lower = content.to_lowercase();
     if lower.contains("password=") || lower.contains("secret=") || lower.contains("api_key=") {
@@ -2555,7 +2555,11 @@ async fn run_host_job(state: AppState, job_id: i64, tool: String, action: String
     );
 }
 
-async fn create_host_job(state: &AppState, tool: &str, action: &str) -> Result<i64, ApiError> {
+pub(crate) async fn create_host_job(
+    state: &AppState,
+    tool: &str,
+    action: &str,
+) -> Result<i64, ApiError> {
     let tool = tool.trim().to_lowercase();
     if tool.is_empty()
         || tool.len() > 64

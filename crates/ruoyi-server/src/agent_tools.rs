@@ -50,7 +50,7 @@ fn tool(name: &str, desc: &str, props: Value, required: &[&str]) -> Value {
 
 /// 全部领域工具 schema（供 Agent 装配与 BM25 检索）。
 pub fn domain_tool_specs() -> Vec<Value> {
-    vec![
+    let mut specs = vec![
         tool(
             "http_request",
             "Send a native HTTP request (scope/intercept/approval enforced, traffic recorded). Supports cookie session reuse and evidence_role (baseline/proof/verification/supporting).",
@@ -381,8 +381,15 @@ pub fn domain_tool_specs() -> Vec<Value> {
             json!({"query": {"type": "string"}, "limit": {"type": "integer"}}),
             &["query"],
         ),
-    ]
+    ];
+    specs.extend(agent_tools_ext::extra_tool_specs());
+    specs
 }
+
+#[path = "agent_tools_ext.rs"]
+mod agent_tools_ext;
+#[path = "agent_tools_ext2.rs"]
+mod agent_tools_ext2;
 
 /// 按可见性上限裁剪工具集（`RUOYI_TOOL_VISIBILITY_LIMIT` 默认 0=关闭，全量可见）。
 pub fn visible_tool_specs() -> Vec<Value> {
@@ -1568,7 +1575,7 @@ impl AgentToolExecutor {
                     .collect();
                 Ok(json!({ "query": q, "tools": list }).to_string())
             }
-            other => Err(format!("unknown tool: {other}")),
+            other => self.dispatch_ext(other, args).await,
         }
     }
 
