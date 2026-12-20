@@ -425,9 +425,9 @@ async fn scheduler_triggers_gc_retention_enrich_intel_and_notify_retry() {
     .await;
     let tid = created["data"]["taskId"].as_i64().unwrap();
 
-    // 1) 定时触发器：every:1 → 运行中任务首次触发写 hint，立即再调用不重复，重置后再次触发
+    // 1) 定时触发器：every:60 → 运行中任务首次触发写 hint，立即再调用不重复（60s 间隔内），重置后再次触发
     let (_, trig) = call(&app, Method::POST, "/business/agents/worker/triggers", Some(&token), Some(json!({
-        "name": "定时巡检", "kind": "schedule", "conditionExpr": "every:1", "actionTemplate": "定时巡检任务「{task_name}」并汇报"
+        "name": "定时巡检", "kind": "schedule", "conditionExpr": "every:60", "actionTemplate": "定时巡检任务「{task_name}」并汇报"
     }))).await;
     assert_eq!(trig["code"], 200, "{trig}");
     let trig_id = trig["data"]["triggerId"].as_i64().unwrap();
