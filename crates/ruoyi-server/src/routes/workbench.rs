@@ -2538,6 +2538,18 @@ const EDITABLE_KEYS: &[(&str, &str)] = &[
         "biz.roe.max_rps",
         "RoE 全局请求速率上限（rps，0=不限制；与 Program Profile 取更严格者）",
     ),
+    (
+        "biz.install.proxy",
+        "装机代理（用于工具安装；留空直连，支持 http:// / socks5://）",
+    ),
+    (
+        "biz.install.apt",
+        "APT 安装源（空=系统默认 / tencent / tuna）",
+    ),
+    (
+        "biz.install.pypi",
+        "PyPI 安装源（空=系统默认 / tencent / tuna）",
+    ),
 ];
 
 pub async fn settings_full(
@@ -2789,6 +2801,25 @@ pub async fn settings_put(
             return Err(ApiError::bad_request(
                 "biz.scheduler.peak_valley 必须为合法 JSON",
             ));
+        }
+        if matches!(key.as_str(), "biz.install.apt" | "biz.install.pypi")
+            && !matches!(sval.as_str(), "" | "tencent" | "tuna")
+        {
+            return Err(ApiError::bad_request(format!(
+                "{key} 仅支持 空 / tencent / tuna"
+            )));
+        }
+        if key == "biz.install.proxy" && !sval.is_empty() {
+            let lower = sval.to_ascii_lowercase();
+            if !(lower.starts_with("http://")
+                || lower.starts_with("https://")
+                || lower.starts_with("socks5://")
+                || lower.starts_with("socks5h://"))
+            {
+                return Err(ApiError::bad_request(
+                    "biz.install.proxy 需以 http:// / https:// / socks5:// 开头",
+                ));
+            }
         }
         let label = EDITABLE_KEYS
             .iter()

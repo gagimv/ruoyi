@@ -1036,6 +1036,79 @@ async fn tls_hostenv_update_i18n_telemetry_intel() {
     .await;
     assert_eq!(pc["data"]["ok"], true);
 
+    // 宿主环境：部署模式 / 装机代理 / 安装源 / 批量安装
+    let (_, cat) = call(
+        &app,
+        Method::GET,
+        "/business/hostenv/catalog?refresh=1",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(cat["data"]["deployMode"], "host");
+    assert!(cat["data"]["installer"]["sources"].is_object(), "{cat}");
+    assert!(cat["data"]["installer"].get("available").is_some());
+    let (_, bad_src) = call(
+        &app,
+        Method::PUT,
+        "/business/settings",
+        Some(&token),
+        Some(json!({"items": {"biz.install.apt": "evil"}})),
+    )
+    .await;
+    assert_ne!(bad_src["code"], 200, "{bad_src}");
+    let (_, good_src) = call(
+        &app,
+        Method::PUT,
+        "/business/settings",
+        Some(&token),
+        Some(json!({"items": {
+            "biz.install.apt": "tuna",
+            "biz.install.pypi": "tencent",
+            "biz.install.proxy": "http://127.0.0.1:7890"
+        }})),
+    )
+    .await;
+    assert_eq!(good_src["code"], 200, "{good_src}");
+    let (_, full) = call(
+        &app,
+        Method::GET,
+        "/business/settings/full",
+        Some(&token),
+        None,
+    )
+    .await;
+    let items = full["data"]["items"].as_array().unwrap();
+    let getv = |k: &str| {
+        items
+            .iter()
+            .find(|i| i["key"] == k)
+            .map(|i| i["value"].as_str().unwrap_or("").to_string())
+            .unwrap_or_default()
+    };
+    assert_eq!(getv("biz.install.apt"), "tuna");
+    assert_eq!(getv("biz.install.pypi"), "tencent");
+    let (_, cat2) = call(
+        &app,
+        Method::GET,
+        "/business/hostenv/catalog?refresh=1",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(cat2["data"]["installer"]["proxy"], "http://127.0.0.1:7890");
+    let (_, batch) = call(
+        &app,
+        Method::POST,
+        "/business/hostenv/install-batch",
+        Some(&token),
+        Some(json!({"tools": ["git", "bad name!"]})),
+    )
+    .await;
+    assert_eq!(batch["code"], 200, "{batch}");
+    assert_eq!(batch["data"]["started"].as_array().unwrap().len(), 1);
+    assert_eq!(batch["data"]["skipped"].as_array().unwrap().len(), 1);
+
     // ---------- 自更新 ----------
     let (_, chk) = call(
         &app,

@@ -342,11 +342,39 @@ pub async fn asset_intercept_check(
 // ==================== 系统工具清单（只读） ====================
 
 pub async fn system_tools_list(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     Extension(user): Extension<CurrentUser>,
 ) -> ApiResp {
     require(&user, "business:task:query")?;
-    let specs = crate::agent_tools::domain_tool_specs();
+    let mut specs = crate::agent_tools::domain_tool_specs();
+    let rows = state
+        .db
+        .query_json(
+            "SELECT tool, COUNT(*) AS calls FROM biz_tool_audit GROUP BY tool",
+            &[],
+        )
+        .unwrap_or_default();
+    let mut counts: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+    for r in rows {
+        if let Some(name) = r["tool"].as_str() {
+            counts.insert(name.to_string(), r["calls"].as_i64().unwrap_or(0));
+        }
+    }
+    for s in specs.iter_mut() {
+        if let Some(obj) = s.get_mut("function").and_then(|f| f.as_object_mut()) {
+            let name = obj
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            obj.insert(
+                "calls".into(),
+                json!(counts.get(&name).copied().unwrap_or(0)),
+            );
+            obj.insert("system".into(), json!(true));
+            obj.insert("enabled".into(), json!(true));
+        }
+    }
     let total = specs.len();
     json_ok(RuoYi::ok_data(json!({ "total": total, "tools": specs })))
 }

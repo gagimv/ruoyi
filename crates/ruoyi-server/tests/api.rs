@@ -1076,6 +1076,10 @@ async fn scope_intercept_evidence_gates_and_permissions() {
     )
     .await;
     assert!(stl["data"]["total"].as_i64().unwrap() >= 10);
+    assert!(
+        stl["data"]["tools"][0]["function"]["calls"].is_number(),
+        "{stl}"
+    );
     let (_, cats) = call(
         &app,
         Method::GET,

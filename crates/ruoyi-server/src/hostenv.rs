@@ -1361,6 +1361,28 @@ pub async fn inventory(state: &AppState, refresh: bool) -> Value {
         }));
     }
     let total = defs.len();
+    let (install_proxy, install_apt, install_pypi) = {
+        let st = state.settings.lock();
+        (
+            st.get("biz.install.proxy").cloned().unwrap_or_default(),
+            st.get("biz.install.apt").cloned().unwrap_or_default(),
+            st.get("biz.install.pypi").cloned().unwrap_or_default(),
+        )
+    };
+    let installer_available = state.config.allow_install;
+    let installer_reason = if installer_available {
+        if state.config.host_install_cmd.is_empty() {
+            "内嵌执行器模式：缺失工具按目录内置安装配方自动安装（apt / pip / GitHub Release / 安装脚本）"
+                .to_string()
+        } else {
+            format!(
+                "内嵌执行器模式：优先使用安装命令模板 `{}`",
+                state.config.host_install_cmd
+            )
+        }
+    } else {
+        "未开启自动安装：设置 RUOYI_ALLOW_INSTALL=true 后可由宿主执行器自动安装缺失工具".to_string()
+    };
     let mut val = json!({
         "total": total,
         "available": avail_count,
@@ -1372,7 +1394,16 @@ pub async fn inventory(state: &AppState, refresh: bool) -> Value {
         },
         "categories": categories,
         "tools": tools,
-        "hostd": hostd_info(state)
+        "hostd": hostd_info(state),
+        "deployMode": "host",
+        "installer": {
+            "available": installer_available,
+            "reason": installer_reason,
+            "proxy": install_proxy,
+            "sources": { "apt": install_apt, "pypi": install_pypi },
+            "sourcesSupported": true,
+            "upgradeRequired": false
+        }
     });
     *state.hostenv_cache.lock() = Some((Instant::now(), val.clone()));
     // 能力探测不缓存（凭据/配置变化即时可见）

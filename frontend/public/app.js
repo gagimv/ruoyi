@@ -2717,34 +2717,443 @@ views.webshells = async (el) => {
 };
 
 views.tools = async (el) => {
-  const [cat, caps] = await Promise.all([api("/business/hostenv/catalog?refresh=1"), api("/business/capabilities/status")]);
-  const d = cat.data || {};
-  const hd = d.hostd || {};
-  const cps = (caps.data && caps.data.capabilities) || d.capabilities || [];
-  el.innerHTML =
-    '<div class="card"><div class="card-head"><b>宿主环境</b><span class="hint">92 项工具与环境能力按本机 PATH/路径/Python 模块/凭据自动探测；缺失项给出安装方式与提示</span></div><div class="card-body">' +
-    '<div class="banner ' + (hd.running ? "banner-ok" : "banner-warn") + '">' + esc(hd.banner || hd.note || "") + '</div>' +
-    '<div class="stat-grid"><div class="stat"><div class="stat-label">宿主工具可用</div><div class="stat-num">' + (d.available ?? 0) + ' / ' + (d.total ?? 0) + '</div><div class="stat-sub">缺失 ' + (d.missing ?? 0) + ' 项</div></div>' +
-    '<div class="stat"><div class="stat-label">环境能力</div><div class="stat-num">' + cps.filter((c) => c.available).length + ' / ' + cps.length + '</div><div class="stat-sub">联网搜索 / 视觉 / 小程序解包 / SSH 隧道</div></div></div>' +
-    '<div class="card" style="margin-top:10px"><div class="card-head"><b>环境能力（自动探测，可用即真实执行）</b></div><div class="card-body">' +
-    cps.map((c) => '<div class="agent-card"><h3>' + esc(c.name) + ' ' + badge(c.available ? "可用" : "未配置", c.available ? "st-completed" : "tier") + '</h3><div class="meta">' + esc(c.provider || "") + (c.provider ? " · " : "") + esc(c.detail || "") + '</div><p class="hint">' + esc(c.hint || "") + "</p></div>").join("") +
-    '</div></div>' +
-    '<div style="margin:10px 0"><button class="btn btn-sm" id="tl-refresh">重新检测</button> <button class="btn btn-sm btn-primary" id="tl-fix">为缺失工具生成修复作业</button> <span class="hint">自动安装需 RUOYI_ALLOW_INSTALL=true（apt/pip 配方或安装命令模板）</span></div>' +
-    (d.categories || []).map((c) => '<div class="card" style="margin-top:10px"><div class="card-head"><b>' + esc(c.label || c.category || c.code) + '（' + (c.available ?? 0) + "/" + (c.total ?? 0) + ' 可用）</b></div><div class="card-body">' +
-      dataTable(["工具", "用途", "状态", "安装方式 / 提示"], c.tools || [], (x) =>
-        '<tr><td class="mono">' + esc(x.name) + (x.bin && x.bin !== x.name ? ' <span class="sub">(' + esc(x.bin) + ")</span>" : "") + "</td><td>" + esc(x.purpose || "") + "</td><td>" + (x.available ? badge("可用", "st-completed") : badge("缺失", "st-failed")) + '</td><td class="mono">' + (x.available ? "-" : esc(x.install || "")) + "</td></tr>") +
-      "</div></div>").join("") +
-    "</div></div>";
-  $("#tl-refresh").onclick = () => navigate("tools");
-  $("#tl-fix").onclick = async () => {
+  const KIND_LABEL = { apt: "系统源", github: "GitHub Release", pip: "pip", script: "安装脚本", manual: "手工安装" };
+  const TERMINAL = new Set(["done", "failed", "cancelled"]);
+  const PRESETS = [["", "系统默认"], ["tencent", "腾讯云镜像"], ["tuna", "清华大学 TUNA 镜像"]];
+  let cat = null;
+  let caps = [];
+  let proxyInput = "";
+  let proxyCheck = null;
+  let testingProxy = false;
+  let savingProxy = false;
+  let sourcesDraft = { apt: "", pypi: "" };
+  let savingSources = false;
+  let collapsed = new Set();
+  let jobs = {};
+  let selectedTool = null;
+  let pollTimer = null;
+  let gitSource = "github";
+  let repoInput = "";
+  let fixBusy = false;
+
+  async function load(refresh) {
+    const [c, cap] = await Promise.all([
+      api("/business/hostenv/catalog" + (refresh ? "?refresh=1" : "")),
+      api("/business/capabilities/status").catch(() => ({ data: {} })),
+    ]);
+    cat = c.data || {};
+    caps = (cap.data && cap.data.capabilities) || cat.capabilities || [];
+    const inst = cat.installer || {};
+    sourcesDraft = { apt: (inst.sources && inst.sources.apt) || "", pypi: (inst.sources && inst.sources.pypi) || "" };
+    proxyInput = inst.proxy || "";
+  }
+
+  const activeJobs = () => Object.values(jobs).filter((j) => !TERMINAL.has(j.status));
+  const jobLabel = (j) =>
+    j.status === "queued" ? "排队中" : j.status === "running" ? "安装中" : j.status === "done" ? "已完成" : j.status === "failed" ? "失败" : "已取消";
+  const statusBadgeOf = (j) =>
+    badge(jobLabel(j), j.status === "done" ? "st-completed" : j.status === "failed" ? "st-failed" : j.status === "running" ? "st-running" : "st-paused");
+
+  async function pollJobs() {
+    const act = activeJobs();
+    if (!act.length) {
+      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+      return;
+    }
+    let changed = false;
+    let sawTerminal = false;
+    for (const j of act) {
+      try {
+        const r = await api("/business/hostenv/jobs/" + j.jobId);
+        const d = r.data || {};
+        const st = d.status || j.status;
+        const log = d.log || "";
+        if (st !== j.status || log !== (j.log || "")) {
+          j.status = st;
+          j.log = log;
+          changed = true;
+          if (TERMINAL.has(st)) {
+            sawTerminal = true;
+            if (st === "done") toast((d.tool || j.tool) + " 安装完成");
+            else if (st === "failed") toast((d.tool || j.tool) + " 安装失败", "err");
+            else toast((d.tool || j.tool) + " 安装已取消");
+          }
+        }
+      } catch (e) {
+        /* 轮询失败不打断，下一轮再试 */
+      }
+    }
+    if (changed) {
+      if (sawTerminal) {
+        try { await load(true); } catch (e) {}
+      }
+      render();
+    }
+    if (!activeJobs().length && pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+  }
+  function ensurePoll() {
+    if (!pollTimer) pollTimer = setInterval(pollJobs, 1200);
+  }
+
+  async function installOne(toolId) {
     try {
-      const r = await api("/business/hostenv/fix", { method: "POST", body: {} });
-      toast(r.msg);
-      navigate("tools");
+      const r = await api("/business/hostenv/install", { method: "POST", body: { tool: toolId } });
+      const d = r.data || {};
+      jobs[toolId] = { jobId: d.jobId, tool: toolId, status: d.status || "queued", log: "" };
+      selectedTool = toolId;
+      ensurePoll();
+      render();
     } catch (e) {
       toast(e.message, "err");
     }
+  }
+
+  async function installMany(toolIds) {
+    if (!toolIds || !toolIds.length) return;
+    try {
+      const r = await api("/business/hostenv/install-batch", { method: "POST", body: { tools: toolIds } });
+      const d = r.data || {};
+      const started = d.started || [];
+      for (const s of started) {
+        const tid = s.tool_id || s.toolId;
+        jobs[tid] = { jobId: s.job_id || s.jobId, tool: tid, status: "queued", log: "" };
+      }
+      if (started.length) {
+        selectedTool = started[0].tool_id || started[0].toolId;
+        toast(started.length + " 项已加入安装队列，将依次执行");
+      }
+      if ((d.skipped || []).length) toast((d.skipped || []).length + " 项跳过", "err");
+      ensurePoll();
+      render();
+    } catch (e) {
+      toast(e.message, "err");
+    }
+  }
+
+  function updateClone() {
+    const wrap = $("#he-clone-wrap");
+    if (!wrap) return;
+    const repo = repoInput.trim().replace(/\/$/, "");
+    if (!repoInput.trim()) { wrap.innerHTML = ""; return; }
+    const m = /^https:\/\/github\.com\/[A-Za-z0-9-]+\/([A-Za-z0-9._-]+)$/.exec(repo);
+    const name = m && m[1];
+    if (!name || name === "." || name === "..") {
+      wrap.innerHTML = '<p class="hint">请输入公开仓库的 GitHub HTTPS 地址。</p>';
+      return;
+    }
+    const prefix = gitSource === "gh-proxy" ? "https://gh-proxy.cn/github/" : "";
+    const url = prefix + repo + (repo.endsWith(".git") ? "" : ".git");
+    wrap.innerHTML = '<input id="he-clone" class="mono" readonly value="' + esc(url) + '"/>';
+    const inp = $("#he-clone");
+    if (inp) inp.onfocus = () => inp.select();
+  }
+
+  async function openFixModal() {
+    let d = {};
+    try {
+      const r = await api("/business/hostenv/fix");
+      d = r.data || {};
+    } catch (e) {
+      toast(e.message, "err");
+      return;
+    }
+    const missing = d.missing || [];
+    openModal(
+      "AI 诊断修复",
+      '<div class="banner ' + (missing.length ? "banner-warn" : "banner-ok") + '">' + esc(d.suggestion || (missing.length ? "检测到缺失工具，可生成修复作业" : "宿主工具齐全")) + "</div>" +
+        '<div class="meta-row" style="margin:8px 0">' + badge("缺失 " + missing.length + " 项", missing.length ? "st-failed" : "st-completed") +
+        badge(d.autoInstallEnabled ? "自动安装已开启" : "自动安装未开启", d.autoInstallEnabled ? "st-completed" : "st-paused") + "</div>" +
+        '<p class="hint">修复助手读取体检结果、按安装配方生成作业并确认结果（apt / pip / GitHub Release / 安装脚本），安装日志实时可见。' + (d.installCmdTemplate ? "当前命令模板：" + esc(d.installCmdTemplate) : "") + "</p>" +
+        (missing.length ? '<div class="meta-row" style="margin:8px 0">' + missing.map((m) => '<span class="badge st-failed">' + esc(m) + "</span>").join(" ") + "</div>" : "") +
+        '<div class="ops"><button class="btn btn-primary" id="hf-go"' + (!missing.length || fixBusy ? " disabled" : "") + ">生成修复作业</button>" +
+        (missing.length ? '<button class="btn" id="hf-install-all">一键安装缺失</button>' : "") + "</div>" +
+        '<div id="hf-jobs" style="margin-top:8px"></div>' +
+        '<pre id="hf-log" class="code mono" style="margin-top:8px;max-height:240px;overflow:auto;white-space:pre-wrap"></pre>',
+      true,
+    );
+    const go = $("#hf-go");
+    if (go)
+      go.onclick = async () => {
+        try {
+          fixBusy = true;
+          go.disabled = true;
+          const r = await api("/business/hostenv/fix", { method: "POST", body: {} });
+          const dd = r.data || {};
+          const ids = dd.jobIds || [];
+          const jtools = dd.tools || missing;
+          if (!ids.length) {
+            toast(r.msg || "没有缺失工具，无需修复");
+            fixBusy = false;
+            go.disabled = false;
+            return;
+          }
+          const items = ids.map((id, i) => ({ id, tool: jtools[i] || "job" + id, status: "queued", log: "" }));
+          ids.forEach((id, i) => {
+            const tid = jtools[i] || "job" + id;
+            jobs[tid] = { jobId: id, tool: tid, status: "queued", log: "" };
+          });
+          selectedTool = items[0].tool;
+          ensurePoll();
+          const paint = () => {
+            const le = $("#hf-log");
+            if (le) le.textContent = items.map((x) => "$ [" + x.tool + "] " + x.status + "\n" + (x.log || "")).join("\n\n");
+            const jb = $("#hf-jobs");
+            if (jb) jb.innerHTML = items.map((x) => badge(x.tool + " · " + jobLabel(x), x.status === "done" ? "st-completed" : x.status === "failed" ? "st-failed" : "st-running")).join(" ");
+          };
+          const loop = async () => {
+            let allDone = true;
+            for (const x of items) {
+              if (TERMINAL.has(x.status)) continue;
+              try {
+                const rr = await api("/business/hostenv/jobs/" + x.id);
+                const jd = rr.data || {};
+                x.status = jd.status || x.status;
+                x.log = jd.log || "";
+              } catch (e) {}
+              if (!TERMINAL.has(x.status)) allDone = false;
+            }
+            paint();
+            if (!allDone) {
+              setTimeout(loop, 1200);
+              return;
+            }
+            fixBusy = false;
+            const g2 = $("#hf-go");
+            if (g2) g2.disabled = false;
+            const doneN = items.filter((x) => x.status === "done").length;
+            const failN = items.filter((x) => x.status === "failed").length;
+            toast("修复作业完成：" + doneN + " 成功 / " + failN + " 失败", failN ? "err" : "ok");
+            try { await load(true); } catch (e) {}
+            render();
+          };
+          paint();
+          loop();
+        } catch (e) {
+          fixBusy = false;
+          go.disabled = false;
+          toast(e.message, "err");
+        }
+      };
+    const allBtn = $("#hf-install-all");
+    if (allBtn)
+      allBtn.onclick = () => {
+        closeModal();
+        installMany(missing);
+      };
+  }
+
+  function bind() {
+    const on = (sel, ev, fn) => {
+      const n = $(sel);
+      if (n) n[ev] = fn;
+    };
+    const tools = (cat && cat.tools) || [];
+    on("#he-refresh", "onclick", async () => {
+      try {
+        await load(true);
+        render();
+        toast("已重新检测");
+      } catch (e) {
+        toast(e.message, "err");
+      }
+    });
+    on("#he-fix", "onclick", openFixModal);
+    on("#he-install-all", "onclick", () => installMany(tools.filter((t) => !t.available && t.installable).map((t) => t.id)));
+    on("#he-proxy", "oninput", () => { proxyInput = $("#he-proxy").value; });
+    on("#he-proxy-test", "onclick", async () => {
+      const url = (($("#he-proxy") && $("#he-proxy").value) || "").trim();
+      proxyInput = url;
+      if (!url) return toast("请填写代理地址", "err");
+      testingProxy = true;
+      proxyCheck = null;
+      render();
+      try {
+        const r = await api("/business/hostenv/proxy-check", { method: "POST", body: { proxyUrl: url } });
+        proxyCheck = r.data || { ok: false, detail: "无返回" };
+        if (proxyCheck.ok) toast("代理可用" + (proxyCheck.latencyMs ? "（" + proxyCheck.latencyMs + "ms）" : ""));
+        else toast("代理不可用：" + (proxyCheck.detail || proxyCheck.error || "未知原因"), "err");
+      } catch (e) {
+        proxyCheck = { ok: false, detail: e.message };
+        toast(e.message, "err");
+      }
+      testingProxy = false;
+      render();
+    });
+    on("#he-proxy-save", "onclick", async () => {
+      proxyInput = (($("#he-proxy") && $("#he-proxy").value) || "").trim();
+      savingProxy = true;
+      render();
+      try {
+        await api("/business/settings", { method: "PUT", body: { items: { "biz.install.proxy": proxyInput } } });
+        toast("装机代理已保存");
+        await load(true);
+      } catch (e) {
+        toast(e.message, "err");
+      }
+      savingProxy = false;
+      render();
+    });
+    on("#he-apt", "onchange", () => { sourcesDraft.apt = $("#he-apt").value; });
+    on("#he-pypi", "onchange", () => { sourcesDraft.pypi = $("#he-pypi").value; });
+    on("#he-src-save", "onclick", async () => {
+      savingSources = true;
+      render();
+      try {
+        await api("/business/settings", { method: "PUT", body: { items: { "biz.install.apt": sourcesDraft.apt, "biz.install.pypi": sourcesDraft.pypi } } });
+        toast("安装源已保存");
+        await load(true);
+      } catch (e) {
+        toast(e.message, "err");
+      }
+      savingSources = false;
+      render();
+    });
+    on("#he-git-src", "onchange", () => { gitSource = $("#he-git-src").value; updateClone(); });
+    on("#he-repo", "oninput", () => { repoInput = $("#he-repo").value; updateClone(); });
+    on("#he-job-cancel", "onclick", async () => {
+      const j = jobs[selectedTool];
+      if (!j) return;
+      try {
+        await api("/business/hostenv/jobs/" + j.jobId + "/cancel", { method: "POST", body: {} });
+      } catch (e) {}
+    });
+    on("#he-job-close", "onclick", () => {
+      if (selectedTool) delete jobs[selectedTool];
+      const rest = Object.keys(jobs);
+      selectedTool = rest.length ? rest[0] : null;
+      render();
+    });
+  }
+
+  function render() {
+    if (!cat) return;
+    const inst = cat.installer || {};
+    const installerReady = !!inst.available;
+    const hd = cat.hostd || {};
+    const tools = cat.tools || [];
+    const missingInstallable = tools.filter((t) => !t.available && t.installable);
+    const grouped = (cat.categories || []).filter((c) => (c.tools || []).length);
+    const active = activeJobs().length > 0;
+
+    el.innerHTML =
+      '<div class="card"><div class="card-head"><b>宿主环境</b><span class="hint">按本机 PATH/路径/Python 模块/凭据自动探测；缺失项可一键安装（由宿主执行器执行）</span>' +
+      '<div class="ops">' + badge((cat.deployMode || "host") === "docker" ? "Docker 模式" : "宿主机模式", "tier") +
+      '<button class="btn btn-sm" id="he-fix">AI 诊断修复</button>' +
+      (installerReady && missingInstallable.length ? '<button class="btn btn-sm btn-primary" id="he-install-all"' + (active ? " disabled" : "") + ">一键安装缺失（" + missingInstallable.length + "）</button>" : "") +
+      '<button class="btn btn-sm" id="he-refresh">刷新</button></div></div><div class="card-body">' +
+      '<div class="banner ' + (hd.running ? "banner-ok" : "banner-warn") + '">' + esc(hd.banner || hd.note || "") + "</div>" +
+      '<div class="card" style="margin-top:10px"><div class="card-head"><b>装机代理</b><span class="hint">' + (installerReady ? "用于工具安装和程序更新" : "工具安装需开启自动安装；程序更新仍可使用此代理") + '</span></div><div class="card-body">' +
+      '<div class="form-grid"><input id="he-proxy" class="mono" autocomplete="off" placeholder="http://10.0.0.14:7897 或 socks5://host:1080" value="' + esc(proxyInput) + '"' + (savingProxy ? " disabled" : "") + "/>" +
+      '<button class="btn btn-sm" id="he-proxy-test"' + (testingProxy ? " disabled" : "") + ">" + (testingProxy ? "测试中…" : "测试") + "</button>" +
+      '<button class="btn btn-sm" id="he-proxy-save"' + (savingProxy ? " disabled" : "") + ">" + (savingProxy ? "保存中…" : "保存") + "</button>" +
+      (proxyCheck ? badge(proxyCheck.ok ? "可用" + (proxyCheck.latencyMs ? " · " + proxyCheck.latencyMs + "ms" : "") : "不可用", proxyCheck.ok ? "st-completed" : "st-failed") : "") +
+      "</div>" +
+      (proxyCheck && !proxyCheck.ok ? '<p class="hint" style="color:var(--danger)">' + esc(proxyCheck.detail || proxyCheck.error || "代理不可用") + "</p>" : "") +
+      (proxyCheck && proxyCheck.ok && proxyCheck.detail ? '<p class="hint">' + esc(proxyCheck.detail) + "</p>" : "") +
+      '<p class="hint">留空时直连。修改后可先点「测试」检查代理通路（TCP 连通性），保存后对新建的安装任务生效。</p></div></div>' +
+      '<div class="card" style="margin-top:10px"><div class="card-head"><b>安装源</b><span class="hint">APT 与 PyPI 可分别选择镜像，保存后对新建的工具安装任务生效</span></div><div class="card-body">' +
+      '<div class="form-grid">' +
+      '<label>APT（Debian / Ubuntu / Kali）<select id="he-apt">' + PRESETS.map(([v, l]) => '<option value="' + v + '"' + (sourcesDraft.apt === v ? " selected" : "") + ">" + l + "</option>").join("") + "</select></label>" +
+      '<label>PyPI（pip / pipx）<select id="he-pypi">' + PRESETS.map(([v, l]) => '<option value="' + v + '"' + (sourcesDraft.pypi === v ? " selected" : "") + ">" + l + "</option>").join("") + "</select></label>" +
+      '<button class="btn btn-sm" id="he-src-save"' + (savingSources ? " disabled" : "") + ">" + (savingSources ? "保存中…" : "保存安装源") + "</button>" +
+      "</div>" +
+      '<div style="margin-top:10px;border-top:1px solid var(--border);padding-top:10px">' +
+      '<div class="form-grid"><label>手动 Git 下载<select id="he-git-src"><option value="github"' + (gitSource === "github" ? " selected" : "") + '>GitHub 原站</option><option value="gh-proxy"' + (gitSource === "gh-proxy" ? " selected" : "") + ">gh-proxy.cn</option></select></label>" +
+      '<input id="he-repo" class="mono" placeholder="https://github.com/owner/repo.git" value="' + esc(repoInput) + '"/></div>' +
+      '<div id="he-clone-wrap" style="margin-top:6px"></div>' +
+      '<p class="hint">将生成的地址用于手动克隆。第三方加速仅限公开仓库。</p></div>' +
+      "</div></div>" +
+      '<div class="stat-grid"><div class="stat"><div class="stat-label">宿主工具可用</div><div class="stat-num">' + (cat.available ?? 0) + " / " + (cat.total ?? 0) + '</div><div class="stat-sub">缺失 ' + (cat.missing ?? 0) + " 项" + (installerReady && missingInstallable.length ? "，可一键安装" : "") + '</div></div>' +
+      '<div class="stat"><div class="stat-label">环境能力</div><div class="stat-num">' + caps.filter((c) => c.available).length + " / " + caps.length + '</div><div class="stat-sub">联网搜索 / 视觉 / 小程序解包 / SSH 隧道</div></div></div>' +
+      (!installerReady && inst.reason ? '<div class="banner banner-warn" style="margin-top:10px">' + esc(inst.reason) + "</div>" : "") +
+      "</div></div>" +
+      grouped
+        .map((g) => {
+          const code = g.code || "";
+          const isCollapsed = collapsed.has(code);
+          const okCount = g.available ?? (g.tools || []).filter((t) => t.available).length;
+          const total = g.total ?? (g.tools || []).length;
+          const groupInstallable = (g.tools || []).filter((t) => !t.available && t.installable);
+          return (
+            '<div class="card" style="margin-top:10px"><div class="card-head"><button class="btn btn-sm" data-cat="' + esc(code) + '" style="min-width:28px">' + (isCollapsed ? "▸" : "▾") + "</button><b>" + esc(g.label || code) + '</b><span class="hint">' + okCount + "/" + total + " 可用" + (total - okCount > 0 ? " · 缺 " + (total - okCount) : "") + "</span>" +
+            (installerReady && groupInstallable.length ? '<button class="btn btn-sm" data-install-group="' + esc(code) + '"' + (active ? " disabled" : "") + ">装齐本组</button>" : "") +
+            "</div>" +
+            (isCollapsed
+              ? ""
+              : '<div class="card-body">' +
+                dataTable(
+                  ["工具", "用途", "状态", "安装方式 / 提示", "操作"],
+                  g.tools || [],
+                  (x) => {
+                    const j = jobs[x.id];
+                    const busy = j && !TERMINAL.has(j.status);
+                    const act = !x.available && x.installable && installerReady
+                      ? '<button class="btn btn-sm" data-install="' + esc(x.id) + '"' + (busy ? " disabled" : "") + ">" + (busy ? jobLabel(j) : "安装") + "</button>"
+                      : x.available
+                        ? ""
+                        : '<span class="hint">手工</span>';
+                    return (
+                      '<tr><td class="mono">' + esc(x.bin || x.name) + (x.bin && x.bin !== x.name ? ' <span class="sub">(' + esc(x.name) + ")</span>" : "") + "</td><td>" + esc(x.purpose || "") + "</td><td>" + (x.available ? badge("可用", "st-completed") : badge("缺失", "st-failed")) + '</td><td class="mono" style="word-break:break-all">' + (x.available ? "-" : (KIND_LABEL[x.kind] ? '<span class="sub">' + KIND_LABEL[x.kind] + "</span> " : "") + esc(x.install || "")) + "</td><td>" + act + "</td></tr>"
+                    );
+                  },
+                  "暂无工具",
+                ) +
+                "</div>") +
+            "</div>"
+          );
+        })
+        .join("") +
+      (Object.keys(jobs).length
+        ? '<div class="card" style="margin-top:10px"><div class="card-head"><b>安装进度</b><div class="ops">' +
+          Object.values(jobs)
+            .sort((a, b) => a.tool.localeCompare(b.tool))
+            .map((j) => '<button class="btn btn-sm' + (selectedTool === j.tool ? " btn-primary" : "") + '" data-job-tool="' + esc(j.tool) + '">' + esc(j.tool) + " · " + esc(jobLabel(j)) + "</button>")
+            .join("") +
+          '</div></div><div class="card-body">' +
+          (() => {
+            const j = jobs[selectedTool] || Object.values(jobs)[0];
+            if (!j) return "";
+            return (
+              '<div class="meta-row" style="margin-bottom:6px"><b class="mono">' + esc(j.tool) + "</b> " + statusBadgeOf(j) + (j.jobId ? '<span class="hint">作业 #' + j.jobId + "</span>" : "") + (TERMINAL.has(j.status) ? '<button class="btn btn-sm" id="he-job-close">关闭</button>' : '<button class="btn btn-sm btn-danger" id="he-job-cancel">取消</button>') + "</div>" +
+              '<pre class="code mono" style="max-height:280px;overflow:auto;white-space:pre-wrap">' + esc(j.log || "等待输出…（排队中的任务会在轮到它时开始输出）") + "</pre>"
+            );
+          })() +
+          "</div></div>"
+        : "") +
+      '<div class="card" style="margin-top:10px"><div class="card-head"><b>环境能力（自动探测，可用即真实执行）</b></div><div class="card-body">' +
+      caps
+        .map(
+          (c) =>
+            '<div class="agent-card"><h3>' + esc(c.name) + " " + badge(c.available ? "可用" : "未配置", c.available ? "st-completed" : "tier") + '</h3><div class="meta">' + esc(c.provider || "") + (c.provider ? " · " : "") + esc(c.detail || "") + '</div><p class="hint">' + esc(c.hint || "") + "</p></div>",
+        )
+        .join("") +
+      "</div></div>";
+    bind();
+    updateClone();
+  }
+
+  el.onclick = async (ev) => {
+    const t = ev.target.closest("[data-install],[data-install-group],[data-cat],[data-job-tool]");
+    if (!t) return;
+    if (t.dataset.install) return installOne(t.dataset.install);
+    if (t.dataset.installGroup !== undefined) {
+      const g = (cat.categories || []).find((x) => (x.code || "") === t.dataset.installGroup);
+      return installMany(((g && g.tools) || []).filter((x) => !x.available && x.installable).map((x) => x.id));
+    }
+    if (t.dataset.cat !== undefined) {
+      const c = t.dataset.cat;
+      if (collapsed.has(c)) collapsed.delete(c);
+      else collapsed.add(c);
+      return render();
+    }
+    if (t.dataset.jobTool) {
+      selectedTool = t.dataset.jobTool;
+      return render();
+    }
   };
+
+  await load(true);
+  render();
 };
 
 views.sync = async (el) => {
@@ -2970,6 +3379,19 @@ views.toolmgr = async (el) => {
   ]);
   const sysTools = (sysRes.data && sysRes.data.tools) || [];
   const customTools = Array.isArray(custRes.data) ? custRes.data : [];
+  const ui = { tab: "system", q: "" };
+  const sysName = (t) => t.name || (t.function && t.function.name) || "";
+  const sysDesc = (t) => t.description || (t.function && t.function.description) || "";
+  const sysReq = (t) => t.required || (t.function && t.function.parameters && t.function.parameters.required) || [];
+  const sysCalls = (t) => (t.function && t.function.calls) || t.calls || 0;
+
+  async function reloadCustom() {
+    const r = await api("/business/custom-tool/list").catch(() => ({ data: [] }));
+    const list = Array.isArray(r.data) ? r.data : [];
+    customTools.length = 0;
+    customTools.push(...list);
+    render();
+  }
 
   const openCustomModal = (t) => {
     const isEdit = !!t;
@@ -2978,7 +3400,7 @@ views.toolmgr = async (el) => {
     openModal(
       isEdit ? "编辑自定义工具 #" + cur.toolId : "新建自定义工具",
       '<div class="form-stack">' +
-        '<div class="form-row"><label>名称<input id="ct-name" value="' + esc(cur.name || "") + '"/></label><label>类型<select id="ct-kind"><option value="http"' + ((cur.kind || "http") === "http" ? " selected" : "") + '>http（请求型）</option><option value="script"' + (cur.kind === "script" ? " selected" : "") + '>script（脚本型）</option><option value="command"' + (cur.kind === "command" ? " selected" : "") + '>command（命令型）</option></select></label><label>启用<select id="ct-enabled"><option value="true"' + (cur.enabled === false ? "" : " selected") + '>启用</option><option value="false"' + (cur.enabled === false ? " selected" : "") + '>停用</option></select></label></div>' +
+        '<div class="form-row"><label>名称<input id="ct-name" value="' + esc(cur.name || "") + '"/></label><label>类型<select id="ct-kind"><option value="http"' + ((cur.kind || "http") === "http" ? " selected" : "") + '>http（请求型）</option><option value="script"' + (cur.kind === "script" ? " selected" : "") + '>script（脚本型）</option><option value="command"' + (cur.kind === "command" ? " selected" : "") + '>command（命令型）</option></select></label><label>启用<select id="ct-enabled"><option value="true"' + (cur.enabled === false ? "" : " selected") + '>启用</option><option value="false"' + (cur.enabled === false ? " selected" : "") + ">停用</option></select></label></div>" +
         '<label>描述<input id="ct-desc" value="' + esc(cur.description || "") + '"/></label>' +
         '<label>定义（JSON）：http 类型支持 url/method/headers/body；script/command 类型填写 command/script 等<textarea id="ct-def" rows="8" class="mono">' + esc(defText) + "</textarea></label>" +
         '<div class="ops"><button class="btn btn-primary" id="ct-save">保存</button></div></div>',
@@ -3003,57 +3425,90 @@ views.toolmgr = async (el) => {
         }
         toast("自定义工具已保存");
         closeModal();
-        navigate("toolmgr");
+        await reloadCustom();
       } catch (e) {
         toast(e.message, "err");
       }
     };
   };
 
-  el.innerHTML =
-    '<div class="card"><div class="card-head"><b>系统工具（' + sysTools.length + '）</b><span class="hint">Agent 可调用的领域工具清单（只读）；工具描述 / 参数默认值与 Agent 可见性在「智能体」页配置</span><input id="tm-search" class="search-input" placeholder="搜索工具名 / 说明" style="max-width:240px"/></div><div class="card-body">' +
-    dataTable(["工具", "说明", "必填参数"], sysTools, (t) =>
-      '<tr data-tool="' + esc(t.name || t.function?.name || "") + '"><td class="mono"><b>' + esc(t.name || t.function?.name || "") + '</b></td><td>' + esc((t.description || t.function?.description || "").slice(0, 220)) + '</td><td class="mono">' + esc(((t.required || t.function?.parameters?.required || []) || []).join(", ")) + "</td></tr>",
-      "暂无系统工具",
-    ) +
-    "</div></div>" +
-    '<div class="card"><div class="card-head"><b>自定义工具（' + customTools.length + '）</b><span class="hint">支持 http / script / command 三类；http 类型可直接点「测试」发起真实请求</span><button class="btn btn-sm btn-primary" id="ct-add">＋ 新建自定义工具</button></div><div class="card-body">' +
-    dataTable(["ID", "名称", "类型", "启用", "说明", "更新时间", "操作"], customTools, (t) =>
-      "<tr><td>#" + t.toolId + "</td><td><b>" + esc(t.name) + "</b></td><td>" + badge(t.kind, "tier") + "</td><td>" + (t.enabled ? badge("启用", "st-completed") : badge("停用", "tier")) + "</td><td>" + esc((t.description || "").slice(0, 100)) + '</td><td class="mono">' + esc(t.updateTime || "") + '</td><td class="ops"><button class="btn btn-sm" data-cttest="' + t.toolId + '">测试</button><button class="btn btn-sm" data-ctedit="' + t.toolId + '">编辑</button><button class="btn btn-sm btn-danger" data-ctdel="' + t.toolId + '">删除</button></td></tr>',
-      "暂无自定义工具，点击「新建自定义工具」",
-    ) +
-    '<div id="ct-out" style="margin-top:8px"></div></div></div>';
-  const search = $("#tm-search");
-  if (search) search.oninput = () => {
-    const q = search.value.trim().toLowerCase();
-    el.querySelectorAll("tr[data-tool]").forEach((tr) => {
-      tr.style.display = !q || (tr.dataset.tool + " " + tr.innerText).toLowerCase().includes(q) ? "" : "none";
-    });
-  };
-  $("#ct-add").onclick = () => openCustomModal(null);
-  el.onclick = async (ev) => {
-    const btn = ev.target.closest("button[data-ctedit],button[data-cttest],button[data-ctdel]");
-    if (!btn) return;
-    const ds = btn.dataset;
-    try {
-      if (ds.ctedit) {
-        const t = customTools.find((x) => String(x.toolId) === ds.ctedit);
-        if (t) openCustomModal(t);
-      } else if (ds.cttest) {
-        const out = $("#ct-out");
-        if (out) out.innerHTML = '<div class="loading">测试中…</div>';
-        const r = await api("/business/custom-tool/" + ds.cttest + "/test", { method: "POST", body: {} });
-        if (out) out.innerHTML = '<pre class="code">' + esc(JSON.stringify(r.data, null, 2)) + "</pre>";
-      } else if (ds.ctdel) {
-        if (!confirm("确认删除该自定义工具？")) return;
-        await api("/business/custom-tool/" + ds.ctdel, { method: "DELETE" });
-        toast("已删除");
-        navigate("toolmgr");
-      }
-    } catch (e) {
-      toast(e.message, "err");
+  function render() {
+    const q = ui.q.trim().toLowerCase();
+    const match = (text) => !q || text.toLowerCase().includes(q);
+    const sysF = sysTools.filter((t) => match(sysName(t) + " " + sysDesc(t)));
+    const custF = customTools.filter((t) => match((t.name || "") + " " + (t.description || "") + " " + (t.kind || "")));
+    el.innerHTML =
+      '<div class="card"><div class="card-head"><b>工具</b><span class="hint">系统工具清单与调用统计，以及自定义工具（http / script / command）</span><input id="tm-search" class="search-input" placeholder="搜索工具名 / 描述" value="' + esc(ui.q) + '" style="max-width:240px"/></div><div class="card-body">' +
+      '<div class="tabs" style="margin-bottom:10px">' +
+      '<button class="tab' + (ui.tab === "system" ? " active" : "") + '" data-tm-tab="system">系统工具<span class="tab-count">' + sysF.length + (q ? "/" + sysTools.length : "") + "</span></button>" +
+      '<button class="tab' + (ui.tab === "custom" ? " active" : "") + '" data-tm-tab="custom">自定义工具<span class="tab-count">' + custF.length + (q ? "/" + customTools.length : "") + "</span></button>" +
+      "</div>" +
+      (ui.tab === "system"
+        ? '<p class="hint" style="margin-bottom:8px">共 ' + sysTools.length + " 个系统工具；调用次数来自真实调用审计（biz_tool_audit）。工具描述 / 参数默认值与 Agent 可见性在「智能体」页配置。</p>" +
+          dataTable(
+            ["工具", "说明", "必填参数", "调用次数"],
+            sysF,
+            (t) =>
+              '<tr data-tool="' + esc(sysName(t)) + '"><td class="mono"><b>' + esc(sysName(t)) + "</b></td><td>" + esc(sysDesc(t).slice(0, 220)) + '</td><td class="mono">' + esc(sysReq(t).join(", ")) + '</td><td class="mono">' + sysCalls(t) + "</td></tr>",
+            q ? "没有匹配的系统工具" : "暂无系统工具",
+          )
+        : '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px"><span class="hint">支持 http / script / command 三类；http 类型可直接点「测试」发起真实请求</span><button class="btn btn-sm btn-primary" id="ct-add">＋ 新建自定义工具</button></div>' +
+          dataTable(
+            ["ID", "名称", "类型", "启用", "说明", "更新时间", "操作"],
+            custF,
+            (t) =>
+              "<tr><td>#" + t.toolId + "</td><td><b>" + esc(t.name) + "</b></td><td>" + badge(t.kind, "tier") + "</td><td>" + (t.enabled ? badge("启用", "st-completed") : badge("停用", "tier")) + "</td><td>" + esc((t.description || "").slice(0, 100)) + '</td><td class="mono">' + esc(t.updateTime || "") + '</td><td class="ops"><button class="btn btn-sm" data-cttest="' + t.toolId + '">测试</button><button class="btn btn-sm" data-ctedit="' + t.toolId + '">编辑</button><button class="btn btn-sm btn-danger" data-ctdel="' + t.toolId + '">删除</button></td></tr>',
+            q ? "没有匹配的自定义工具" : "暂无自定义工具，点击「新建自定义工具」",
+          ) +
+          '<div id="ct-out" style="margin-top:8px"></div>') +
+      "</div></div>";
+    const search = $("#tm-search");
+    if (search) {
+      search.oninput = () => {
+        ui.q = search.value;
+        render();
+        const s2 = $("#tm-search");
+        if (s2) {
+          s2.focus();
+          try {
+            s2.setSelectionRange(s2.value.length, s2.value.length);
+          } catch (e) {}
+        }
+      };
     }
-  };
+    el.querySelectorAll("[data-tm-tab]").forEach((b) => {
+      b.onclick = () => {
+        ui.tab = b.dataset.tmTab;
+        render();
+      };
+    });
+    const addBtn = $("#ct-add");
+    if (addBtn) addBtn.onclick = () => openCustomModal(null);
+    el.onclick = async (ev) => {
+      const btn = ev.target.closest("button[data-ctedit],button[data-cttest],button[data-ctdel]");
+      if (!btn) return;
+      const ds = btn.dataset;
+      try {
+        if (ds.ctedit) {
+          const t = customTools.find((x) => String(x.toolId) === ds.ctedit);
+          if (t) openCustomModal(t);
+        } else if (ds.cttest) {
+          const out = $("#ct-out");
+          if (out) out.innerHTML = '<div class="loading">测试中…</div>';
+          const r = await api("/business/custom-tool/" + ds.cttest + "/test", { method: "POST", body: {} });
+          if (out) out.innerHTML = '<pre class="code">' + esc(JSON.stringify(r.data, null, 2)) + "</pre>";
+        } else if (ds.ctdel) {
+          if (!confirm("确认删除该自定义工具？")) return;
+          await api("/business/custom-tool/" + ds.ctdel, { method: "DELETE" });
+          toast("已删除");
+          await reloadCustom();
+        }
+      } catch (e) {
+        toast(e.message, "err");
+      }
+    };
+  }
+  render();
 };
 
 views.help = async (el) => {
@@ -3302,7 +3757,7 @@ registerAdminViews({ views, api, esc, dataTable, badge, toast, openModal, closeM
     }
   };
   views.vulnintel = aliasView("intel", "#vi-section");
-  views.knowledge = aliasView("intel", "#kb-section");
+  if (!views.knowledge) views.knowledge = aliasView("intel", "#kb-section");
   views.clash = aliasView("proxy", "#clash-section");
   views.ssh = aliasView("proxy", "#ssh-section");
   views.c2 = aliasView("redteam", "#c2-section");

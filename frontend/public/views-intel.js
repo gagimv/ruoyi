@@ -414,4 +414,230 @@ views.intel = async (el) => {
 
   await render();
 };
+
+  // 独立知识库页（对齐原版 /system/knowledge）：统计 + 检索质量 + 筛选 + 增删改。
+  views.knowledge = async (el) => {
+    const ui = { page: 1, status: "", layer: "", product: "", vulnClass: "", quality: "", q: "" };
+    const LAYER_LABEL = { evidence: "证据", weakness: "弱点", general: "通用", infra: "基础设施" };
+    const STATUS_LABEL = { approved: "已采纳", draft: "草稿", deprecated: "已弃用" };
+    const fmtNum = (n) => Number(n || 0).toLocaleString("en-US");
+    const pct1 = (v) => (Number(v || 0) * 100).toFixed(1) + "%";
+    const layerBadge = (l) => badge(LAYER_LABEL[l] || l || "-", "tier");
+    const kbStatusBadge = (st) => badge(STATUS_LABEL[st] || st || "-", st === "approved" ? "st-completed" : st === "deprecated" ? "st-failed" : "st-paused");
+    const stat = (label, num, sub) =>
+      '<div class="stat"><div class="stat-label">' + esc(label) + '</div><div class="stat-num">' + num + "</div>" + (sub ? '<div class="stat-sub">' + sub + "</div>" : "") + "</div>";
+    const selOpt = (v, cur, label) => '<option value="' + esc(v) + '"' + (String(cur || "") === v ? " selected" : "") + ">" + esc(label) + "</option>";
+    const arrJoin = (v) => (Array.isArray(v) ? v.join(",") : String(v || ""));
+    const shortUrl = (u) => {
+      const s = String(u || "");
+      return s.length > 48 ? s.slice(0, 45) + "…" : s;
+    };
+    const cache = { kbRows: [] };
+    const buildQs = () => {
+      const qs = new URLSearchParams();
+      qs.set("page", String(ui.page));
+      qs.set("pageSize", "20");
+      if (ui.status) qs.set("status", ui.status);
+      if (ui.layer) qs.set("layer", ui.layer);
+      if (ui.product) qs.set("product", ui.product);
+      if (ui.vulnClass) qs.set("vulnClass", ui.vulnClass);
+      if (ui.quality) qs.set("minQuality", ui.quality);
+      if (ui.q) qs.set("keyword", ui.q);
+      return qs.toString();
+    };
+    const openKbModal = (k) => {
+      const isEdit = !!k;
+      const curLayer = (k && k.layer) || "general";
+      const curStatus = (k && k.status) || "draft";
+      openModal(
+        isEdit ? "编辑知识 #" + k.knowledgeId : "新建知识",
+        '<div class="form-stack">' +
+          '<label>标题<input id="kf-title" value="' + esc(k ? k.title : "") + '"/></label>' +
+          '<label>描述<input id="kf-desc" value="' + esc(k ? k.description || "" : "") + '"/></label>' +
+          '<div class="form-row">' +
+          '<label>分层<select id="kf-layer">' + selOpt("evidence", curLayer, "证据") + selOpt("weakness", curLayer, "弱点") + selOpt("general", curLayer, "通用") + selOpt("infra", curLayer, "基础设施") + "</select></label>" +
+          '<label>状态<select id="kf-status">' + selOpt("approved", curStatus, "已采纳") + selOpt("draft", curStatus, "草稿") + selOpt("deprecated", curStatus, "已弃用") + "</select></label>" +
+          '<label>质量分(0-100)<input id="kf-quality" value="' + esc(k ? Math.round((k.qualityScore || 0) * 100) : 0) + '"/></label>' +
+          "</div>" +
+          '<div class="form-row">' +
+          '<label>产品（逗号分隔）<input id="kf-products" value="' + esc(arrJoin(k ? k.products : "")) + '"/></label>' +
+          '<label>漏洞类（逗号分隔）<input id="kf-classes" value="' + esc(arrJoin(k ? k.vulnClasses : "")) + '"/></label>' +
+          '<label>平台（逗号分隔）<input id="kf-platforms" value="' + esc(arrJoin(k ? k.platforms : "")) + '"/></label>' +
+          "</div>" +
+          '<div class="form-row">' +
+          '<label>标签（逗号分隔）<input id="kf-tags" value="' + esc(k ? k.tags || "" : "") + '"/></label>' +
+          '<label>来源 URL<input id="kf-source" value="' + esc(k ? k.source || "" : "") + '"/></label>' +
+          "</div>" +
+          '<label>命令（每行一条）<textarea id="kf-commands" rows="3">' + esc(Array.isArray(k && k.commands) ? k.commands.join("\n") : "") + "</textarea></label>" +
+          '<label>内容<textarea id="kf-content" rows="6">' + esc(k ? k.content || "" : "") + "</textarea></label>" +
+          '<div class="ops"><button class="btn btn-primary" id="kf-save">保存</button></div></div>',
+        true,
+      );
+      $("#kf-save").onclick = async () => {
+        try {
+          const body = {
+            title: $("#kf-title").value.trim(),
+            description: $("#kf-desc").value.trim(),
+            content: $("#kf-content").value,
+            layer: $("#kf-layer").value,
+            status: $("#kf-status").value,
+            qualityScore: (Number($("#kf-quality").value) || 0) / 100,
+            products: $("#kf-products").value.trim(),
+            vulnClasses: $("#kf-classes").value.trim(),
+            platforms: $("#kf-platforms").value.trim(),
+            tags: $("#kf-tags").value.trim(),
+            source: $("#kf-source").value.trim(),
+            commands: $("#kf-commands").value
+              .split("\n")
+              .map((s) => s.trim())
+              .filter(Boolean),
+          };
+          if (isEdit) {
+            body.knowledgeId = k.knowledgeId;
+            await api("/business/knowledge", { method: "PUT", body });
+          } else {
+            await api("/business/knowledge", { method: "POST", body });
+          }
+          toast("知识已保存");
+          closeModal();
+          await render();
+        } catch (e) {
+          toast(e.message, "err");
+        }
+      };
+    };
+
+    async function render() {
+      const [kb, kbs, kbf] = await Promise.all([
+        api("/business/knowledge/list?" + buildQs()),
+        api("/business/knowledge/stats"),
+        api("/business/knowledge/facets"),
+      ]);
+      const kbData = kb.data || {};
+      const krows = kbData.rows || [];
+      const ktotal = kbData.total != null ? kbData.total : krows.length;
+      const ks = kbs.data || {};
+      const kc = ks.counts || {};
+      const rs = ks.retrievalStats || {};
+      const kbfd = kbf.data || {};
+      const products = kbfd.products || [];
+      const classes = kbfd.vulnClasses || [];
+      const pages = Math.max(1, Math.ceil(ktotal / 20));
+      const start = ktotal ? (ui.page - 1) * 20 + 1 : 0;
+      const end = Math.min(ktotal, ui.page * 20);
+      cache.kbRows = krows;
+
+      const filters =
+        '<select id="kbp-f-status">' + selOpt("", ui.status, "全部状态") + selOpt("approved", ui.status, "已采纳") + selOpt("draft", ui.status, "草稿") + selOpt("deprecated", ui.status, "已弃用") + "</select>" +
+        '<select id="kbp-f-layer">' + selOpt("", ui.layer, "全部分层") + selOpt("evidence", ui.layer, "证据") + selOpt("weakness", ui.layer, "弱点") + selOpt("general", ui.layer, "通用") + selOpt("infra", ui.layer, "基础设施") + "</select>" +
+        '<select id="kbp-f-product">' + selOpt("", ui.product, "全部产品") + products.map((p) => selOpt(p.value, ui.product, p.value + " (" + p.count + ")")).join("") + "</select>" +
+        '<select id="kbp-f-class">' + selOpt("", ui.vulnClass, "全部漏洞类") + classes.map((c) => selOpt(c.value, ui.vulnClass, c.value + " (" + c.count + ")")).join("") + "</select>" +
+        '<select id="kbp-f-quality">' + selOpt("", ui.quality, "质量不限") + selOpt("0.4", ui.quality, "质量 ≥ 40") + selOpt("0.5", ui.quality, "质量 ≥ 50") + selOpt("0.6", ui.quality, "质量 ≥ 60") + "</select>" +
+        '<input id="kbp-q" value="' + esc(ui.q) + '" placeholder="搜索标题 / 描述 / 内容 / 标签"/>' +
+        '<button class="btn btn-sm btn-primary" id="kbp-search">检索</button>';
+
+      el.innerHTML =
+        '<div class="card"><div class="card-head"><b>知识库</b><span class="hint">沉淀方法论与任务经验，供 planner / worker 检索引用；草稿需采纳后才进入默认检索</span>' +
+        '<button class="btn btn-sm btn-primary" id="kbp-new">＋ 新建知识</button></div><div class="card-body">' +
+        '<div class="stat-grid">' +
+        stat("知识库", fmtNum(ks.total ?? ktotal), "") +
+        stat("已采纳", fmtNum(kc.approved ?? 0), "") +
+        stat("草稿", fmtNum(kc.draft ?? 0), "") +
+        stat("已弃用", fmtNum(kc.deprecated ?? 0), "") +
+        stat("近 7 天检索", fmtNum(rs.total ?? 0), "") +
+        stat("无结果率", pct1(rs.zeroResultRate ?? 0), "") +
+        stat("P95 延迟", fmtNum(rs.p95LatencyMs ?? 0) + " ms", "") +
+        stat("Actor+Task 归因率", pct1(rs.attributedRate ?? 0), "") +
+        "</div>" +
+        '<div class="form-grid" style="margin-bottom:8px">' + filters + "</div>" +
+        dataTable(
+          ["标题", "分层", "状态", "来源", "产品 / 漏洞类", "质量", "采纳", "更新", "操作"],
+          krows,
+          (k) => {
+            const prods = (Array.isArray(k.products) ? k.products : []).join(",");
+            const clss = (Array.isArray(k.vulnClasses) ? k.vulnClasses : []).join(",");
+            const src = k.origin === "seed" ? "内置/知识包" : k.origin || k.source || "";
+            return (
+              "<tr><td><b>" + esc(k.title) + "</b>" + (k.description ? '<div class="sub">' + esc(k.description) + "</div>" : "") +
+              "</td><td>" + layerBadge(k.layer) + "</td><td>" + kbStatusBadge(k.status) + "</td><td>" + esc(src) +
+              (k.source && k.origin === "seed" ? '<div class="sub mono">' + esc(shortUrl(k.source)) + "</div>" : "") +
+              "</td><td>" + (esc(prods) || "-") + (clss ? '<div class="sub">' + esc(clss) + "</div>" : "") +
+              '</td><td class="mono">' + Math.round((k.qualityScore || 0) * 100) + '</td><td class="mono">' + (k.uses ?? 0) +
+              '</td><td class="mono">' + esc((k.updateTime || "").slice(0, 16)) +
+              '</td><td class="ops"><button class="btn btn-sm" data-kbedit="' + k.knowledgeId + '">编辑</button><button class="btn btn-sm btn-danger" data-kbdel="' + k.knowledgeId + '">删除</button></td></tr>'
+            );
+          },
+          "暂无知识",
+        ) +
+        '<div class="ops" style="margin-top:8px"><button class="btn btn-sm" id="kbp-prev"' + (ui.page <= 1 ? " disabled" : "") + '>上一页</button><span class="hint">' + start + "–" + end + " / " + fmtNum(ktotal) + "（" + ui.page + "/" + pages + "）</span>" +
+        '<button class="btn btn-sm" id="kbp-next"' + (ui.page >= pages ? " disabled" : "") + ">下一页</button></div>" +
+        "</div></div>";
+
+      const bindFilter = (id, key) => {
+        const node = $("#" + id);
+        if (!node) return;
+        node.onchange = () => {
+          ui[key] = node.value;
+          ui.page = 1;
+          render();
+        };
+      };
+      bindFilter("kbp-f-status", "status");
+      bindFilter("kbp-f-layer", "layer");
+      bindFilter("kbp-f-product", "product");
+      bindFilter("kbp-f-class", "vulnClass");
+      bindFilter("kbp-f-quality", "quality");
+      const applySearch = () => {
+        ui.q = $("#kbp-q").value.trim();
+        ui.page = 1;
+        render();
+      };
+      if ($("#kbp-search")) $("#kbp-search").onclick = applySearch;
+      if ($("#kbp-q")) {
+        $("#kbp-q").onkeydown = (ev) => {
+          if (ev.key === "Enter") {
+            ev.preventDefault();
+            applySearch();
+          }
+        };
+      }
+      if ($("#kbp-new")) $("#kbp-new").onclick = () => openKbModal(null);
+      if ($("#kbp-prev")) {
+        $("#kbp-prev").onclick = () => {
+          if (ui.page > 1) {
+            ui.page -= 1;
+            render();
+          }
+        };
+      }
+      if ($("#kbp-next")) {
+        $("#kbp-next").onclick = () => {
+          if (ui.page < pages) {
+            ui.page += 1;
+            render();
+          }
+        };
+      }
+      el.onclick = async (ev) => {
+        const btn = ev.target.closest("button");
+        if (!btn) return;
+        const d = btn.dataset;
+        if (!d || (!d.kbedit && !d.kbdel)) return;
+        try {
+          if (d.kbedit) {
+            const k = cache.kbRows.find((x) => String(x.knowledgeId) === d.kbedit);
+            if (k) openKbModal(k);
+          } else if (d.kbdel) {
+            if (!confirm("确认删除该知识条目？")) return;
+            await api("/business/knowledge/" + d.kbdel, { method: "DELETE" });
+            toast("已删除");
+            await render();
+          }
+        } catch (e) {
+          toast(e.message, "err");
+        }
+      };
+    }
+    await render();
+  };
 }

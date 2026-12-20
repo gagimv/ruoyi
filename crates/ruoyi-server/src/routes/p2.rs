@@ -2472,6 +2472,89 @@ async fn probe_tool(tool: &str) -> Option<String> {
     None
 }
 
+/// 生成 APT 镜像源临时文件并返回 apt 的 -o 选项；无法识别发行版时返回 None。
+fn apt_mirror_opts(preset: &str) -> Option<String> {
+    let base = match preset {
+        "tencent" => "https://mirrors.cloud.tencent.com",
+        "tuna" => "https://mirrors.tuna.tsinghua.edu.cn",
+        _ => return None,
+    };
+    let os_release = std::fs::read_to_string("/etc/os-release").ok()?;
+    let mut id = String::new();
+    let mut codename = String::new();
+    for line in os_release.lines() {
+        if let Some(v) = line.strip_prefix("ID=") {
+            id = v.trim().trim_matches('"').to_ascii_lowercase();
+        } else if let Some(v) = line.strip_prefix("VERSION_CODENAME=") {
+            codename = v.trim().trim_matches('"').to_string();
+        } else if let Some(v) = line.strip_prefix("UBUNTU_CODENAME=") {
+            if codename.is_empty() {
+                codename = v.trim().trim_matches('"').to_string();
+            }
+        }
+    }
+    if id.is_empty() || codename.is_empty() {
+        return None;
+    }
+    let distro = match id.as_str() {
+        "ubuntu" => "ubuntu",
+        "debian" => "debian",
+        "kali" => "kali",
+        _ => return None,
+    };
+    let path = std::env::temp_dir().join("ruoyi-install-sources.list");
+    let content = format!("deb {base}/{distro} {codename} main restricted universe multiverse\n");
+    std::fs::write(&path, content).ok()?;
+    let p = path.to_string_lossy().replace(' ', "\\ ");
+    Some(format!(
+        "-o Dir::Etc::sourcelist={p} -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0"
+    ))
+}
+
+/// 读取装机代理 / 安装源设置，返回 (安装命令, 需注入的环境变量)。
+fn apply_install_settings(state: &AppState, cmdline: String) -> (String, Vec<(String, String)>) {
+    let (proxy, apt, pypi) = {
+        let st = state.settings.lock();
+        (
+            st.get("biz.install.proxy").cloned().unwrap_or_default(),
+            st.get("biz.install.apt").cloned().unwrap_or_default(),
+            st.get("biz.install.pypi").cloned().unwrap_or_default(),
+        )
+    };
+    let mut envs: Vec<(String, String)> = Vec::new();
+    let proxy = proxy.trim().to_string();
+    if !proxy.is_empty() {
+        for k in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            envs.push((k.to_string(), proxy.clone()));
+        }
+    }
+    let pypi_url = match pypi.as_str() {
+        "tencent" => Some("https://mirrors.cloud.tencent.com/pypi/simple"),
+        "tuna" => Some("https://pypi.tuna.tsinghua.edu.cn/simple"),
+        _ => None,
+    };
+    if let Some(url) = pypi_url {
+        envs.push(("PIP_INDEX_URL".into(), url.to_string()));
+        envs.push(("PIP_EXTRA_INDEX_URL".into(), url.to_string()));
+    }
+    let mut cmd = cmdline;
+    if let Some(prefix) = apt_mirror_opts(&apt) {
+        if cmd.contains("apt-get") {
+            cmd = cmd.replacen("apt-get", &format!("apt-get {prefix}"), 1);
+        } else if cmd.starts_with("apt ") {
+            cmd = cmd.replacen("apt", &format!("apt {prefix}"), 1);
+        }
+    }
+    (cmd, envs)
+}
+
 async fn run_host_job(state: AppState, job_id: i64, tool: String, action: String) {
     let _ = state.db.update(
         "biz_host_job",
@@ -2499,6 +2582,7 @@ async fn run_host_job(state: AppState, job_id: i64, tool: String, action: String
         } else {
             state.config.host_install_cmd.replace("{tool}", &tool)
         };
+        let (cmdline, install_envs) = apply_install_settings(&state, cmdline);
         let mut cmd = if cfg!(windows) {
             let mut c = tokio::process::Command::new("cmd.exe");
             c.arg("/C").arg(&cmdline);
@@ -2508,6 +2592,9 @@ async fn run_host_job(state: AppState, job_id: i64, tool: String, action: String
             c.arg("-lc").arg(&cmdline);
             c
         };
+        for (k, v) in &install_envs {
+            cmd.env(k, v);
+        }
         match tokio::time::timeout(Duration::from_secs(120), cmd.output()).await {
             Ok(Ok(out)) => {
                 let text = format!(
@@ -2632,14 +2719,28 @@ pub async fn hostenv_install_batch(
         return Err(ApiError::bad_request("tools 不能为空"));
     }
     let mut ids = Vec::new();
+    let mut started = Vec::new();
+    let mut skipped = Vec::new();
     for t in tools {
-        if let Ok(id) = create_host_job(&state, &t, "install").await {
-            ids.push(id);
+        match create_host_job(&state, &t, "install").await {
+            Ok(id) => {
+                ids.push(id);
+                started.push(json!({
+                    "job_id": id,
+                    "jobId": id,
+                    "tool_id": t,
+                    "toolId": t,
+                    "tool_name": t,
+                    "toolName": t,
+                    "state": "queued"
+                }));
+            }
+            Err(e) => skipped.push(json!({ "tool_id": t, "toolId": t, "reason": e.msg })),
         }
     }
     json_ok(RuoYi::ok_msg_data(
         &format!("已入队 {} 个安装任务", ids.len()),
-        json!({ "jobIds": ids }),
+        json!({ "jobIds": ids, "started": started, "skipped": skipped }),
     ))
 }
 
