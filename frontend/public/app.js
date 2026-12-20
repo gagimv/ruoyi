@@ -2488,44 +2488,45 @@ views.logs = async (el) => {
     else { S.lines = []; S.seen.clear(); renderAll(); connect(); }
   };
   $("#lg-task").onchange = (ev) => { S.taskId = Number(ev.target.value) || 1; state.logsTask = S.taskId; if (S.mode === "activity") { S.lines = []; S.seen.clear(); renderAll(); connect(); } };
-  // SSE 连接（断线自动重连；切换页面时由 navigate 中止）
+  // 实时日志：轮询环形缓冲（1s 一次；部分隧道/代理会缓冲 SSE，轮询保证任意网络环境下都能实时看到日志）
   let connect = () => {};
+  let pollTimer = null;
   const startStream = () => {
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
     if (state.sseAbort) { try { state.sseAbort.abort(); } catch {} state.sseAbort = null; }
-    const ctrl = new AbortController();
+    const ctrl = { aborted: false, abort: () => { ctrl.aborted = true; if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } } };
     state.sseAbort = ctrl;
     let actSeq = 0;
+    let lastSeq = 0;
     const mode = S.mode;
-    const path = mode === "logs" ? "/business/logs/stream?since=0" : "/business/task/" + (Number(S.taskId) || 1) + "/activity/stream?since=0";
-    (async () => {
-      while (!ctrl.signal.aborted) {
-        try {
-          await apiStream(path, {
-            method: "GET",
-            signal: ctrl.signal,
-            onEvent: (_ev, data) => {
-              if (ctrl.signal.aborted || S.paused || S.mode !== mode) return;
-              const arr = Array.isArray(data) ? data : [data];
-              if (mode === "logs") appendLines(arr.map(normLog));
-              else {
-                const items = [];
-                for (const x of arr) {
-                  const seq = Number(x.seq || 0);
-                  if (seq && seq <= actSeq) continue;
-                  if (seq) actSeq = seq;
-                  items.push(normAct(x));
-                }
-                appendLines(items);
-              }
-            },
-          });
-        } catch (e) {
-          if (ctrl.signal.aborted || (e && e.name === "AbortError")) return;
+    const tick = async () => {
+      if (ctrl.aborted || S.paused || S.mode !== mode) return;
+      try {
+        if (mode === "logs") {
+          const r = await api("/business/logs/recent?since=" + lastSeq + "&limit=500");
+          const d = r.data || {};
+          if (typeof d.lastSeq === "number" && d.lastSeq < lastSeq) lastSeq = 0;
+          const arr = Array.isArray(d.logs) ? d.logs : [];
+          if (arr.length) {
+            for (const x of arr) lastSeq = Math.max(lastSeq, Number(x.seq || 0));
+            appendLines(arr.map(normLog));
+          }
+        } else {
+          const r = await api("/business/activity/list?taskId=" + (Number(S.taskId) || 1) + "&since=" + actSeq + "&limit=200");
+          const arr = Array.isArray(r.data) ? r.data : ((r.data && r.data.rows) || []);
+          const items = [];
+          for (const x of arr) {
+            const seq = Number(x.seq || 0);
+            if (seq && seq <= actSeq) continue;
+            if (seq) actSeq = seq;
+            items.push(normAct(x));
+          }
+          if (items.length) appendLines(items);
         }
-        if (ctrl.signal.aborted) return;
-        await new Promise((r) => setTimeout(r, 1500));
-      }
-    })();
+      } catch (e) {}
+    };
+    tick();
+    pollTimer = setInterval(tick, 1000);
   };
   connect = startStream;
   renderAll();
