@@ -295,13 +295,26 @@ async fn engine_autonomous_run_plan_review_and_controls() {
         }),
         "engine should seal worker->planner agent messages: {bmsgs}"
     );
-    let (_, bstats) = call(&app, Method::GET, "/business/babel/stats", Some(&token), None).await;
+    let (_, bstats) = call(
+        &app,
+        Method::GET,
+        "/business/babel/stats",
+        Some(&token),
+        None,
+    )
+    .await;
     assert!(
-        bstats["data"]["persisted"]["agentMessages"].as_i64().unwrap() >= 3,
+        bstats["data"]["persisted"]["agentMessages"]
+            .as_i64()
+            .unwrap()
+            >= 3,
         "persisted agent messages: {bstats}"
     );
     assert!(
-        bstats["data"]["persisted"]["agentSourceTokens"].as_i64().unwrap() > 0,
+        bstats["data"]["persisted"]["agentSourceTokens"]
+            .as_i64()
+            .unwrap()
+            > 0,
         "persisted token aggregation: {bstats}"
     );
     // BabelTele 封缄接口必须走真实总线并落库（返回 messageId，可在最近消息中查到）
@@ -320,7 +333,10 @@ async fn engine_autonomous_run_plan_review_and_controls() {
     )
     .await;
     assert_eq!(sealed["code"], 200, "{sealed}");
-    assert!(sealed["data"]["messageId"].as_i64().unwrap() > 0, "{sealed}");
+    assert!(
+        sealed["data"]["messageId"].as_i64().unwrap() > 0,
+        "{sealed}"
+    );
     assert_eq!(sealed["data"]["contentEncoding"], "babeltele/1.0");
     assert_eq!(sealed["data"]["audit"]["passed"], true, "{sealed}");
     let (_, bmsgs2) = call(
@@ -1112,7 +1128,19 @@ async fn docx_finding_lifecycle_and_platform_modules() {
         None,
     )
     .await;
-    assert_eq!(presets["data"].as_array().unwrap().len(), 13);
+    assert!(
+        presets["data"].as_array().unwrap().len() >= 16,
+        "{presets}"
+    );
+    let preset_names: Vec<&str> = presets["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["name"].as_str())
+        .collect();
+    for name in ["Kali MCP 桥接", "Rea 逆向分析", "Ghidra 逆向"] {
+        assert!(preset_names.contains(&name), "缺少 MCP 预设 {name}: {presets}");
+    }
     let (_, mcp_add) = call(
         &app,
         Method::POST,

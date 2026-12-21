@@ -95,7 +95,7 @@ pub fn builtin_skills() -> Vec<Skill> {
         enabled: true,
         ..Default::default()
     };
-    vec![
+    let mut skills = vec![
         mk(
             "vuln-hunting",
             "综合方法论",
@@ -795,6 +795,116 @@ pub fn builtin_skills() -> Vec<Skill> {
 - 原始输出保存为证据，不在目标上执行清理脚本"#,
         ),
         mk(
+            "waf-bypass",
+            "Web 渗透",
+            "WAF 绕过与规避手册：指纹识别、payload 混淆矩阵、HTTP 层绕过、源站 IP 发现、速率规避与主流 WAF 专项",
+            r#"# WAF 绕过与规避手册（授权测试）
+
+WAF 是位于源站前的“签名 + 评分”引擎。绕过目标只有三类：(a) 让 payload 不被规则匹配；(b) 绕过边缘直接到达源站；(c) 把请求速率/异常分控制在阈值内完成验证。仅限授权范围，遵守速率限制，不测试真实用户业务流程，按项目要求带研究标识头（如 X-Bug-Bounty）。
+
+## 0. 前置：先识别 WAF
+- 调用 waf_detect(url=...) 或 wafw00f -a "https://target"；对照响应头/ Cookie / 拦截页特征。
+- 记录“前端栈”：WAF 厂商、CDN、源站 Web 服务器、应用框架；每一层的解析器差异就是绕过点。
+- 若未识别出 WAF，不要盲试绕过；先走普通验证确认是 403/429/拦截页还是应用逻辑拒绝。
+
+## 1. Payload 混淆矩阵
+- 大小写：SeLeCt / uNiOn（现代 WAF 多不区分大小写，但仍先试）。
+- 空白替换：/**/、%09、%0a、%0b、%0c、%a0、+（SQL 关键字间）。
+- 注释拆分：UN/**/ION、SEL/*!50000*/ECT、/*!50000UNION*/。
+- 编码：URL 编码、双重 URL 编码（%2527）、Unicode（%u0027）、HTML 实体（&#39;）、base64、hex、混合编码（只编码规则关注字节）。
+- SQL 替代语法：UNION-less 布尔/时间盲注、|| 拼接、CAST/CONVERT、JSON 路径、反引号/方括号/双引号标识符、N'admin'。
+- XSS 替代语法：<svg/onload=...>、<details/open/ontoggle=...>、无括号 eval(name)、<scr<script>ipt> 拆分、实体编码、JS 上下文闭合、模板/属性注入。
+- 命令注入：${IFS}、$IFS$9、$@、%09 替代空格；{cat,/etc/passwd} 花括号展开；通配符 /etc/passw?；base64 管道 echo <b64>|base64 -d|sh。
+- 路径穿越：..%2f、..%252f、....//、..;/、%2e%2e%2f、..%c0%af、..%ef%bc%8f、/etc//passwd、/etc/./passwd、%00 截断。
+- 工具：waf_bypass_payload(payload, vuln_class, level) 生成变体；不要一次性把所有变体打过去，逐条验证并记录结果。
+
+## 2. HTTP 层绕过（解析差异）
+- Chunked：Transfer-Encoding: chunked 对小请求体隐藏/拆分 payload（WAF 不检查分块体）。
+- Content-Type 混淆：text/plain vs application/json vs x-www-form-urlencoded vs multipart；WAF 按表单解析、应用按 JSON 解析（或相反）。
+- Multipart 藏参：payload 放在 WAF 不检查的 part/文件名/重复字段。
+- charset 技巧：charset=utf-16le / utf-7 / ibm037（WAF 按 UTF-8 检查，应用按声明编码解码）。
+- Host/SNI 不一致：--resolve 指向源站 + 内部 Host 头。
+- HTTP/2 伪头：:path 路径混淆 / h2c 升级；与请求走私配合。
+- HPP：重复参数（WAF 看第一个、应用取最后一个）→ 参考 hpp 技能。
+- 路径归一化：..;/、//、%2e、;/ 等。
+- 方法/动词篡改：HEAD/OPTIONS/任意方法、X-HTTP-Method-Override（参考 verb-tampering）。
+- 请求体填充超检：AWS WAF 默认约 8KB 检查上限，超过上限的尾部不检查（仅在授权且确认目标为 AWS WAF 时使用，验证后立即停止）。
+- 头部注入/CRLF、Cookie 拆分等参考 header-injection。
+
+## 3. 源站 IP 发现（绕过 WAF 本体）
+- 证书透明：crt.sh 查询子域/历史记录；Shodan/Censys 按证书 CN/SAN 搜索。
+- 子域旁路：dev/staging/mail/cpanel 等子域常未接入 CDN；subfinder + dnsx + asnmap 排除 Cloudflare/Akamai/Fastly/Imperva/Sucuri 段。
+- 被动 DNS / 历史 A 记录 / MX / SPF / DMARC。
+- 目标侧出站（SSRF / 开放重定向 / webhook）回连可泄露源站 IP。
+- 验证：curl --resolve <domain>:443:<ip> 与 CDN 响应比对 body md5/长度/头；相同内容且无 WAF 头 → 直达源站。
+- 纪律：只验证归属与可达性，不绕过 CDN 对业务做压测/破坏性测试；报告写明源站暴露事实与修复建议（源站仅允许 CDN 回源段）。
+
+## 4. 速率与异常规避
+- 轮换出口 IP（代理池/住宅代理，遵守项目授权与速率约定）。
+- 时间抖动与退避；遇 429 立即降速等待重置。
+- 轮换 UA / Accept-Language / TLS 指纹（curl-impersonate / tlsx）；不要使用 sqlmap 默认 UA。
+- 登录预热会话（已认证会话有自己的桶）；慢速时间盲注（0.5s 级差而不是 10s）。
+
+## 5. 主流 WAF 专项
+- Cloudflare：Managed Rules 签名+ML；payload 混淆有效；Bot Fight 对 curl/python 做 JA3 → 用 curl-impersonate 或 httpx[http2]；cdn-cgi/trace 确认；Workers/Pages 规则较弱；XFF 0.0.0.0/8 有时被源站信任。
+- Akamai：ABCK/bm_sz 等 sensor cookie 缺失 403；JA3；Pragma: akamai-x-cache-on 等调试头；未接入 Property 的子域常无 WAF。
+- AWS WAF：规则组固定检查预算（约 8KB body）；超限尾部不检查；非 WAF 区域/影子 API 网关常缺失规则。
+- ModSecurity + OWASP CRS：异常评分（PL1–PL4）；PL1 几乎被上述技巧绕过；规则公开，读触发规则针对性构造；常见 DetectionOnly；未启用 JSON 解析器时 JSON body 不被检查。
+- Imperva/Incapsula：incap_ses_* cookie；Reputation 速率限制；优先考虑源站发现。
+- Sucuri：签名重，编码技巧绕过大部分；X-Sucuri-Cache 确认。
+
+## 6. 决策门（何时停止/换路）
+- 识别到 WAF 且 payload 被拦、尚无源站 IP：先第 1/2 节，再考虑源站。
+- 有源站候选且响应一致：确认后直接对源站复测。
+- 1/2 节全部被拦且无源站：换端点/换子域/经 SSRF 或开放重定向从其他资产绕过，不要无限重试。
+- 被速率/异常分限流：退避、降 QPS、换指纹、优先已认证会话。
+- 项目禁止 WAF 绕过研究：立即停止，只报告 WAF 存在与疑似缺口。
+
+## 7. 留证与报告
+- 记录：WAF 指纹与证据、每条绕过尝试（请求/响应/状态码/是否被拦）、成功绕过的最小证据、最终影响证明。
+- 禁止把“被 WAF 拦截”写成“无漏洞”；写清尝试过与未能绕过的边界。"#,
+        ),
+        mk(
+            "waf-detection",
+            "Web 渗透",
+            "WAF 指纹识别与探测：响应头/Cookie/拦截页特征表、探测步骤、多代理走私信号与交接记录",
+            r#"# WAF 指纹识别手册
+
+## 1. 探测方法
+- 首选工具：waf_detect(url=...)（本平台工具，离线指纹 + 可选探测请求，经 scope 校验）；或 wafw00f -a "https://target"。
+- 手工：分别发送正常请求与攻击特征请求（如 /?id=1' OR '1'='1），对比状态码、响应头、Set-Cookie、拦截页正文与响应时间。
+- 多次请求对比 Server 头是否变化（两个不同 Server → 多代理/CDN 前置 → 走私信号，记录到交接）。
+- 记录完整“前端栈”：WAF 厂商、CDN、源站 Web 服务器、应用框架/中间件；便于后续选择绕过路线。
+
+## 2. 常见 WAF 指纹表
+| WAF | 响应头/ Cookie | 拦截页/正文特征 |
+| Cloudflare | CF-RAY、cf-cache-status、__cfduid、server: cloudflare | Attention Required! / Just a moment... / cf-chl |
+| AWS WAF | x-amzn-requestid、x-amz-cf-id(CloudFront) | Request blocked / 403 拦截页 |
+| Akamai | server: AkamaiGHost、_abck、bm_sz、ak_bmsc | Access Denied / Reference # |
+| Imperva/Incapsula | X-CDN: Imperva、incap_ses_*、visid_incap_* | Incapsula incident / blocked |
+| Sucuri | X-Sucuri-ID、X-Sucuri-Cache、server: Sucuri | Sucuri WebSite Firewall / blocked |
+| F5 BIG-IP | BIGipServer* cookie、TS01* cookie | The requested URL was rejected |
+| ModSecurity/OWASP CRS | server 头通常无特征 | 406 Not Acceptable / ModSecurity / 拦截页 |
+| 安全狗 | safedog、waf cookie | 安全狗拦截页 |
+| 知道创宇 | yunsuo_session_verify | 拦截页 |
+| 阿里云 WAF | acw_tc、aliyungf_tc、x-ali-cdn | 阿里云 WAF 拦截页 |
+| 腾讯云 WAF | 腾讯云拦截页/ cookie | 拦截页 |
+| 360 WAF | 360wzws、qianxin 相关 cookie | 360 拦截页 |
+| FortiWeb | FortiWeb cookie / 拦截页 | 拦截页 |
+| Barracuda | barra_counter_session | 拦截页 |
+| Fastly/CloudFront | x-served-by、via: cloudfront | 仅 CDN 不等于 WAF |
+
+## 3. 误判与边界
+- CDN 存在 ≠ 有 WAF；只有出现拦截/挑战/评分行为才认定 WAF。
+- 403 也可能是应用鉴权/权限/路径不存在，需对比正常请求与无害参数请求。
+- 不要用高噪声扫描确认指纹；一次正常请求 + 一次特征请求足够。
+
+## 4. 输出与交接
+- 记录：识别结果、置信度、证据（头/cookie/拦截页片段）、前端栈、是否可直达源站。
+- 下一步：按 waf-bypass 技能选择路线（混淆 → HTTP 层 → 源站发现 → 速率规避）。
+- 若发现 WAF 且项目禁止绕过研究：停止利用，仅报告 WAF 存在与疑似配置缺口。"#,
+        ),
+        mk(
             "osint-recon",
             "情报与侦察",
             "OSINT 情报侦察：whois/证书透明/子域枚举/历史资产/人员与泄露情报，仅采集公开信息",
@@ -817,8 +927,22 @@ pub fn builtin_skills() -> Vec<Skill> {
 - 仅收集公开信息，不接触非授权系统；结果按来源标注可信度
 - 发现的新资产先 insert_assets，再由 scope 流程决定是否授权测试"#,
         ),
-    ]
+    ];
+    // 移植自 Decepticon（Apache-2.0）的 328 个专项技能：按名称合并，内置同名技能优先。
+    let mut seen: std::collections::HashSet<String> =
+        skills.iter().map(|s| s.name.clone()).collect();
+    if let Ok(raw) = serde_json::from_str::<Vec<Skill>>(DECEPTICON_SKILLS_JSON) {
+        for s in raw {
+            if seen.insert(s.name.clone()) {
+                skills.push(s);
+            }
+        }
+    }
+    skills
 }
+
+/// Decepticon（Apache-2.0）移植技能包：`{name, category, description, content, enabled}` 数组。
+const DECEPTICON_SKILLS_JSON: &str = include_str!("../assets/decepticon_skills.json");
 
 /// 内置漏洞情报样例（NVD/KEV 风格；离线可用，可通过 `/business/vulnintel/sync` 导入/覆盖）。
 pub fn builtin_intel() -> Vec<VulnIntel> {
@@ -950,7 +1074,7 @@ pub fn builtin_intel() -> Vec<VulnIntel> {
     ]
 }
 
-/// 内置知识包（151 条真实安全知识，分层：证据/弱点/通用/基础设施）。
+/// 内置知识包（162 条真实安全知识，分层：证据/弱点/通用/基础设施）。
 /// 数据来自原版知识库导出，随二进制内嵌（`assets/knowledge_pack.json`）。
 pub fn builtin_knowledge() -> Vec<serde_json::Value> {
     const RAW: &str = include_str!("../assets/knowledge_pack.json");

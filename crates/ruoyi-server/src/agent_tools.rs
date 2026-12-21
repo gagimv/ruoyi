@@ -383,6 +383,7 @@ pub fn domain_tool_specs() -> Vec<Value> {
         ),
     ];
     specs.extend(agent_tools_ext::extra_tool_specs());
+    specs.extend(agent_tools_web::web_tool_specs());
     specs
 }
 
@@ -390,6 +391,8 @@ pub fn domain_tool_specs() -> Vec<Value> {
 mod agent_tools_ext;
 #[path = "agent_tools_ext2.rs"]
 mod agent_tools_ext2;
+#[path = "agent_tools_web.rs"]
+mod agent_tools_web;
 
 /// 按可见性上限裁剪工具集（`RUOYI_TOOL_VISIBILITY_LIMIT` 默认 0=关闭，全量可见）。
 pub fn visible_tool_specs() -> Vec<Value> {
@@ -1575,6 +1578,15 @@ impl AgentToolExecutor {
                     .collect();
                 Ok(json!({ "query": q, "tools": list }).to_string())
             }
+            "jwt_parse"
+            | "jwt_forge"
+            | "jwt_crack"
+            | "graphql_plan"
+            | "oauth_audit"
+            | "cookie_audit"
+            | "waf_detect"
+            | "waf_bypass_payload"
+            | "payload_library_search" => self.dispatch_web(tool, args).await,
             other => self.dispatch_ext(other, args).await,
         }
     }

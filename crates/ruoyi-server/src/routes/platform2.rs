@@ -329,6 +329,27 @@ pub fn mcp_presets() -> Vec<Value> {
             "https://mcp.context7.com/mcp",
             "开源库文档检索",
         ),
+        mk(
+            "Kali MCP 桥接",
+            "http",
+            "",
+            "http://127.0.0.1:8000/mcp",
+            "Kali 容器内安全工具统一桥接（Decepticon kali-mcp-bridge 风格）",
+        ),
+        mk(
+            "Rea 逆向分析",
+            "stdio",
+            "uvx rea-mcp",
+            "",
+            "二进制逆向/反汇编辅助（Decepticon rea-mcp）",
+        ),
+        mk(
+            "Ghidra 逆向",
+            "stdio",
+            "uvx ghidra-mcp",
+            "",
+            "Ghidra 反编译与符号分析",
+        ),
     ]
 }
 

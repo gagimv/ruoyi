@@ -979,5 +979,237 @@ async fn ext_tools_all_real_implementations() {
         assert!(names.contains(name), "缺少原版工具: {name}");
     }
 
+    // ---------- Decepticon 移植：Web/WAF 工具 + 技能 + 知识库 ----------
+    for name in [
+        "jwt_parse",
+        "jwt_forge",
+        "jwt_crack",
+        "graphql_plan",
+        "oauth_audit",
+        "cookie_audit",
+        "waf_detect",
+        "waf_bypass_payload",
+        "payload_library_search",
+    ] {
+        assert!(names.contains(name), "缺少 Decepticon 移植工具: {name}");
+    }
+
+    // JWT：伪造 HS256 → 解析 → 字典爆破回原密钥
+    let v = run(
+        &ex,
+        "jwt_forge",
+        json!({"claims_json": "{\"sub\":\"admin\",\"role\":\"admin\",\"exp\":9999999999}", "alg": "HS256", "secret": "s3cr3t-waf", "header_json": "{\"kid\":\"../../etc/passwd\"}"}),
+    )
+    .await;
+    let token = v["token"].as_str().unwrap().to_string();
+    assert_eq!(v["alg"], "HS256", "{v}");
+    let v = run(&ex, "jwt_parse", json!({"token": token})).await;
+    assert_eq!(v["claims"]["sub"], "admin", "{v}");
+    assert_eq!(v["header"]["alg"], "HS256", "{v}");
+    assert!(
+        v["findings"]
+            .as_array()
+            .map(|a| a.iter().any(|f| f.as_str().unwrap_or("").contains("kid")))
+            .unwrap_or(false),
+        "{v}"
+    );
+    let v = run(
+        &ex,
+        "jwt_crack",
+        json!({"token": token, "wordlist": "foo\nbar\ns3cr3t-waf\nbaz"}),
+    )
+    .await;
+    assert_eq!(v["cracked"], true, "{v}");
+    assert_eq!(v["secret"], "s3cr3t-waf", "{v}");
+    let v = run(
+        &ex,
+        "jwt_forge",
+        json!({"claims_json": "{\"sub\":\"admin\"}", "alg": "none"}),
+    )
+    .await;
+    let v = run(
+        &ex,
+        "jwt_parse",
+        json!({"token": v["token"].as_str().unwrap()}),
+    )
+    .await;
+    assert!(
+        v["findings"]
+            .as_array()
+            .map(|a| a
+                .iter()
+                .any(|f| f.as_str().unwrap_or("").contains("alg=none")))
+            .unwrap_or(false),
+        "{v}"
+    );
+
+    // GraphQL 内省计划：IDOR 候选与自动生成查询
+    let introspection = json!({
+        "data": {"__schema": {
+            "queryType": {"name": "Query"},
+            "mutationType": {"name": "Mutation"},
+            "types": [
+                {"name": "Query", "fields": [
+                    {"name": "user", "args": [{"name": "id", "type": {"kind": "SCALAR", "name": "ID"}}], "type": {"kind": "OBJECT", "name": "User"}},
+                    {"name": "users", "args": [], "type": {"kind": "LIST", "name": null, "ofType": {"kind": "OBJECT", "name": "User"}}}
+                ]},
+                {"name": "Mutation", "fields": []},
+                {"name": "User", "fields": [
+                    {"name": "id", "type": {"kind": "SCALAR", "name": "ID"}},
+                    {"name": "email", "type": {"kind": "SCALAR", "name": "String"}}
+                ]}
+            ]
+        }}
+    });
+    let v = run(
+        &ex,
+        "graphql_plan",
+        json!({"introspection_json": introspection.to_string()}),
+    )
+    .await;
+    assert_eq!(v["query_count"].as_i64().unwrap_or(0), 2, "{v}");
+    let idor = v["idor_candidates"].as_array().cloned().unwrap_or_default();
+    assert!(
+        idor.iter().any(|c| c["field"] == "user"),
+        "未识别 IDOR 候选: {v}"
+    );
+    assert!(
+        idor[0]["sample_query"]
+            .as_str()
+            .unwrap_or("")
+            .contains("user"),
+        "{v}"
+    );
+
+    // OAuth 回调审计
+    let v = run(
+        &ex,
+        "oauth_audit",
+        json!({
+            "callback_url": "https://app.example/cb?code=abc123&state=short",
+            "initial_request_url": "https://as.example/authorize?response_type=token&scope=openid%20*&state=short&redirect_uri=https%3A%2F%2Fapp.example%2Fcb",
+            "public_client": true
+        }),
+    )
+    .await;
+    assert!(v["count"].as_i64().unwrap_or(0) >= 3, "{v}");
+    let ids: Vec<String> = v["findings"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|f| f["id"].as_str().map(|s| s.to_string()))
+        .collect();
+    for id in [
+        "oauth.implicit-flow",
+        "oidc.nonce-missing",
+        "oauth.pkce-missing",
+    ] {
+        assert!(ids.iter().any(|x| x == id), "缺少 {id}: {v}");
+    }
+
+    // Cookie 审计：框架指纹 + 弱标志
+    let v = run(
+        &ex,
+        "cookie_audit",
+        json!({"name": "sessionid", "value": "abc123", "secure": false, "http_only": false, "same_site": "None"}),
+    )
+    .await;
+    assert_eq!(v["framework"], "Django", "{v}");
+    assert!(
+        v["findings"].as_array().map(|a| a.len()).unwrap_or(0) >= 3,
+        "{v}"
+    );
+
+    // WAF 指纹（离线响应头/拦截页）
+    let v = run(
+        &ex,
+        "waf_detect",
+        json!({
+            "headers": {"Server": "cloudflare", "CF-RAY": "8abc1234-SJC", "Content-Type": "text/html"},
+            "status": 403,
+            "body": "<title>Attention Required! | Cloudflare</title>"
+        }),
+    )
+    .await;
+    assert_eq!(v["blocked"], true, "{v}");
+    assert!(
+        v["vendors"]
+            .as_array()
+            .map(|a| a.iter().any(|x| x["vendor"] == "Cloudflare"))
+            .unwrap_or(false),
+        "未识别 Cloudflare: {v}"
+    );
+    assert!(
+        v["next_steps"]
+            .as_array()
+            .map(|a| !a.is_empty())
+            .unwrap_or(false),
+        "{v}"
+    );
+
+    // WAF 绕过变体生成
+    let v = run(
+        &ex,
+        "waf_bypass_payload",
+        json!({"vuln_class": "sqli", "payload": "1' UNION SELECT 1,2--", "level": "medium"}),
+    )
+    .await;
+    assert!(v["count"].as_i64().unwrap_or(0) >= 8, "{v}");
+    assert!(
+        v["http_layer_hints"]
+            .as_array()
+            .map(|a| !a.is_empty())
+            .unwrap_or(false),
+        "{v}"
+    );
+    let v = run(&ex, "waf_bypass_payload", json!({"vuln_class": "ssrf"})).await;
+    assert!(v["count"].as_i64().unwrap_or(0) >= 5, "{v}");
+
+    // Payload 库检索
+    let v = run(
+        &ex,
+        "payload_library_search",
+        json!({"vuln_class": "waf", "limit": 5}),
+    )
+    .await;
+    assert!(v["total"].as_i64().unwrap_or(0) >= 8, "{v}");
+    assert_eq!(
+        v["results"].as_array().map(|a| a.len()).unwrap_or(0),
+        5,
+        "{v}"
+    );
+
+    // 移植技能与知识库可检索
+    let v = run(&ex, "load_skill", json!({"name": "waf-bypass"})).await;
+    assert!(
+        v["content"].as_str().unwrap_or("").contains("WAF"),
+        "waf-bypass 技能内容缺失"
+    );
+    let v = run(&ex, "load_skill", json!({"name": "web-waf-detection"})).await;
+    assert!(
+        v["content"].as_str().unwrap_or("").contains("WAF"),
+        "web-waf-detection 技能内容缺失"
+    );
+    let v = run(&ex, "load_skill", json!({"query": "WAF 绕过"})).await;
+    assert!(
+        v["matches"]
+            .as_array()
+            .map(|a| !a.is_empty())
+            .unwrap_or(false),
+        "技能检索 WAF 无结果: {v}"
+    );
+    let v = run(&ex, "kb_search", json!({"query": "WAF 绕过"})).await;
+    assert!(v["hits"].as_i64().unwrap_or(0) >= 1, "{v}");
+    assert!(
+        v["rows"]
+            .as_array()
+            .map(|a| a
+                .iter()
+                .any(|r| r["title"].as_str().unwrap_or("").contains("WAF")))
+            .unwrap_or(false),
+        "{v}"
+    );
+
     let _ = dir;
 }

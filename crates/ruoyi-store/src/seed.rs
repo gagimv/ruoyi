@@ -88,9 +88,23 @@ fn seed_ext(db: &Db) -> Result<(), StoreError> {
             )?;
         }
     }
-    // 内置知识包（151 条真实安全知识）幂等补种：仅当知识库为空时写入，不覆盖用户新增。
-    if db.count("biz_knowledge", "", &[])? == 0 {
-        for k in ruoyi_domain::builtin_knowledge() {
+    // 内置知识包按标题幂等补种：新版本新增条目自动补齐，已存在条目（含用户修改）不覆盖。
+    let existing_titles: std::collections::HashSet<String> = db
+        .query_json("SELECT title FROM biz_knowledge", &[])
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|r| {
+            r.get("title")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        })
+        .collect();
+    for k in ruoyi_domain::builtin_knowledge() {
+        let title = k.get("title").and_then(|v| v.as_str()).unwrap_or("");
+        if title.is_empty() || existing_titles.contains(title) {
+            continue;
+        }
+        {
             let s = |f: &str| k.get(f).and_then(|v| v.as_str()).unwrap_or("").to_string();
             let arr = |f: &str| -> String {
                 match k.get(f) {
