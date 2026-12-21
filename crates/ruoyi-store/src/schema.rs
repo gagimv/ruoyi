@@ -1381,4 +1381,82 @@ CREATE TABLE IF NOT EXISTS biz_task_category (
   update_time TEXT NOT NULL DEFAULT ''
 );
 
+-- ============ 模型网关（OFM 能力移植：聚合渠道 / 免费车道 / 组合降级链 / 本地网关 / 用量账本） ============
+CREATE TABLE IF NOT EXISTS biz_gateway_provider (
+  provider_id BIGSERIAL PRIMARY KEY,
+  provider_key TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL DEFAULT '',
+  category TEXT NOT NULL DEFAULT 'apikey',
+  base_url TEXT NOT NULL DEFAULT '',
+  format TEXT NOT NULL DEFAULT 'openai-chat',
+  api_key TEXT NOT NULL DEFAULT '',
+  api_key_hint TEXT NOT NULL DEFAULT '',
+  enabled BIGINT NOT NULL DEFAULT 0,
+  models TEXT NOT NULL DEFAULT '[]',
+  models_url TEXT NOT NULL DEFAULT '',
+  headers TEXT NOT NULL DEFAULT '{}',
+  remark TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'unchecked',
+  last_check TEXT NOT NULL DEFAULT '',
+  last_error TEXT NOT NULL DEFAULT '',
+  create_time TEXT NOT NULL DEFAULT '',
+  update_time TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS biz_gateway_combo (
+  combo_id BIGSERIAL PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  members TEXT NOT NULL DEFAULT '[]',
+  strategy TEXT NOT NULL DEFAULT 'fallback',
+  sticky_rounds BIGINT NOT NULL DEFAULT 3,
+  enabled BIGINT NOT NULL DEFAULT 1,
+  remark TEXT NOT NULL DEFAULT '',
+  create_time TEXT NOT NULL DEFAULT '',
+  update_time TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS biz_gateway_key (
+  key_id BIGSERIAL PRIMARY KEY,
+  name TEXT NOT NULL DEFAULT '',
+  key_hash TEXT NOT NULL UNIQUE,
+  key_hint TEXT NOT NULL DEFAULT '',
+  enabled BIGINT NOT NULL DEFAULT 1,
+  remark TEXT NOT NULL DEFAULT '',
+  last_used TEXT NOT NULL DEFAULT '',
+  create_time TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS biz_gateway_request (
+  request_id BIGSERIAL PRIMARY KEY,
+  model TEXT NOT NULL DEFAULT '',
+  provider TEXT NOT NULL DEFAULT '',
+  combo TEXT NOT NULL DEFAULT '',
+  endpoint TEXT NOT NULL DEFAULT '',
+  stream BIGINT NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'success',
+  error_category TEXT NOT NULL DEFAULT '',
+  error TEXT NOT NULL DEFAULT '',
+  prompt_tokens BIGINT NOT NULL DEFAULT 0,
+  completion_tokens BIGINT NOT NULL DEFAULT 0,
+  total_tokens BIGINT NOT NULL DEFAULT 0,
+  latency_ms BIGINT NOT NULL DEFAULT 0,
+  ttft_ms BIGINT NOT NULL DEFAULT 0,
+  speed_tps DOUBLE PRECISION NOT NULL DEFAULT 0,
+  compressed_blocks BIGINT NOT NULL DEFAULT 0,
+  bytes_before BIGINT NOT NULL DEFAULT 0,
+  bytes_after BIGINT NOT NULL DEFAULT 0,
+  local_answer BIGINT NOT NULL DEFAULT 0,
+  attempts BIGINT NOT NULL DEFAULT 1,
+  create_ts BIGINT NOT NULL DEFAULT 0,
+  create_time TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_biz_gateway_request_ts ON biz_gateway_request(create_ts);
+CREATE INDEX IF NOT EXISTS idx_biz_gateway_request_model ON biz_gateway_request(model);
+
+CREATE TABLE IF NOT EXISTS biz_gateway_setting (
+  setting_key TEXT PRIMARY KEY,
+  setting_value TEXT NOT NULL DEFAULT ''
+);
+
 "#;

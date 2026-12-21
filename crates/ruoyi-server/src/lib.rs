@@ -17,6 +17,7 @@ pub mod capabilities;
 pub mod context;
 pub mod engine;
 pub mod enterprise_auth;
+pub mod gateway;
 pub mod honeyguard;
 pub mod hostenv;
 pub mod lateral_opsec;
@@ -56,6 +57,18 @@ pub fn build_router(state: AppState) -> Router {
         .route("/auth/ldap/login", post(enterprise_auth::ldap_login))
         .route("/auth/oidc/login", get(enterprise_auth::oidc_login))
         .route("/auth/oidc/callback", get(enterprise_auth::oidc_callback))
+        // ---------- 模型网关（OFM 兼容面：OpenAI Chat / Anthropic Messages / Responses，网关密钥鉴权） ----------
+        .route("/v1/models", get(routes::gateway::v1_models))
+        .route(
+            "/v1/chat/completions",
+            post(routes::gateway::v1_chat_completions),
+        )
+        .route("/v1/messages", post(routes::gateway::v1_messages))
+        .route(
+            "/v1/messages/count_tokens",
+            post(routes::gateway::v1_count_tokens),
+        )
+        .route("/v1/responses", post(routes::gateway::v1_responses))
         .route("/health", get(health))
         .route("/readyz", get(routes::advanced::readyz))
         .route("/metrics", get(routes::advanced::metrics))
@@ -1038,6 +1051,71 @@ pub fn build_router(state: AppState) -> Router {
             "/business/llm/pool/reset",
             post(routes::platform2::llm_pool_reset),
         )
+        // ---------- 模型网关管理面（渠道 / 组合链 / 密钥 / 设置 / 看板 / 账本 / 接入配方） ----------
+        .route(
+            "/business/gateway/providers",
+            get(routes::gateway::providers_list),
+        )
+        .route(
+            "/business/gateway/provider",
+            put(routes::gateway::provider_save),
+        )
+        .route(
+            "/business/gateway/provider/test",
+            post(routes::gateway::provider_test),
+        )
+        .route(
+            "/business/gateway/provider/discover",
+            post(routes::gateway::provider_discover),
+        )
+        .route(
+            "/business/gateway/free/refresh",
+            post(routes::gateway::free_refresh),
+        )
+        .route("/business/gateway/keys", get(routes::gateway::keys_list))
+        .route("/business/gateway/key", post(routes::gateway::key_create))
+        .route(
+            "/business/gateway/key/{key_id}",
+            put(routes::gateway::key_update).delete(routes::gateway::key_delete),
+        )
+        .route(
+            "/business/gateway/combos",
+            get(routes::gateway::combos_list),
+        )
+        .route("/business/gateway/combo", post(routes::gateway::combo_save))
+        .route(
+            "/business/gateway/combo/{combo_id}",
+            delete(routes::gateway::combo_delete),
+        )
+        .route(
+            "/business/gateway/settings",
+            get(routes::gateway::settings_get),
+        )
+        .route(
+            "/business/gateway/settings",
+            put(routes::gateway::settings_save),
+        )
+        .route(
+            "/business/gateway/stats/overview",
+            get(routes::gateway::stats_overview),
+        )
+        .route(
+            "/business/gateway/stats/heatmap",
+            get(routes::gateway::stats_heatmap),
+        )
+        .route(
+            "/business/gateway/stats/series",
+            get(routes::gateway::stats_series),
+        )
+        .route(
+            "/business/gateway/stats/models",
+            get(routes::gateway::stats_models),
+        )
+        .route(
+            "/business/gateway/requests",
+            get(routes::gateway::requests_list),
+        )
+        .route("/business/gateway/recipes", get(routes::gateway::recipes))
         .route("/business/llm/records", get(routes::platform2::llm_records))
         .route(
             "/business/llm/records/delete-task-chat",

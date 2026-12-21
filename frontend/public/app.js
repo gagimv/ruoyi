@@ -24,6 +24,7 @@ import { registerAgentsViews } from "./views-agents.js";
 import { registerIntelViews } from "./views-intel.js";
 import { registerFindingsViews } from "./views-findings.js";
 import { registerPojunViews } from "./views-pojun.js";
+import { registerGatewayViews } from "./views-gateway.js";
 import { registerAdminViews } from "./views-admin.js";
 import { CHAT_SEND_MODE_OPTIONS, chatSendModeHint, getChatSendMode, setChatSendMode, shouldSubmitOnKey, subscribeChatSendMode } from "./chat-prefs.js";
 
@@ -537,6 +538,7 @@ const NAV = [
     group: "系统",
     items: [
       { key: "llm", title: "LLM", icon: "⚡", perm: "business:task:query" },
+      { key: "gateway", title: "模型网关", icon: "⚡", perm: "business:task:query" },
       { key: "agents", title: "Agent", icon: "✦", perm: "business:agent:list" },
       { key: "mcp", title: "MCP", icon: "◈", perm: "business:agent:list" },
       { key: "skills", title: "Skill", icon: "✦", perm: "business:agent:list" },
@@ -3766,6 +3768,7 @@ registerAdminViews({ views, api, esc, dataTable, badge, toast, openModal, closeM
 
   // 原版 Pojun 页面补齐：发现 / LLM 录制 / 通知推送 / 系统配置版本更新 / Agent 全链路
   registerPojunViews(ctx);
+  registerGatewayViews(ctx);
 }
 
 // ---------------- 启动 ----------------
