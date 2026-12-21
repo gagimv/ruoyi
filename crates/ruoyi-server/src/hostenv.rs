@@ -1273,7 +1273,7 @@ fn path_exts() -> Vec<String> {
     }
 }
 
-/// 在 PATH 中查找可执行文件（跨平台；Windows 尝试 PATHEXT 与 .exe/.cmd/.bat）。
+/// 在 PATH 与受管工具目录中查找可执行文件（跨平台；Windows 尝试 PATHEXT 与 .exe/.cmd/.bat）。
 pub fn which_bin(name: &str) -> Option<PathBuf> {
     let n = name.trim();
     if n.is_empty() {
@@ -1283,9 +1283,8 @@ pub fn which_bin(name: &str) -> Option<PathBuf> {
         let p = PathBuf::from(n);
         return if p.is_file() { Some(p) } else { None };
     }
-    let path = std::env::var_os("PATH")?;
     let exts = path_exts();
-    for dir in std::env::split_paths(&path) {
+    let find_in = |dir: &std::path::Path| -> Option<PathBuf> {
         let direct = dir.join(n);
         if direct.is_file() {
             return Some(direct);
@@ -1302,16 +1301,52 @@ pub fn which_bin(name: &str) -> Option<PathBuf> {
                 return Some(cand);
             }
         }
+        None
+    };
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            if let Some(p) = find_in(&dir) {
+                return Some(p);
+            }
+        }
+    }
+    // 受管工具目录：CLI 预装 / 一键安装在 Windows 上会装到这里
+    for dir in managed_bin_dirs() {
+        if let Some(p) = find_in(&dir) {
+            return Some(p);
+        }
     }
     None
 }
 
+fn managed_bin_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(raw) = std::env::var("RUOYI_TOOLS_DIR") {
+        for part in raw.split([':', ';']) {
+            let p = part.trim();
+            if !p.is_empty() {
+                dirs.push(PathBuf::from(p));
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        dirs.push(PathBuf::from(home).join(".ruoyi").join("tools").join("bin"));
+    }
+    dirs
+}
+
+static PY_PROBE_CACHE: once_cell::sync::Lazy<Mutex<HashMap<String, (bool, Instant)>>> =
+    once_cell::sync::Lazy::new(|| Mutex::new(HashMap::new()));
+
+/// 清空 Python 模块探测缓存（工具安装完成后立即刷新可用性）。
+pub fn clear_probe_cache() {
+    PY_PROBE_CACHE.lock().clear();
+}
+
 /// Python 模块可用性探测（带 60 秒缓存，避免 92 项体检反复 fork）。
 pub fn python_module_available(module: &str) -> bool {
-    static CACHE: once_cell::sync::Lazy<Mutex<HashMap<String, (bool, Instant)>>> =
-        once_cell::sync::Lazy::new(|| Mutex::new(HashMap::new()));
     {
-        let c = CACHE.lock();
+        let c = PY_PROBE_CACHE.lock();
         if let Some((ok, exp)) = c.get(module) {
             if Instant::now() < *exp {
                 return *ok;
@@ -1333,7 +1368,7 @@ pub fn python_module_available(module: &str) -> bool {
     } else {
         false
     };
-    CACHE.lock().insert(
+    PY_PROBE_CACHE.lock().insert(
         module.to_string(),
         (ok, Instant::now() + Duration::from_secs(60)),
     );

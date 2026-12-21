@@ -19,6 +19,7 @@ pub mod engine;
 pub mod enterprise_auth;
 pub mod gateway;
 pub mod honeyguard;
+pub mod host_install;
 pub mod hostenv;
 pub mod lateral_opsec;
 pub mod llm;

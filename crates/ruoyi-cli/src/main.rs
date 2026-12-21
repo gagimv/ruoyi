@@ -67,6 +67,18 @@ enum Commands {
         #[arg(long, alias = "database-url")]
         pg_dsn: Option<String>,
     },
+    /// 预装宿主工具：按内置配方安装全部缺失工具（apt / pip / GitHub Release / 安装脚本）
+    HostenvInstall {
+        /// 安装目录中所有缺失工具
+        #[arg(long)]
+        all: bool,
+        /// 仅安装指定工具（名称见宿主工具目录）
+        #[arg(long)]
+        tool: Option<String>,
+        /// 即使探测为可用也重新安装（配合 --all）
+        #[arg(long)]
+        force: bool,
+    },
     /// 版本与架构信息
     Version,
 }
@@ -133,6 +145,7 @@ async fn main() -> Result<()> {
             password,
             pg_dsn,
         } => reset_password(&username, &password, pg_dsn),
+        Commands::HostenvInstall { all, tool, force } => hostenv_install(all, tool, force).await,
         Commands::Version => {
             println!("ruoyi（若依）v{}", env!("CARGO_PKG_VERSION"));
             println!(
@@ -144,6 +157,33 @@ async fn main() -> Result<()> {
             Ok(())
         }
     }
+}
+
+async fn hostenv_install(all: bool, tool: Option<String>, force: bool) -> Result<()> {
+    if let Some(t) = tool {
+        let name = t.trim().to_string();
+        if name.is_empty() {
+            bail!("--tool 不能为空");
+        }
+        match ruoyi_server::host_install::install_tool(&name, Default::default()).await {
+            Ok(msg) => {
+                println!("[ok] {msg}");
+                return Ok(());
+            }
+            Err(e) => {
+                eprintln!("[fail] {name}: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if !all {
+        bail!("请指定 --all 安装全部缺失工具，或 --tool <名称> 安装单个工具");
+    }
+    let failed = ruoyi_server::host_install::install_all(force).await;
+    if failed > 0 {
+        std::process::exit(1);
+    }
+    Ok(())
 }
 
 fn mask_dsn(dsn: &str) -> String {

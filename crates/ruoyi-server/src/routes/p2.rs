@@ -2555,6 +2555,34 @@ fn apply_install_settings(state: &AppState, cmdline: String) -> (String, Vec<(St
     (cmd, envs)
 }
 
+/// 把「装机代理 / PyPI 镜像」设置转成宿主工具安装器选项。
+fn host_install_opts(state: &AppState) -> crate::host_install::InstallOpts {
+    let (proxy, pypi) = {
+        let st = state.settings.lock();
+        (
+            st.get("biz.install.proxy").cloned().unwrap_or_default(),
+            st.get("biz.install.pypi").cloned().unwrap_or_default(),
+        )
+    };
+    let mut opts = crate::host_install::InstallOpts::from_env();
+    let proxy = proxy.trim().to_string();
+    if !proxy.is_empty() {
+        opts.proxy = Some(proxy);
+    }
+    let pypi_url = match pypi.as_str() {
+        "tencent" => Some("https://mirrors.cloud.tencent.com/pypi/simple"),
+        "tuna" => Some("https://pypi.tuna.tsinghua.edu.cn/simple"),
+        _ => None,
+    };
+    if let Some(url) = pypi_url {
+        opts.extra_env
+            .push(("PIP_INDEX_URL".into(), url.to_string()));
+        opts.extra_env
+            .push(("PIP_EXTRA_INDEX_URL".into(), url.to_string()));
+    }
+    opts
+}
+
 async fn run_host_job(state: AppState, job_id: i64, tool: String, action: String) {
     let _ = state.db.update(
         "biz_host_job",
@@ -2566,22 +2594,19 @@ async fn run_host_job(state: AppState, job_id: i64, tool: String, action: String
         ],
     );
     tokio::time::sleep(Duration::from_millis(30)).await;
-    let probed = probe_tool(&tool).await;
+    let already = crate::hostenv::find_tool(&tool)
+        .map(crate::hostenv::tool_available)
+        .unwrap_or(false);
+    let probed = if already {
+        Some("已可用".to_string())
+    } else {
+        probe_tool(&tool).await
+    };
     let (status, log) = if let Some(ver) = probed {
         ("done", format!("工具已存在：{tool}（{ver}），无需安装"))
-    } else if state.config.allow_install
-        && (!state.config.host_install_cmd.is_empty()
-            || crate::hostenv::find_tool(&tool)
-                .and_then(crate::hostenv::auto_install_cmd)
-                .is_some())
-    {
-        let cmdline = if state.config.host_install_cmd.is_empty() {
-            crate::hostenv::find_tool(&tool)
-                .and_then(crate::hostenv::auto_install_cmd)
-                .unwrap_or_default()
-        } else {
-            state.config.host_install_cmd.replace("{tool}", &tool)
-        };
+    } else if state.config.allow_install && !state.config.host_install_cmd.is_empty() {
+        // 自定义安装命令模板优先（保留原有行为）
+        let cmdline = state.config.host_install_cmd.replace("{tool}", &tool);
         let (cmdline, install_envs) = apply_install_settings(&state, cmdline);
         let mut cmd = if cfg!(windows) {
             let mut c = tokio::process::Command::new("cmd.exe");
@@ -2595,7 +2620,7 @@ async fn run_host_job(state: AppState, job_id: i64, tool: String, action: String
         for (k, v) in &install_envs {
             cmd.env(k, v);
         }
-        match tokio::time::timeout(Duration::from_secs(120), cmd.output()).await {
+        match tokio::time::timeout(Duration::from_secs(300), cmd.output()).await {
             Ok(Ok(out)) => {
                 let text = format!(
                     "{}{}",
@@ -2620,13 +2645,19 @@ async fn run_host_job(state: AppState, job_id: i64, tool: String, action: String
                 }
             }
             Ok(Err(e)) => ("failed", format!("无法执行安装命令：{e}")),
-            Err(_) => ("failed", format!("安装命令超时（120s）：{cmdline}")),
+            Err(_) => ("failed", format!("安装命令超时（300s）：{cmdline}")),
+        }
+    } else if state.config.allow_install {
+        let opts = host_install_opts(&state);
+        match crate::host_install::install_tool(&tool, opts).await {
+            Ok(msg) => ("done", format!("安装完成：{msg}")),
+            Err(e) => ("failed", format!("安装失败：{e}")),
         }
     } else {
         (
             "failed",
             format!(
-                "未找到工具 {tool}；未开启自动安装（设置 RUOYI_ALLOW_INSTALL=true 且配置 RUOYI_HOST_INSTALL_CMD，如 `apt-get install -y {{tool}}`）"
+                "未找到工具 {tool}；未开启自动安装（设置 RUOYI_ALLOW_INSTALL=true 后可由宿主执行器按内置配方自动安装）"
             ),
         )
     };
@@ -2846,7 +2877,7 @@ pub async fn host_fix_get(
     }
     json_ok(RuoYi::ok_data(json!({
         "missing": missing,
-        "autoInstallEnabled": state.config.allow_install && !state.config.host_install_cmd.is_empty(),
+        "autoInstallEnabled": state.config.allow_install,
         "installCmdTemplate": state.config.host_install_cmd,
         "suggestion": if missing.is_empty() { "宿主工具齐全" } else { "可调用 POST /business/hostenv/fix 生成安装作业，或按提示在宿主机安装缺失工具" }
     })))

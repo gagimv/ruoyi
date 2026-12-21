@@ -43,6 +43,8 @@ env:
   # 初始管理员账号/密码来自仓库 Secrets（不再在代码或页面里暴露默认口令）
   RUOYI_ADMIN_USERNAME: ${{ secrets.RUOYI_ADMIN_USERNAME }}
   RUOYI_ADMIN_PASSWORD: ${{ secrets.RUOYI_ADMIN_PASSWORD }}
+  # 宿主工具预装与 Web 端「一键安装」：按 assets/hostenv_recipes.json 的固定配方执行
+  RUOYI_ALLOW_INSTALL: "true"
 
 jobs:
   serve:
@@ -142,6 +144,30 @@ jobs:
           nohup git clone --depth 1 https://github.com/projectdiscovery/nuclei-templates.git \
             "${DATA_DIR}/nuclei-templates" > /tmp/nuclei-clone.log 2>&1 &
           echo "✓ nuclei 模板库后台克隆已启动 pid=$!"
+
+      - name: Install hostenv tools (background)
+        # 宿主工具装在 runner 本地磁盘上，而每次接棒都是全新 VM，必须重装。
+        # 异步执行：服务照常先起来，缺失工具在后台按内置配方补齐（apt / pip /
+        # GitHub Release / 安装脚本），与 yjs20iihsw-main 的 hostd -install-all 同款做法。
+        continue-on-error: true
+        env:
+          # 避免 24 个 GitHub Release 配方反复查询 API 触发匿名 60 次/小时限流
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -uo pipefail
+          nohup bash -c '
+            for attempt in 1 2 3; do
+              if ./target/release/ruoyi hostenv-install --all; then
+                echo "[hostenv] 预装完成（第 ${attempt} 轮）"
+                exit 0
+              fi
+              echo "[hostenv] 第 ${attempt} 轮存在失败项，30s 后重试"
+              sleep 30
+            done
+            echo "[hostenv] 三轮后仍有失败项，见上方日志"
+          ' > /tmp/hostenv-install.log 2>&1 &
+          echo $! > /tmp/hostenv-install.pid
+          echo "✓ 工具预装已后台启动 pid=$(cat /tmp/hostenv-install.pid)"
 
       - name: Start frontend static server
         working-directory: frontend
