@@ -2543,6 +2543,10 @@ const EDITABLE_KEYS: &[(&str, &str)] = &[
         "装机代理（用于工具安装；留空直连，支持 http:// / socks5://）",
     ),
     (
+        "biz.egress.global_proxy",
+        "全局出口代理（代理池为空时所有目标流量走它；留空直连，支持 http:// / https:// / socks5://）",
+    ),
+    (
         "biz.install.apt",
         "APT 安装源（空=系统默认 / tencent / tuna）",
     ),
@@ -2818,6 +2822,18 @@ pub async fn settings_put(
             {
                 return Err(ApiError::bad_request(
                     "biz.install.proxy 需以 http:// / https:// / socks5:// 开头",
+                ));
+            }
+        }
+        if key == "biz.egress.global_proxy" && !sval.is_empty() {
+            let lower = sval.to_ascii_lowercase();
+            if !(lower.starts_with("http://")
+                || lower.starts_with("https://")
+                || lower.starts_with("socks5://")
+                || lower.starts_with("socks5h://"))
+            {
+                return Err(ApiError::bad_request(
+                    "biz.egress.global_proxy 需以 http:// / https:// / socks5:// 开头",
                 ));
             }
         }

@@ -63,6 +63,8 @@ pub struct AppConfig {
     pub sandbox_extra_args: String,
     /// 宿主侧数据目录（当 ruoyi 自身运行在容器内时，用于把任务工作目录正确挂载进沙箱容器）
     pub sandbox_host_data_dir: String,
+    /// 全局出口代理（http/https/socks5；代理池 `biz_proxy` 为空时所有目标流量走它，空=直连）
+    pub global_proxy: String,
 }
 
 impl Default for AppConfig {
@@ -96,6 +98,7 @@ impl Default for AppConfig {
             sandbox_network: "ruoyi-sandbox-net".to_string(),
             sandbox_extra_args: String::new(),
             sandbox_host_data_dir: String::new(),
+            global_proxy: String::new(),
         }
     }
 }
@@ -209,6 +212,15 @@ impl AppConfig {
         }
         if let Ok(v) = std::env::var("RUOYI_SANDBOX_HOST_DATA_DIR") {
             cfg.sandbox_host_data_dir = v.trim().trim_end_matches('/').to_string();
+        }
+        // 全局出口代理（部署时指向本机 ProxyCat 代理池，例如 http://127.0.0.1:1080）
+        for key in ["RUOYI_GLOBAL_PROXY", "GLOBAL_PROXY"] {
+            if let Ok(v) = std::env::var(key) {
+                if !v.trim().is_empty() {
+                    cfg.global_proxy = v.trim().to_string();
+                    break;
+                }
+            }
         }
         cfg
     }

@@ -261,14 +261,32 @@ pub fn scope_guard(state: &AppState, task_id: i64, url_or_host: &str) -> Result<
     Ok(host)
 }
 
-/// 选择代理池出口：未配置代理池返回 None；配置了但全部停用/熔断则失败关闭（fail-closed）。
+/// 全局出口代理：优先取设置页保存的 `biz.egress.global_proxy`，其次取启动期环境变量
+/// `RUOYI_GLOBAL_PROXY`（部署时指向本机 ProxyCat 代理池）。仅当代理池 `biz_proxy` 为空时生效。
+pub fn global_proxy(state: &AppState) -> Option<String> {
+    let stored = state
+        .settings
+        .lock()
+        .get("biz.egress.global_proxy")
+        .cloned()
+        .unwrap_or_default();
+    let v = if stored.trim().is_empty() {
+        state.config.global_proxy.clone()
+    } else {
+        stored
+    };
+    let v = v.trim().to_string();
+    if v.is_empty() { None } else { Some(v) }
+}
+
+/// 选择代理池出口：未配置代理池返回全局出口代理（空则直连）；配置了但全部停用/熔断则失败关闭（fail-closed）。
 pub fn pick_proxy(state: &AppState) -> Result<Option<String>, ApiError> {
     let total = state
         .db
         .query_i64("SELECT COUNT(*) FROM biz_proxy", &[])
         .unwrap_or(0);
     if total == 0 {
-        return Ok(None);
+        return Ok(global_proxy(state));
     }
     let enabled = state
         .db
