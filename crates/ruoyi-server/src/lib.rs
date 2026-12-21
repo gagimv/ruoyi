@@ -1072,6 +1072,10 @@ pub fn build_router(state: AppState) -> Router {
             "/business/gateway/free/refresh",
             post(routes::gateway::free_refresh),
         )
+        .route(
+            "/business/gateway/llm-profile",
+            post(routes::gateway::gateway_llm_profile),
+        )
         .route("/business/gateway/keys", get(routes::gateway::keys_list))
         .route("/business/gateway/key", post(routes::gateway::key_create))
         .route(

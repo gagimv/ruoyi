@@ -20,6 +20,7 @@ use regex::Regex;
 use ruoyi_core::crypto::sha256_hex;
 use ruoyi_core::response::{ApiError, RuoYi};
 use ruoyi_core::time::now_string;
+use ruoyi_domain::LlmProfile;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
@@ -333,6 +334,142 @@ pub async fn key_create(
     json_ok(RuoYi::ok_msg_data(
         "密钥已创建（明文仅本次显示，请立即保存）",
         json!({ "keyId": key_id, "name": name, "key": token, "keyHint": hint }),
+    ))
+}
+
+/// POST /business/gateway/llm-profile — 为指定网关模型/组合一键生成任务可用的 LLM 配置：
+/// 自动创建网关密钥（明文写入加密后的 LLM 配置，仅本次返回指纹）并建立 OpenAI 兼容 profile。
+pub async fn gateway_llm_profile(
+    State(state): State<AppState>,
+    Extension(user): Extension<CurrentUser>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> ApiResp {
+    require(&user, "business:task:query")?;
+    if !gateway::gateway_enabled(&state) {
+        return Err(ApiError::bad_request(
+            "模型网关已停用，请先在「模型网关 → 设置与接入」开启",
+        ));
+    }
+    let model = body["model"]
+        .as_str()
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if model.is_empty() {
+        return Err(ApiError::bad_request("model 不能为空"));
+    }
+    let (targets, _combo) =
+        gateway::resolve_targets(&state, &model).map_err(ApiError::bad_request)?;
+    if targets.is_empty() {
+        return Err(ApiError::bad_request("该模型没有可用的上游目标"));
+    }
+    let base_url = body["baseUrl"]
+        .as_str()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            let host = headers
+                .get("x-forwarded-host")
+                .or_else(|| headers.get("host"))
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let proto = headers
+                .get("x-forwarded-proto")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("http");
+            if host.is_empty() {
+                format!("http://{}/api/v1", state.config.addr)
+            } else {
+                format!("{proto}://{host}/api/v1")
+            }
+        });
+    // 1) 创建网关密钥
+    let token = format!(
+        "rk-{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let hash = sha256_hex(token.as_bytes());
+    let hint = format!("rk-…{}", &token[token.len() - 4..]);
+    let now = now_string();
+    let short_model: String = model.chars().take(48).collect();
+    let key_name = body["keyName"]
+        .as_str()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("LLM 配置 · {short_model}"));
+    let key_id = state
+        .db
+        .insert(
+            "biz_gateway_key",
+            &[
+                ("name", json!(key_name)),
+                ("key_hash", json!(hash)),
+                ("key_hint", json!(hint)),
+                ("enabled", json!(1)),
+                ("remark", json!("由模型网关一键生成 LLM 配置时自动创建")),
+                ("last_used", json!("")),
+                ("create_time", json!(now)),
+            ],
+        )
+        .map_err(db_err)?;
+    // 2) 创建 LLM 配置（api_key 加密保存）
+    let count = state
+        .db
+        .query_i64("SELECT COUNT(*) FROM biz_llm_profile", &[])
+        .unwrap_or(0);
+    let activate = body["activate"].as_bool().unwrap_or(count == 0);
+    let profile_name = body["name"]
+        .as_str()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("模型网关 · {short_model}"));
+    let p = LlmProfile {
+        profile_id: 0,
+        profile_name: profile_name.clone(),
+        base_url: base_url.clone(),
+        api_key: crate::secret::encrypt(&state.config, &token),
+        model: model.clone(),
+        is_default: activate,
+        status: "0".into(),
+        remark: "由模型网关自动创建；网关密钥可在「模型网关 → 设置与接入」管理".into(),
+        create_time: String::new(),
+        format: "openai".into(),
+        preset_id: "ruoyi-gateway".into(),
+        proxy: String::new(),
+        max_tokens: 0,
+        max_tokens_field: String::new(),
+        thinking_type: String::new(),
+        reasoning_effort: String::new(),
+        session_header_key: String::new(),
+        user_agent: String::new(),
+        strip_history_thinking: false,
+        api_key_hint: hint.clone(),
+        vision_mode: String::new(),
+        vision: false,
+        vision_source: String::new(),
+    };
+    let profile_id = state.db.create_llm_profile(&p).map_err(db_err)?;
+    crate::audit::record(
+        &state,
+        &user.user_name,
+        "gateway_llm_profile_create",
+        &profile_id.to_string(),
+        json!({ "model": model, "keyId": key_id, "baseUrl": base_url }),
+    );
+    json_ok(RuoYi::ok_msg_data(
+        "已创建 LLM 配置，新建任务时可在 LLM 配置链中选择",
+        json!({
+            "profileId": profile_id,
+            "profileName": profile_name,
+            "model": model,
+            "baseUrl": base_url,
+            "format": "openai",
+            "isDefault": activate,
+            "keyId": key_id,
+            "keyHint": hint,
+        }),
     ))
 }
 

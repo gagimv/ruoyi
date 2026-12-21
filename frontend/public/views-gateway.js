@@ -481,21 +481,47 @@ export function registerGatewayViews(ctx) {
 
   // ==================== 设置与接入页 ====================
   async function renderAccess(el) {
-    const [sr, kr, rc] = await Promise.all([
+    const [sr, kr, rc, pr, cr, lr] = await Promise.all([
       api("/business/gateway/settings"),
       api("/business/gateway/keys").catch(() => ({ data: { rows: [] } })),
       api("/business/gateway/recipes").catch(() => ({ data: {} })),
+      api("/business/gateway/providers?ready=1").catch(() => ({ data: { providers: [] } })),
+      api("/business/gateway/combos").catch(() => ({ data: { rows: [] } })),
+      api("/business/llm/profile/list").catch(() => ({ data: [] })),
     ]);
     const s = sr.data || {};
     const keys = (kr.data && kr.data.rows) || [];
     const rec = rc.data || {};
     const sn = rec.snippets || {};
+    const modelOpts = [];
+    for (const c of (cr.data && cr.data.rows) || []) {
+      if (c.enabled) modelOpts.push({ v: "combo:" + c.name, label: "组合 combo:" + c.name + "（" + (c.strategy || "fallback") + "）" });
+    }
+    for (const p of (pr.data && pr.data.providers) || []) {
+      const ms = p.models || [];
+      const take = p.isFreeLane ? 30 : 4;
+      for (const m of ms.slice(0, take)) {
+        const id = typeof m === "string" ? m : m.id;
+        if (id) modelOpts.push({ v: p.id + "/" + id, label: (p.isFreeLane ? "免费车道 · " : "") + p.id + "/" + id });
+      }
+      if (modelOpts.length > 120) break;
+    }
+    const hasProfiles = Array.isArray(lr.data) && lr.data.length > 0;
     el.innerHTML =
       pgHead("模型网关 · 设置与接入", "网关开关、外部调用密钥与各客户端接入配方（Claude Code / Codex / OpenAI SDK / Anthropic SDK / curl）") +
       '<div class="card"><div class="card-head"><b>网关设置</b></div><div class="card-body">' +
       '<label style="display:inline-flex;gap:8px;align-items:center"><input type="checkbox" id="gw-set-enabled"' + (s.enabled ? " checked" : "") + "/> 启用模型网关（关闭后 /v1/* 全部返回 503）</label>" +
       '<div class="sub" style="margin-top:6px">已配置渠道就绪 ' + (s.providerReady ?? 0) + " / " + (s.providerTotal ?? 0) + " · 组合 " + (s.comboCount ?? 0) + " 个 · 密钥 " + (s.keyCount ?? 0) + " 把</div>" +
       '<div style="margin-top:8px"><button class="btn btn-sm btn-primary" id="gw-set-save">保存网关开关</button></div></div></div>' +
+      '<div class="card" style="margin-top:10px"><div class="card-head"><b>生成任务用 LLM 配置</b><span class="hint">一键把网关模型 / 组合接入「LLM 模型配置」，随后新建任务的 LLM 配置链即可选择</span></div><div class="card-body">' +
+      (modelOpts.length
+        ? '<div class="form-row"><label>模型 / 组合<select id="gw-llm-model">' + modelOpts.map((o) => opt(o.v, "", o.label)).join("") + '</select></label>' +
+          '<label>配置名称（可选）<input id="gw-llm-name" placeholder="留空自动生成，如 模型网关 · kilo-auto/free"/></label></div>' +
+          '<label style="display:inline-flex;gap:8px;align-items:center"><input type="checkbox" id="gw-llm-activate"' + (hasProfiles ? "" : " checked") + "/> 创建后设为激活配置（现有任务下一轮生效）</label>" +
+          '<div class="ops" style="margin-top:8px"><button class="btn btn-sm btn-primary" id="gw-llm-create">一键创建 LLM 配置</button><span class="sub">自动生成一把网关密钥并加密写入配置（Base URL = 当前站点 /api/v1）</span></div>' +
+          '<div id="gw-llm-out"></div>'
+        : '<div class="banner banner-warn">暂无就绪模型：请先在「渠道」页启用/配置渠道，或点「刷新免费车道模型」。</div>') +
+      "</div></div>" +
       '<div class="card" style="margin-top:10px"><div class="card-head"><b>网关密钥（' + keys.length + '）</b><span class="hint">调用方通过 Authorization: Bearer &lt;key&gt; 或 x-api-key 访问 /api/v1/*</span><button class="btn btn-sm btn-primary" id="gw-key-add">＋ 新建密钥</button></div><div class="card-body">' +
       '<div id="gw-key-new"></div>' +
       dataTable(
@@ -531,6 +557,32 @@ export function registerGatewayViews(ctx) {
       } catch (e) {
         toast(e.message, "err");
       }
+    };
+    const llmCreate = $("#gw-llm-create");
+    if (llmCreate) llmCreate.onclick = async () => {
+      const model = $("#gw-llm-model").value;
+      if (!model) return toast("请选择模型或组合", "err");
+      llmCreate.disabled = true;
+      try {
+        const rr = await api("/business/gateway/llm-profile", {
+          method: "POST",
+          body: {
+            model,
+            name: $("#gw-llm-name").value.trim(),
+            baseUrl: location.origin + "/api/v1",
+            activate: $("#gw-llm-activate").checked,
+          },
+        });
+        const d = rr.data || {};
+        toast("已创建 LLM 配置：" + (d.profileName || model));
+        const out = $("#gw-llm-out");
+        if (out) {
+          out.innerHTML = '<div class="banner banner-ok" style="margin-top:8px">已创建 LLM 配置 <b>' + esc(d.profileName || "") + "</b>（模型 <span class=\"mono\">" + esc(d.model || model) + '</span>，Base URL <span class="mono">' + esc(d.baseUrl || "") + '</span>，Key 指纹 <span class="mono">' + esc(d.keyHint || "") + '</span>' + (d.isDefault ? "，已设为激活配置" : "") + '）。<a href="#/llm">去 LLM 页面查看</a>；新建任务时在「LLM 配置链」中搜索选择。</div>';
+        }
+      } catch (e) {
+        toast(e.message, "err");
+      }
+      llmCreate.disabled = false;
     };
     $("#gw-key-add").onclick = async () => {
       const name = prompt("密钥名称（如 claude-code / codex）", "默认密钥");

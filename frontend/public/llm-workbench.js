@@ -510,7 +510,7 @@ export function registerLlmViews(ctx) {
       el.innerHTML =
         '<div class="card"><div class="card-head"><div><b>LLM</b>' +
         '<p class="hu-hint" style="margin:2px 0 0">格式 / 模型 / 限流等运行参数由全部 Agent 共享；点击卡片编辑，星标为当前激活配置。</p></div>' +
-        '<span class="ops"><button class="btn btn-sm" id="lp-pool">轮询配置' + (d.strategy ? " · " + esc(d.strategy) : "") + "</button>" +
+        '<span class="ops"><button class="btn btn-sm" id="lp-gw">模型网关</button><button class="btn btn-sm" id="lp-pool">轮询配置' + (d.strategy ? " · " + esc(d.strategy) : "") + "</button>" +
         '<button class="btn btn-sm btn-primary" id="lp-add">＋ 新建</button></span></div>' +
         '<div class="card-body">' +
         '<div class="hu-chips" style="margin-bottom:12px">' +
@@ -519,7 +519,7 @@ export function registerLlmViews(ctx) {
          '<button class="hu-chip' + (tab === "records" ? " active" : "") + '" data-tab="records">调用记录与成本</button>'].join("") +
         "</div>" +
         (tab === "profiles"
-          ? '<div class="hu-grid">' + cards + (plist.length === 0 ? '<p class="hu-hint">暂无配置，点击「＋ 新建」开始（三步向导）。</p>' : "") + "</div>"
+          ? '<div class="hu-grid">' + cards + (plist.length === 0 ? '<p class="hu-hint">暂无配置，点击「＋ 新建」开始（三步向导），或点右上角「模型网关」在「设置与接入」里一键生成指向免费模型 / 组合的配置。</p>' : "") + "</div>"
           : tab === "pool"
             ? dataTable(["ID", "名称", "模型", "未配置", "优先级", "配额（用/限）", "冷却", "可用"], d.profiles || [], (p) =>
               "<tr><td>" + p.profileId + "</td><td><b>" + esc(p.profileName) + "</b></td><td class='mono'>" + esc(p.model) + "</td><td>" + (p.mock ? "是（无 Base URL）" : "否") + "</td><td>" + p.priority + "</td><td>" + p.quotaUsed + " / " + (p.quotaLimit || "∞") + "</td><td>" + (p.cooling ? "是" : "否") + "</td><td>" + badge(p.available ? "可用" : "不可用", p.available ? "st-completed" : "st-failed") + "</td></tr>")
@@ -530,6 +530,11 @@ export function registerLlmViews(ctx) {
 
       // 事件
       $("#lp-add").onclick = () => openEditor(null, rerender);
+      const gwBtn = $("#lp-gw");
+      if (gwBtn) gwBtn.onclick = () => {
+        state.gwUi = Object.assign({ tab: "access", cat: "all", q: "", days: 7, metric: "tokens", status: "", model: "", rq: "" }, state.gwUi || {}, { tab: "access" });
+        location.hash = "#/gateway";
+      };
       $("#lp-pool").onclick = () => { tab = "pool"; render({ d, plist, memberMap }); };
       el.querySelectorAll("[data-tab]").forEach((b) => b.onclick = async () => {
         tab = b.dataset.tab;

@@ -798,7 +798,79 @@ async fn gateway_end_to_end() {
         "combo failover attempts should be recorded"
     );
 
-    // ---------- 13) 接入配方 / 组合删除 / 密钥更新 ----------
+    // ---------- 13) 一键生成任务用 LLM 配置 ----------
+    let (s, v) = call(
+        &app,
+        Method::POST,
+        "/business/gateway/llm-profile",
+        Some(&admin),
+        Some(json!({
+            "model": "combo:c1",
+            "name": "网关任务配置",
+            "baseUrl": mock_base,
+            "activate": true
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let pid = v["data"]["profileId"].as_i64().unwrap_or(0);
+    assert!(pid > 0, "{v}");
+    assert_eq!(v["data"]["model"], "combo:c1");
+    assert!(
+        v["data"]["keyHint"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("rk-")
+    );
+    let (_, v) = call(
+        &app,
+        Method::GET,
+        "/business/llm/profile/list",
+        Some(&admin),
+        None,
+    )
+    .await;
+    let list = v["data"].as_array().cloned().unwrap_or_default();
+    let prof = list
+        .iter()
+        .find(|p| p["profileId"].as_i64() == Some(pid))
+        .expect("profile should be listed");
+    assert_eq!(prof["model"], "combo:c1");
+    assert_eq!(prof["format"], "openai");
+    assert_eq!(prof["baseUrl"], mock_base);
+    assert_eq!(prof["isDefault"], true);
+    let masked = prof["apiKey"].as_str().unwrap_or("");
+    assert!(
+        !masked.starts_with("rk-") || masked.contains('*') || masked.len() < 20,
+        "api key must be masked: {masked}"
+    );
+    let (_, v) = call(
+        &app,
+        Method::GET,
+        "/business/gateway/keys",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert!(
+        v["data"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|k| k["name"] == "网关任务配置" || k["name"] == "LLM 配置 · combo:c1"),
+        "gateway key for profile should exist: {v}"
+    );
+    let (_, v) = call(
+        &app,
+        Method::POST,
+        "/business/gateway/llm-profile",
+        Some(&admin),
+        Some(json!({"model": "combo:not-exist", "baseUrl": mock_base})),
+    )
+    .await;
+    assert_eq!(v["code"], 400, "{v}");
+
+    // ---------- 14) 接入配方 / 组合删除 / 密钥更新 ----------
     let (_, v) = call(
         &app,
         Method::GET,
