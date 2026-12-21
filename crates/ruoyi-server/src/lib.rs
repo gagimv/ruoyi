@@ -69,6 +69,18 @@ pub fn build_router(state: AppState) -> Router {
             post(routes::gateway::v1_count_tokens),
         )
         .route("/v1/responses", post(routes::gateway::v1_responses))
+        // 兼容直连后端时以 /api/v1 作为 Base URL 的配置（反向代理/Worker 会先剥离 /api）
+        .route("/api/v1/models", get(routes::gateway::v1_models))
+        .route(
+            "/api/v1/chat/completions",
+            post(routes::gateway::v1_chat_completions),
+        )
+        .route("/api/v1/messages", post(routes::gateway::v1_messages))
+        .route(
+            "/api/v1/messages/count_tokens",
+            post(routes::gateway::v1_count_tokens),
+        )
+        .route("/api/v1/responses", post(routes::gateway::v1_responses))
         .route("/health", get(health))
         .route("/readyz", get(routes::advanced::readyz))
         .route("/metrics", get(routes::advanced::metrics))

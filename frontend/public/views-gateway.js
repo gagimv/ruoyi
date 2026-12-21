@@ -520,7 +520,7 @@ export function registerGatewayViews(ctx) {
           '<label style="display:inline-flex;gap:8px;align-items:center"><input type="checkbox" id="gw-llm-activate"' + (hasProfiles ? "" : " checked") + "/> 创建后设为激活配置（现有任务下一轮生效）</label>" +
           '<div class="ops" style="margin-top:8px"><button class="btn btn-sm btn-primary" id="gw-llm-create">一键创建 LLM 配置</button><span class="sub">自动生成一把网关密钥并加密写入配置（Base URL = 当前站点 /api/v1）</span></div>' +
           '<div id="gw-llm-out"></div>'
-        : '<div class="banner banner-warn">暂无就绪模型：请先在「渠道」页启用/配置渠道，或点「刷新免费车道模型」。</div>') +
+        : '<div class="banner banner-warn">暂无就绪模型：请先在「渠道」页启用/配置渠道，或刷新免费车道模型。 <button class="btn btn-sm" id="gw-llm-refresh" style="margin-left:8px">刷新免费车道模型</button></div>') +
       "</div></div>" +
       '<div class="card" style="margin-top:10px"><div class="card-head"><b>网关密钥（' + keys.length + '）</b><span class="hint">调用方通过 Authorization: Bearer &lt;key&gt; 或 x-api-key 访问 /api/v1/*</span><button class="btn btn-sm btn-primary" id="gw-key-add">＋ 新建密钥</button></div><div class="card-body">' +
       '<div id="gw-key-new"></div>' +
@@ -556,6 +556,19 @@ export function registerGatewayViews(ctx) {
         toast("网关开关已保存");
       } catch (e) {
         toast(e.message, "err");
+      }
+    };
+    const llmRefresh = $("#gw-llm-refresh");
+    if (llmRefresh) llmRefresh.onclick = async () => {
+      llmRefresh.disabled = true;
+      try {
+        const rr = await api("/business/gateway/free/refresh", { method: "POST", body: {} });
+        const res = (rr.data && rr.data.results) || [];
+        toast(res.map((x) => (x.id + (x.ok ? " ✓ " + x.count + " 个模型" : " ✗ " + (x.error || "失败")))).join("；"));
+        renderAccess(el);
+      } catch (e) {
+        toast(e.message, "err");
+        llmRefresh.disabled = false;
       }
     };
     const llmCreate = $("#gw-llm-create");

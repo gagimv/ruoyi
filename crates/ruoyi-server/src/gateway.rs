@@ -40,7 +40,7 @@ pub fn free_lane_defs() -> Vec<Value> {
             "auth": { "kind": "none" },
             "notes": "Kilo AI 公共免费网关，无需账号或 Key；上游声明 prompt 可能被记录用于改进服务，请勿发送敏感内容",
             "website": "https://kilo.ai/",
-            "models": []
+            "models": [{ "id": "kilo-auto/free" }]
         }),
         json!({
             "id": "opencode_free",
