@@ -1,14 +1,41 @@
 // 引擎/流量/审批/凭据/模板/技能视图 — 从 app.js 拆分出的独立 ES Module（共享依赖通过 ctx 注入）。
 export function registerTrafficViews(ctx) {
   const { formatMessage, tf, shouldSubmitOnKey, $$, $, CHANNEL_LABEL, CHAT_SEND_MODE_OPTIONS, LOCALES, NAV, SEV_LABEL, STATUS_LABEL, api, apiMultipart, apiStream, applyTheme, badge, bindExchangeActions, chatSendModeHint, classifyArtifact, clearSession, closeModal, coverageGraphSvg, dataTable, downloadWithAuth, enterApp, esc, exchangeHtml, fmtSizeBytes, fmtTime, getChatSendMode, hasPerm, headersTable, loadCaptcha, lookup, mdLite, navigate, normalizeLang, openArtifactDataModal, openArtifactPreviewModal, openChangePasswordModal, openFindingDetail, openMfaModal, openModal, openProfileModal, openRevokeModal, openSearchModal, openTaskBatchCreate, openTaskQuickCreate, openTrafficExchangeModal, openWorkbench, parseHash, prettyBody, progressBar, registerAgentsViews, registerArtifactViewer, registerChatViews, registerFindingsViews, registerInfraViews, registerIntelViews, registerMonitorViews, registerSettingsViews, registerTrafficViews, renderShell, setChatSendMode, sevBadge, showLogin, state, statusBadge, subscribeChatSendMode, t, toast, tr, uiKey, views } = ctx;
-views.engine = async (el) => {
-  const taskId = state.engineTask || "1";
-  const res = await api("/business/task/" + taskId + "/engine");
+views.engine = async (el, params = {}) => {
+  if (params.task) state.engineTask = Number(params.task);
+  const listRes = await api("/business/task/list?pageSize=100").catch(() => ({ rows: [] }));
+  const tasks = listRes.rows || [];
+  if (!tasks.length) {
+    el.innerHTML =
+      '<div class="card"><div class="card-head"><b>自主任务引擎（Planner → Worker → 目标闸门 → 报告）</b></div><div class="card-body">' +
+      '<div class="empty">还没有任务：请先在「任务」页新建任务，再回来启动自主引擎。</div>' +
+      '<div class="ops" style="margin-top:10px"><button class="btn btn-primary" id="e-goto-tasks">前往任务列表</button></div></div></div>';
+    $("#e-goto-tasks").onclick = () => { location.hash = "#/tasks"; };
+    return;
+  }
+  const wanted = state.engineTask && tasks.find((t) => String(t.taskId) === String(state.engineTask));
+  const taskId = String((wanted || tasks[0]).taskId);
+  state.engineTask = taskId;
+  let res;
+  try {
+    res = await api("/business/task/" + taskId + "/engine");
+  } catch (e) {
+    // 选中的任务可能刚被删除：回退到列表首个任务重试一次
+    const first = tasks.find((t) => String(t.taskId) !== taskId);
+    if (!first) {
+      el.innerHTML = '<div class="card"><div class="card-body"><div class="empty">加载引擎状态失败：' + esc(e.message) + '</div><div class="ops" style="margin-top:8px"><button class="btn btn-primary" onclick="location.hash=\'#/tasks\'">前往任务列表</button></div></div></div>';
+      return;
+    }
+    state.engineTask = String(first.taskId);
+    res = await api("/business/task/" + state.engineTask + "/engine");
+  }
   const d = res.data;
   const intents = d.intents || [];
   const acts = d.activities || [];
   el.innerHTML =
-    '<div class="card"><div class="card-head"><b>自主任务引擎（Planner → Worker → 目标闸门 → 报告）</b><div class="filters"><input id="e-task" value="' + esc(taskId) + '" style="width:80px" placeholder="任务 ID"/><button class="btn btn-sm" id="e-load">切换</button></div></div><div class="card-body">' +
+    '<div class="card"><div class="card-head"><b>自主任务引擎（Planner → Worker → 目标闸门 → 报告）</b><div class="filters"><select id="e-task" style="min-width:180px">' +
+    tasks.map((t) => '<option value="' + esc(String(t.taskId)) + '"' + (String(t.taskId) === taskId ? " selected" : "") + ">#" + esc(String(t.taskId)) + " · " + esc(t.taskName || "未命名任务") + "</option>").join("") +
+    '</select><button class="btn btn-sm" id="e-load">切换</button></div></div><div class="card-body">' +
     '<div class="meta-row">' + statusBadge(d.taskStatus) + badge("阶段 " + d.phase, "tier") + (d.running ? badge("运行中", "st-running") : badge("空闲", "badge")) + badge("进度 " + (d.progress || 0) + "%", "tier") + badge("回合 " + (d.round ?? 0), "tier") + (d.stopReason ? badge("终止原因 " + d.stopReason, "tier") : "") + "</div>" +
     '<div class="toolbar"><button class="btn btn-primary" id="e-start">启动引擎</button><button class="btn" id="e-pause">暂停</button><button class="btn" id="e-resume">恢复</button><button class="btn btn-danger" id="e-stop">停止</button><button class="btn" id="e-rerun">重跑未完成意图</button><button class="btn" id="e-refresh">刷新</button></div></div></div>' +
     '<div class="split"><div class="card"><div class="card-head"><b>意图（' + intents.length + '）</b><span class="hint">' + esc(JSON.stringify(d.intentCounts || {})) + '</span></div><div class="card-body">' +
@@ -28,7 +55,12 @@ views.engine = async (el) => {
     }
   };
   $("#e-load").onclick = () => {
-    state.engineTask = $("#e-task").value.trim() || "1";
+    state.engineTask = $("#e-task").value || taskId;
+    navigate("engine");
+  };
+  const eTaskSel = $("#e-task");
+  if (eTaskSel) eTaskSel.onchange = () => {
+    state.engineTask = eTaskSel.value || taskId;
     navigate("engine");
   };
   $("#e-refresh").onclick = () => navigate("engine");
@@ -86,7 +118,7 @@ views.engine = async (el) => {
   });
   if (d.running) {
     setTimeout(() => {
-      if (state.page === "engine" && $("#e-task") && $("#e-task").value.trim() === taskId) views.engine(el).catch(() => {});
+      if (state.page === "engine" && $("#e-task") && $("#e-task").value === taskId) views.engine(el).catch(() => {});
     }, 2500);
   }
 };

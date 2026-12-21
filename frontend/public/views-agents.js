@@ -52,24 +52,29 @@ views.babel = async (el) => {
   const [st, msgs] = await Promise.all([api("/business/babel/stats"), api("/business/babel/messages?limit=30")]);
   const s = st.data || {};
   const bus = s.bus || {};
+  const persisted = s.persisted || {};
   const rows = msgs.rows || [];
+  const sentTotal = Math.max(bus.sent ?? 0, persisted.total ?? 0);
+  const srcTokens = Math.max(bus.agentSourceTokens ?? 0, persisted.agentSourceTokens ?? 0);
+  const encTokens = Math.max(bus.agentEncodedTokens ?? 0, persisted.agentEncodedTokens ?? 0);
+  const saveRatio = srcTokens > 0 ? Math.max(0, 1 - encTokens / srcTokens) : (bus.tokenSavingRatio ?? 0);
   el.innerHTML =
     '<div class="stat-grid">' +
     '<div class="stat"><div class="stat-label">协议</div><div class="stat-num" style="font-size:20px">' + esc(s.contentEncoding || "babeltele/1.0") + '</div><div class="stat-sub">默认档位 ' + esc(s.defaultTier || "BT-L2") + "</div></div>" +
-    '<div class="stat"><div class="stat-label">已发送消息</div><div class="stat-num">' + (bus.sent ?? 0) + '</div><div class="stat-sub">拒收 ' + (bus.rejected ?? 0) + " 条</div></div>" +
-    '<div class="stat"><div class="stat-label">Agent 通道压缩节省率</div><div class="stat-num">' + (((bus.tokenSavingRatio ?? 0) * 100).toFixed(1)) + '%</div><div class="stat-sub">' + (bus.agentSourceTokens ?? 0) + " → " + (bus.agentEncodedTokens ?? 0) + " tokens</div></div>" +
-    '<div class="stat"><div class="stat-label">持久化消息</div><div class="stat-num">' + (s.persisted?.total ?? 0) + '</div><div class="stat-sub">Agent ' + (s.persisted?.agentMessages ?? 0) + " · 报告 " + (s.persisted?.reportMessages ?? 0) + " · 详情 " + (s.persisted?.findingMessages ?? 0) + "</div></div>" +
+    '<div class="stat"><div class="stat-label">已发送消息</div><div class="stat-num">' + sentTotal + '</div><div class="stat-sub">本次进程 ' + (bus.sent ?? 0) + " · 拒收 " + (bus.rejected ?? 0) + " 条</div></div>" +
+    '<div class="stat"><div class="stat-label">Agent 通道压缩节省率</div><div class="stat-num">' + ((saveRatio || 0) * 100).toFixed(1) + '%</div><div class="stat-sub">' + srcTokens + " → " + encTokens + " tokens</div></div>" +
+    '<div class="stat"><div class="stat-label">持久化消息</div><div class="stat-num">' + (persisted.total ?? 0) + '</div><div class="stat-sub">Agent ' + (persisted.agentMessages ?? 0) + " · 报告 " + (persisted.reportMessages ?? 0) + " · 详情 " + (persisted.findingMessages ?? 0) + "</div></div>" +
     "</div>" +
     '<div class="split"><div class="card"><div class="card-head"><b>编译（自然语言 → BabelTele）</b></div><div class="card-body form-col">' +
     '<textarea id="b-text" rows="4">请对 http://10.0.0.1:8080/api/users?userId=7 进行未授权访问测试，目标是读取其他用户的密码，并且不要修改任何业务数据。</textarea>' +
     '<div class="toolbar"><select id="b-tier"><option>BT-L0</option><option>BT-L1</option><option selected>BT-L2</option><option>BT-L3</option></select><button class="btn btn-primary" id="b-compile">编译并审计</button><button class="btn" id="b-decode">回译</button></div>' +
     '<div id="b-result"></div></div></div>' +
-    '<div class="card"><div class="card-head"><b>封缄消息（按通道强制策略）</b></div><div class="card-body form-col">' +
+    '<div class="card"><div class="card-head"><b>封缄消息（按通道强制策略）</b><span class="hint">经 Agent 总线封缄 + 三层审计 + 落库，统计与最近消息实时更新</span></div><div class="card-body form-col">' +
     '<div class="form-grid"><input id="s-from" value="planner" placeholder="from" /><input id="s-to" value="worker" placeholder="to" /></div>' +
     '<select id="s-channel"><option value="agent">agent — 强制 BabelTele 压缩（纯自然语言散文拒收）</option><option value="report">report — 报告撰写（中文自然语言豁免）</option><option value="finding_detail">finding_detail — 漏洞详情（中文自然语言豁免）</option></select>' +
     '<textarea id="s-content" rows="4">请对 http://127.0.0.1:8080/api/orders?orderId=1001 进行越权读取测试，目标是读取其他用户的订单数据，并且不要修改订单。</textarea>' +
     '<div class="toolbar"><button class="btn btn-primary" id="s-seal">封缄并审计</button></div><div id="s-result"></div></div></div></div>' +
-    '<div class="card"><div class="card-head"><b>最近消息（持久化于 PostgreSQL）</b></div><div class="card-body">' +
+    '<div class="card"><div class="card-head"><b>最近消息（持久化于 PostgreSQL）</b><button class="btn btn-sm" id="b-refresh">刷新</button></div><div class="card-body">' +
     dataTable(["ID", "任务", "发送方 → 接收方", "通道", "档位", "内容（解码/原文）", "时间"], rows, (m) =>
       "<tr><td>" + m.messageId + "</td><td>" + m.taskId + '</td><td class="mono">' + esc(m.sender) + " → " + esc(m.receiver) + "</td><td>" + esc(CHANNEL_LABEL[m.channel] || m.channel) + "</td><td>" + badge(m.tier, "tier") + '</td><td class="mono" style="max-width:420px;white-space:pre-wrap">' + esc(String(m.content || "").slice(0, 180)) + '</td><td class="mono">' + esc(m.createTime) + "</td></tr>",
     ) +
@@ -96,13 +101,17 @@ views.babel = async (el) => {
       toast(e.message, "err");
     }
   };
+  const bRefresh = $("#b-refresh");
+  if (bRefresh) bRefresh.onclick = () => views.babel(el);
   $("#s-seal").onclick = async () => {
     try {
       const r = await api("/business/babel/seal", { method: "POST", body: { from: $("#s-from").value, to: $("#s-to").value, channel: $("#s-channel").value, content: $("#s-content").value } });
       const x = r.data;
       $("#s-result").innerHTML =
-        '<div class="meta-row">' + badge("通道 " + x.channel, "tier") + badge("档位 " + x.tier, "tier") + badge(x.naturalLanguage ? "中文自然语言豁免" : "BabelTele 压缩", "tier") + badge("审计 " + (x.audit?.passed ? "通过" : "失败"), x.audit?.passed ? "st-completed" : "st-failed") + "</div>" +
-        '<pre class="code">' + esc(JSON.stringify({ decoded: x.decoded, metadata: x.envelope?.params?.message?.metadata, audit: { tier1: x.audit?.tier1Anchor?.passed, tier2: x.audit?.tier2Structural?.passed, tier3: x.audit?.tier3Guardrail?.passed } }, null, 2)) + "</pre>";
+        '<div class="meta-row">' + badge("消息 #" + (x.messageId ?? "-"), "tier") + badge("通道 " + x.channel, "tier") + badge("档位 " + x.tier, "tier") + badge(x.naturalLanguage ? "中文自然语言豁免" : "BabelTele 压缩", "tier") + badge("审计 " + (x.audit?.passed ? "通过" : "失败"), x.audit?.passed ? "st-completed" : "st-failed") + "</div>" +
+        '<pre class="code">' + esc(JSON.stringify({ decoded: x.decoded, metadata: x.envelope?.params?.message?.metadata, audit: { tier1: x.audit?.tier1Anchor?.passed, tier2: x.audit?.tier2Structural?.passed, tier3: x.audit?.tier3Guardrail?.passed } }, null, 2)) + "</pre>" +
+        '<div class="hint">已封缄并落库到 biz_babel_message（统计与最近消息列表已更新）。</div>';
+      toast("已封缄并落库 #" + (x.messageId ?? ""));
     } catch (e) {
       $("#s-result").innerHTML = '<div class="card error-card"><div class="card-body">' + esc(e.message) + "</div></div>";
     }

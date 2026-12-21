@@ -135,26 +135,31 @@ pub async fn babel_seal(
         .ok_or_else(|| ApiError::bad_request("channel 仅支持 agent/report/finding_detail"))?;
     let default_tier = Tier::parse(&state.config.babeltele_tier).unwrap_or(Tier::L2);
     let tier = parse_tier(&body_str(&body, "tier"), default_tier);
-    let id = format!("seal-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
-    let ch = state.bus.channel();
-    let env = match channel {
-        Channel::Agent => ch.seal_agent(&id, &from, &to, &content, Some(tier)),
-        Channel::Report => ch.seal_report(&id, &from, &to, &content),
-        Channel::FindingDetail => ch.seal_finding_detail(&id, &from, &to, &content),
+    // 走真实 Agent 总线：计入总线统计并持久化到 biz_babel_message（与任务/对话链路一致）
+    let rec = match channel {
+        Channel::Agent => state.bus.send_agent(&from, &to, &content, Some(tier)),
+        Channel::Report => state.bus.send_report(&from, &to, &content),
+        Channel::FindingDetail => state.bus.send_finding_detail(&from, &to, &content),
     }
     .map_err(|e| ApiError::bad_request(format!("BabelTele 封缄失败：{e}")))?;
-    let opened = ch
-        .open(&env)
-        .map_err(|e| ApiError::error(format!("打开信封失败：{e}")))?;
+    let task_id = body["taskId"].as_i64().unwrap_or(0);
+    let msg_id = crate::routes::business::record_babel_message(&state, task_id, &rec)?;
+    let opened = rec.opened.clone();
+    let audit = opened
+        .as_ref()
+        .map(|o| o.audit.clone())
+        .unwrap_or_else(|| AuditGateway::audit(&rec.envelope));
     json_ok(RuoYi::ok_data(json!({
-        "id": id,
-        "channel": opened.channel,
-        "tier": opened.tier,
-        "contentEncoding": env.metadata().content_encoding,
-        "naturalLanguage": opened.natural_language,
-        "decoded": opened.text,
-        "envelope": env.to_value(),
-        "audit": opened.audit
+        "id": rec.id,
+        "messageId": msg_id,
+        "taskId": task_id,
+        "channel": rec.channel,
+        "tier": rec.tier,
+        "contentEncoding": rec.envelope.metadata().content_encoding,
+        "naturalLanguage": opened.as_ref().map(|o| o.natural_language).unwrap_or(false),
+        "decoded": opened.as_ref().map(|o| o.text.clone()).unwrap_or_default(),
+        "envelope": rec.envelope.to_value(),
+        "audit": audit
     })))
 }
 

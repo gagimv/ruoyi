@@ -1607,11 +1607,37 @@ impl Db {
                 _ => {}
             }
         }
+        let tok_rows = self
+            .query_json(
+                "SELECT COALESCE(SUM(CAST(envelope::jsonb #>> '{params,message,metadata,source_tokens}' AS BIGINT)), 0)::BIGINT AS src, \
+                 COALESCE(SUM(CAST(envelope::jsonb #>> '{params,message,metadata,encoded_tokens}' AS BIGINT)), 0)::BIGINT AS enc \
+                 FROM biz_babel_message WHERE channel = 'agent'",
+                &[],
+            )
+            .unwrap_or_default();
+        let src = tok_rows
+            .first()
+            .and_then(|r| r.get("src"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let enc = tok_rows
+            .first()
+            .and_then(|r| r.get("enc"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let ratio = if src > 0 {
+            ((1.0 - enc as f64 / src as f64) * 1000.0).round() / 1000.0
+        } else {
+            0.0
+        };
         Ok(json!({
             "agentMessages": agent,
             "reportMessages": report,
             "findingMessages": finding,
             "total": agent + report + finding,
+            "agentSourceTokens": src,
+            "agentEncodedTokens": enc,
+            "tokenSavingRatio": ratio,
         }))
     }
 

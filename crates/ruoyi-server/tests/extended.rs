@@ -271,6 +271,76 @@ async fn engine_autonomous_run_plan_review_and_controls() {
         );
     }
 
+    // BabelTele：引擎 Planner↔Worker 通信必须真实经 Agent 总线封缄并落库
+    let (_, bmsgs) = call(
+        &app,
+        Method::GET,
+        &format!("/business/babel/messages?taskId={tid}&limit=50"),
+        Some(&token),
+        None,
+    )
+    .await;
+    let b_rows = bmsgs["rows"].as_array().unwrap();
+    assert!(
+        b_rows.iter().any(|m| {
+            m["channel"] == "agent"
+                && m["sender"] == "planner"
+                && m["receiver"].as_str().unwrap_or("").starts_with("worker")
+        }),
+        "engine should seal planner->worker agent messages: {bmsgs}"
+    );
+    assert!(
+        b_rows.iter().any(|m| {
+            m["sender"].as_str().unwrap_or("").starts_with("worker") && m["receiver"] == "planner"
+        }),
+        "engine should seal worker->planner agent messages: {bmsgs}"
+    );
+    let (_, bstats) = call(&app, Method::GET, "/business/babel/stats", Some(&token), None).await;
+    assert!(
+        bstats["data"]["persisted"]["agentMessages"].as_i64().unwrap() >= 3,
+        "persisted agent messages: {bstats}"
+    );
+    assert!(
+        bstats["data"]["persisted"]["agentSourceTokens"].as_i64().unwrap() > 0,
+        "persisted token aggregation: {bstats}"
+    );
+    // BabelTele 封缄接口必须走真实总线并落库（返回 messageId，可在最近消息中查到）
+    let (_, sealed) = call(
+        &app,
+        Method::POST,
+        "/business/babel/seal",
+        Some(&token),
+        Some(json!({
+            "from": "planner",
+            "to": "worker",
+            "channel": "agent",
+            "taskId": tid,
+            "content": "planner 通知 worker：请检查 /api/users?id=2 的越权，目标 http://127.0.0.1:8080/api/users"
+        })),
+    )
+    .await;
+    assert_eq!(sealed["code"], 200, "{sealed}");
+    assert!(sealed["data"]["messageId"].as_i64().unwrap() > 0, "{sealed}");
+    assert_eq!(sealed["data"]["contentEncoding"], "babeltele/1.0");
+    assert_eq!(sealed["data"]["audit"]["passed"], true, "{sealed}");
+    let (_, bmsgs2) = call(
+        &app,
+        Method::GET,
+        &format!("/business/babel/messages?taskId={tid}&limit=50"),
+        Some(&token),
+        None,
+    )
+    .await;
+    let sealed_id = sealed["data"]["messageId"].as_i64().unwrap();
+    assert!(
+        bmsgs2["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["messageId"].as_i64() == Some(sealed_id)),
+        "sealed message should be persisted: {bmsgs2}"
+    );
+
     // 任务详情 / 图谱 / 覆盖 / 前沿 / 活动
     let (_, td) = call(
         &app,

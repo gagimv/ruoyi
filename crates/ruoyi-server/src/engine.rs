@@ -34,6 +34,20 @@ use serde_json::{Value, json};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
+/// Agent 间消息：经 BabelTele 总线封缄/审计并落库（失败时静默跳过，不影响引擎主流程）。
+fn record_agent_babel(
+    state: &AppState,
+    task_id: i64,
+    from: &str,
+    to: &str,
+    text: &str,
+    tier: Tier,
+) {
+    if let Ok(rec) = state.bus.send_agent(from, to, text, Some(tier)) {
+        let _ = record_babel_message(state, task_id, &rec);
+    }
+}
+
 /// 写入一条任务活动流水（供 `/business/activity/list` 与前端进度展示）。
 pub fn record_activity(
     state: &AppState,
@@ -1223,6 +1237,14 @@ async fn execute_intent(
                 &format!("意图 #{} 完成（{}）", intent.intent_id, intent.summary),
                 json!({ "intentId": intent.intent_id, "done": done, "total": total }),
             );
+            record_agent_babel(
+                state,
+                task_id,
+                &worker,
+                "planner",
+                &format!("意图 #{} 已完成：{}", intent.intent_id, intent.summary),
+                tier,
+            );
             false
         }
         Err(e) => {
@@ -1282,6 +1304,18 @@ async fn execute_intent(
                     ),
                     json!({ "intentId": intent.intent_id, "error": e, "fatal": true }),
                 );
+                record_agent_babel(
+                    state,
+                    task_id,
+                    &worker,
+                    "planner",
+                    &format!(
+                        "意图 #{} 执行被阻塞（LLM 通道认证失败）：{}",
+                        intent.intent_id,
+                        e.chars().take(120).collect::<String>()
+                    ),
+                    tier,
+                );
                 return false;
             }
             let mut blocked = intent.clone();
@@ -1304,6 +1338,18 @@ async fn execute_intent(
                 &worker,
                 &format!("意图 #{} 执行失败：{}", intent.intent_id, e),
                 json!({ "intentId": intent.intent_id }),
+            );
+            record_agent_babel(
+                state,
+                task_id,
+                &worker,
+                "planner",
+                &format!(
+                    "意图 #{} 执行失败：{}",
+                    intent.intent_id,
+                    e.chars().take(120).collect::<String>()
+                ),
+                tier,
             );
             false
         }
@@ -1632,6 +1678,14 @@ async fn run_engine(
                     &worker,
                     &format!("认领意图 #{}：{}", intent.intent_id, intent.summary),
                     json!({ "intentId": intent.intent_id, "worker": worker, "round": round, "parallel": worker_conc }),
+                );
+                record_agent_babel(
+                    &state,
+                    task_id,
+                    "planner",
+                    &worker,
+                    &format!("认领并执行意图 #{}：{}", intent.intent_id, intent.summary),
+                    tier,
                 );
                 prepared.push((worker, intent));
             }
