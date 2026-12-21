@@ -333,6 +333,9 @@ async fn pip_install(
     ];
     if cfg!(unix) {
         args.push("--break-system-packages".to_string());
+        // 发行版自带包（如 python3-typing-extensions）没有 pip RECORD，升级时会报
+        // uninstall-no-record-file；忽略已安装状态直接覆盖到 /usr/local 即可。
+        args.push("--ignore-installed".to_string());
     }
     args.extend(packages.iter().cloned());
     run_command(&py, &args, envs, timeout_s, true)
