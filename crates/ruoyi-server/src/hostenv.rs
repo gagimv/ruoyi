@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 pub const CATEGORY_ORDER: &[(&str, &str)] = &[
     ("network", "网络与主机"),
     ("dns", "子域名与 DNS"),
+    ("osint", "OSINT 画像"),
     ("web", "Web 应用"),
     ("cred", "凭据与口令"),
     ("code", "代码与密钥"),
@@ -1150,6 +1151,61 @@ pub const CATALOG: &[ToolDef] = &[
         repo: "tomnomnom/assetfinder",
         purpose: "多源子域名/关联资产发现(源站 IP 线索)",
     },
+    ToolDef {
+        name: "sherlock",
+        bin: "",
+        category: "osint",
+        kind: "pip",
+        apt: "",
+        pip: "sherlock-project",
+        detect: "python:sherlock_project",
+        repo: "",
+        purpose: "跨社交网络用户名检索(514 站点，平台已原生移植 sherlock_search)",
+    },
+    ToolDef {
+        name: "holehe",
+        bin: "",
+        category: "osint",
+        kind: "pip",
+        apt: "",
+        pip: "holehe",
+        detect: "python:holehe",
+        repo: "",
+        purpose: "按邮箱检测注册过的网站/服务(OSINT 画像补充)",
+    },
+    ToolDef {
+        name: "maigret",
+        bin: "",
+        category: "osint",
+        kind: "pip",
+        apt: "",
+        pip: "maigret",
+        detect: "python:maigret",
+        repo: "",
+        purpose: "用户名跨平台检索并提取主页资料(画像补充)",
+    },
+    ToolDef {
+        name: "socialscan",
+        bin: "",
+        category: "osint",
+        kind: "pip",
+        apt: "",
+        pip: "socialscan",
+        detect: "python:socialscan",
+        repo: "",
+        purpose: "邮箱/用户名在社交平台可用性批量检测",
+    },
+    ToolDef {
+        name: "phoneinfoga",
+        bin: "",
+        category: "osint",
+        kind: "github",
+        apt: "",
+        pip: "",
+        detect: "",
+        repo: "sundowndev/phoneinfoga",
+        purpose: "手机号 OSINT(号段归属/公开来源检索)",
+    },
 ];
 
 /// 缺失时的安装提示（人类可读；页面「安装方式 / 提示」列）。
@@ -1505,7 +1561,7 @@ mod tests {
 
     #[test]
     fn catalog_size_and_all_categories() {
-        assert_eq!(CATALOG.len(), 93);
+        assert_eq!(CATALOG.len(), 106);
         let mut seen = std::collections::HashSet::new();
         for t in CATALOG {
             assert!(

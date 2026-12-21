@@ -18,24 +18,36 @@ pub fn seed_all(db: &Db) -> Result<(), StoreError> {
 
 /// 平台化扩展种子：Playbook 任务模板、技能包、漏洞情报样例（均幂等）。
 fn seed_ext(db: &Db) -> Result<(), StoreError> {
-    if db.count("biz_task_template", "", &[])? == 0 {
-        for t in ruoyi_domain::builtin_templates() {
-            db.insert(
-                "biz_task_template",
-                &[
-                    ("template_name", json!(t.template_name)),
-                    ("category", json!(t.category)),
-                    ("description", json!(t.description)),
-                    ("goal_template", json!(t.goal_template)),
-                    ("target_template", json!(t.target_template)),
-                    ("mode", json!(t.mode)),
-                    ("babel_tier", json!(t.babel_tier)),
-                    ("playbook", json!(t.playbook)),
-                    ("builtin", json!(t.builtin)),
-                    ("create_time", json!(now_string())),
-                ],
-            )?;
+    // 内置任务模板按名称幂等补种：已有部署重启后自动补齐新增模板
+    let existing_templates: std::collections::HashSet<String> = db
+        .query_json("SELECT template_name FROM biz_task_template", &[])
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|r| {
+            r.get("template_name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        })
+        .collect();
+    for t in ruoyi_domain::builtin_templates() {
+        if existing_templates.contains(&t.template_name) {
+            continue;
         }
+        db.insert(
+            "biz_task_template",
+            &[
+                ("template_name", json!(t.template_name)),
+                ("category", json!(t.category)),
+                ("description", json!(t.description)),
+                ("goal_template", json!(t.goal_template)),
+                ("target_template", json!(t.target_template)),
+                ("mode", json!(t.mode)),
+                ("babel_tier", json!(t.babel_tier)),
+                ("playbook", json!(t.playbook)),
+                ("builtin", json!(t.builtin)),
+                ("create_time", json!(now_string())),
+            ],
+        )?;
     }
     // 内置技能按名称幂等补种：新增自动补齐；未被用户编辑过的内置技能随版本升级内容（保留用户修改）
     for sk in ruoyi_domain::builtin_skills() {
@@ -2997,6 +3009,72 @@ fn seed_business(db: &Db) -> Result<(), StoreError> {
             &[],
             "你是 ruoyi 若依的宿主环境修复助手（HostFix）：读取宿主环境体检结果，批量安装缺失工具、确认安装结果并解释失败原因；安装前先确认命令来源可信，不执行来源不明的脚本。",
             "宿主环境修复助手：读体检结果，批量安装缺失工具、确认安装结果并解释失败原因。",
+        ),
+        (
+            "osint_profiler",
+            "OSINT 画像与弱口令 OSINT Profiler",
+            "osint_profiler",
+            &[
+                "load_skill",
+                "send_agent_message",
+                "sherlock_search",
+                "osint_profile",
+                "weak_password_generate",
+                "weak_password_test",
+                "web_search",
+                "http_request",
+                "http_probe",
+                "session_login",
+                "browser_render",
+                "insert_assets",
+                "list_assets",
+                "record_fact",
+                "report_finding",
+                "save_evidence",
+                "get_findings",
+                "graph_overview",
+                "kb_search",
+                "kb_get",
+                "kb_mark_used",
+                "search_tools",
+                "add_intent",
+                "add_hint",
+            ],
+            &[
+                "load_skill",
+                "send_agent_message",
+                "sherlock_search",
+                "osint_profile",
+                "weak_password_generate",
+                "weak_password_test",
+                "web_search",
+                "http_request",
+                "http_probe",
+                "session_login",
+                "browser_render",
+                "insert_assets",
+                "list_assets",
+                "record_fact",
+                "report_finding",
+                "save_evidence",
+                "get_findings",
+                "graph_overview",
+                "kb_search",
+                "kb_get",
+                "kb_mark_used",
+                "search_tools",
+                "add_intent",
+                "add_hint",
+            ],
+            &[
+                "osint-profiler",
+                "targeted-weak-password",
+                "osint-recon",
+                "credential-attacks",
+                "browser-automation",
+            ],
+            "你是 ruoyi 若依的 OSINT 画像与弱口令测试专家（OSINT Profiler）。当任务获得邮箱、账号（用户名/昵称）、手机号、姓名/拼音等标识符时：先 load_skill 阅读 osint-profiler 与 targeted-weak-password 手册；调用 osint_profile 派生用户名并检索社交网络（内嵌 Sherlock 513 站点）、抓取公开主页、结合 web_search/extra_evidence 推断用户画像、兴趣、职业、城市、习惯、风险信号与口令线索（结论必须带证据与置信度）；再调用 weak_password_generate 生成定向弱口令候选；仅在任务已批准的授权登录接口上调用 weak_password_test 低速率验证（先少量高置信候选、检测到锁定/验证码立即停止、命中凭据自动加密保存且不返回明文）；命中后用 credential_id 配合 session_login/auth_request 最小化复现，通过 record_fact/save_evidence/report_finding 落库证据并输出中文画像与风险报告。仅采集公开信息，禁止骚扰账号所有者、禁止对未授权系统或第三方社交平台尝试口令。你与其他 Agent 的所有对话必须使用 BabelTele 协议（content_encoding=babeltele/1.0），通过 send_agent_message 发送；漏洞详情与报告保持中文自然语言。",
+            "社交网络 OSINT 画像与定向弱口令测试：邮箱/账号/手机 → Sherlock 513 站点检索 → 画像与习惯推断 → 弱口令生成 → 授权低速率验证。",
         ),
     ];
     for (key, name, role, tools, enabled_tools, enabled_skills, prompt, desc) in agents {

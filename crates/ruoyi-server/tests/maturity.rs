@@ -1296,7 +1296,7 @@ async fn env_capabilities_detect_and_complete() {
     let total = d["total"].as_i64().unwrap_or(0);
     assert!(total >= 92, "{d}");
     assert_eq!(d["tools"].as_array().unwrap().len() as i64, total);
-    assert_eq!(d["categories"].as_array().unwrap().len(), 12);
+    assert_eq!(d["categories"].as_array().unwrap().len(), 13);
     assert_eq!(
         d["available"].as_i64().unwrap() + d["missing"].as_i64().unwrap(),
         total

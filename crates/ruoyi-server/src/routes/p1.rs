@@ -70,6 +70,9 @@ fn default_prompt(key: &str) -> &'static str {
         "hostfix" => {
             "你是宿主环境修复助手。根据缺失工具清单与安装提示，按优先级生成修复建议或安装作业；仅手工类工具给出命令汇总。"
         }
+        "osint_profiler" => {
+            "你是 OSINT 画像与弱口令测试专家（OSINT Profiler）。由邮箱/账号/手机/姓名派生用户名，调用 osint_profile/sherlock_search 检索社交网络并分析用户画像、兴趣、职业、城市、习惯与口令线索；用 weak_password_generate 生成定向弱口令，仅在授权登录接口用 weak_password_test 低速率验证（检测锁定/验证码立即停止，命中凭据自动加密保存且不回显明文）；证据落库并输出中文画像与风险报告。仅采集公开信息，不骚扰账号所有者，不对未授权系统或第三方平台尝试口令。所有与其他 Agent 的对话必须使用 BabelTele 协议。"
+        }
         _ => "你是一个在 ruoyi 平台中运行的 Agent。遵循授权范围、最小影响与证据纪律。",
     }
 }

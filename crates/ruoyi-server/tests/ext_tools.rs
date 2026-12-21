@@ -81,6 +81,35 @@ async fn run_err(ex: &AgentToolExecutor, tool: &str, args: Value) -> String {
     r.stderr
 }
 
+/// 解析 wrap_untrusted 包装输出（`<UNTRUSTED_TOOL_OUTPUT>` 内的 JSON 行）
+fn wrapped_json(stdout: &str) -> Value {
+    for line in stdout.lines() {
+        let t = line.trim();
+        if t.starts_with('{') && t.ends_with('}') {
+            if let Ok(v) = serde_json::from_str::<Value>(t) {
+                return v;
+            }
+        }
+    }
+    json!({})
+}
+
+async fn run_wrapped(ex: &AgentToolExecutor, tool: &str, args: Value) -> (String, Value) {
+    let r = ex.execute("ext-call", tool, &args).await;
+    assert_eq!(
+        r.return_code, 0,
+        "工具 {tool} 执行失败: stdout={} stderr={}",
+        r.stdout, r.stderr
+    );
+    let v = wrapped_json(&r.stdout);
+    assert!(
+        v.as_object().map(|o| !o.is_empty()).unwrap_or(false),
+        "工具 {tool} 包装输出无法解析: {}",
+        r.stdout
+    );
+    (r.stdout, v)
+}
+
 #[tokio::test]
 async fn ext_tools_all_real_implementations() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -107,6 +136,73 @@ async fn ext_tools_all_real_implementations() {
         .route(
             "/echo",
             post(|body: String| async move { Json(json!({"echo": body})) }),
+        )
+        // OSINT 测试：Sherlock mock 站点（claimed / free / message / waf / response_url）
+        .route(
+            "/gh/{user}",
+            get(|| async {
+                (
+                    axum::http::StatusCode::OK,
+                    axum::response::Html(
+                        "<html><head><title>alice_dev</title>\
+                         <meta name=\"description\" content=\"Alice 的摄影与旅行博客，毕业于清华大学，现居北京\">\
+                         </head><body><p>Alice 喜欢摄影、旅行和开源，联系邮箱 alice@example.com，\
+                         手机 13800138000，2015 年加入 GitHub，任职于星河科技。</p></body></html>",
+                    ),
+                )
+            }),
+        )
+        .route(
+            "/free/{user}",
+            get(|| async { (axum::http::StatusCode::NOT_FOUND, "not found") }),
+        )
+        .route(
+            "/msg/{user}",
+            get(|| async {
+                (
+                    axum::http::StatusCode::OK,
+                    "{\"error\":\"User not found\"}",
+                )
+            }),
+        )
+        .route(
+            "/waf/{user}",
+            get(|| async {
+                (
+                    axum::http::StatusCode::FORBIDDEN,
+                    "<html><body><span id=\"challenge-error-text\">challenge</span></body></html>",
+                )
+            }),
+        )
+        .route(
+            "/redir/{user}",
+            get(|| async { (axum::http::StatusCode::OK, "ok") }),
+        )
+        // OSINT 测试：弱口令登录 mock 接口
+        .route(
+            "/login",
+            post(|body: String| async move {
+                if body.contains("password=Alice1990") {
+                    (
+                        axum::http::StatusCode::OK,
+                        Json(json!({"ok": true, "token": "mock-token", "msg": "登录成功"})),
+                    )
+                } else {
+                    (
+                        axum::http::StatusCode::UNAUTHORIZED,
+                        Json(json!({"ok": false, "error": "invalid password"})),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/login-lock",
+            post(|| async {
+                (
+                    axum::http::StatusCode::OK,
+                    Json(json!({"ok": false, "error": "账号已锁定，请稍后再试"})),
+                )
+            }),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1207,6 +1303,316 @@ async fn ext_tools_all_real_implementations() {
             .map(|a| a
                 .iter()
                 .any(|r| r["title"].as_str().unwrap_or("").contains("WAF")))
+            .unwrap_or(false),
+        "{v}"
+    );
+
+    // ---------- Sherlock 移植 + OSINT 画像 + 定向弱口令 ----------
+    for name in [
+        "sherlock_search",
+        "osint_profile",
+        "weak_password_generate",
+        "weak_password_test",
+    ] {
+        assert!(names.contains(name), "缺少 OSINT 工具: {name}");
+    }
+
+    // Sherlock 513 站点清单已内嵌：默认全量检索（仅指定 sites 过滤，1 个站点即可完成真实请求）
+    let v = run(
+        &ex,
+        "sherlock_search",
+        json!({"username": "alice_dev", "sites": ["GitHub"], "timeout_s": 8}),
+    )
+    .await;
+    assert_eq!(v["sites_total"].as_i64().unwrap_or(0), 513, "{v}");
+    assert_eq!(v["sites_selected"].as_i64().unwrap_or(0), 1, "{v}");
+
+    // 本地 mock 站点验证 CLAIMED / AVAILABLE(status_code) / AVAILABLE(message) / WAF / response_url
+    let custom_sites = json!([
+        {"name": "MockGH", "url": format!("{target}/gh/{{}}"), "urlMain": target, "errorType": ["status_code"], "errorCode": [404]},
+        {"name": "MockFree", "url": format!("{target}/free/{{}}"), "urlMain": target, "errorType": ["status_code"], "errorCode": [404]},
+        {"name": "MockMsg", "url": format!("{target}/msg/{{}}"), "urlMain": target, "errorType": ["message"], "errorMsg": ["User not found"]},
+        {"name": "MockWaf", "url": format!("{target}/waf/{{}}"), "urlMain": target, "errorType": ["status_code"], "errorCode": [404], "request_method": "GET"},
+        {"name": "MockRedir", "url": format!("{target}/redir/{{}}"), "urlMain": target, "errorType": ["response_url"]}
+    ]);
+    let v = run(
+        &ex,
+        "sherlock_search",
+        json!({"username": "alice_dev", "custom_sites": custom_sites, "include_all": true, "timeout_s": 8}),
+    )
+    .await;
+    assert_eq!(v["found_count"].as_i64().unwrap_or(0), 2, "{v}");
+    assert_eq!(v["waf_count"].as_i64().unwrap_or(0), 1, "{v}");
+    assert_eq!(v["available_count"].as_i64().unwrap_or(0), 2, "{v}");
+    let found_sites: Vec<String> = v["found"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|f| f["site"].as_str().map(|s| s.to_string()))
+        .collect();
+    assert!(
+        found_sites.iter().any(|s| s == "MockGH") && found_sites.iter().any(|s| s == "MockRedir"),
+        "Sherlock CLAIMED 判定错误: {v}"
+    );
+    assert!(
+        v["waf"]
+            .as_array()
+            .map(|a| a.iter().any(|w| w["site"] == "MockWaf"))
+            .unwrap_or(false),
+        "Sherlock WAF 指纹未命中: {v}"
+    );
+    let all_status: Vec<(String, String)> = v["results"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|r| {
+            (
+                r["site"].as_str().unwrap_or("").to_string(),
+                r["status"].as_str().unwrap_or("").to_string(),
+            )
+        })
+        .collect();
+    assert!(
+        all_status
+            .iter()
+            .any(|(s, st)| s == "MockFree" && st == "AVAILABLE")
+            && all_status
+                .iter()
+                .any(|(s, st)| s == "MockMsg" && st == "AVAILABLE"),
+        "Sherlock AVAILABLE 判定错误: {all_status:?}"
+    );
+
+    // 邮箱/用户名派生查询
+    let v = run(
+        &ex,
+        "sherlock_search",
+        json!({"username": "alice.wang+tag@example.com", "custom_sites": custom_sites, "timeout_s": 8}),
+    )
+    .await;
+    let queries: Vec<String> = v["queries"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|q| q.as_str().map(|s| s.to_string()))
+        .collect();
+    assert!(
+        queries.iter().any(|q| q == "alice.wang") && queries.iter().any(|q| q == "alicewang"),
+        "邮箱派生用户名错误: {queries:?}"
+    );
+
+    // OSINT 画像：社交检索 → 主页抓取 → 画像/习惯/口令线索 → 落库 evidence + 图谱节点
+    let (_raw_profile, profile) = run_wrapped(
+        &ex,
+        "osint_profile",
+        json!({
+            "username": "alice_dev",
+            "email": "alice@example.com",
+            "phone": "13800138000",
+            "name": "Alice 王",
+            "pinyin": "wangali",
+            "birthday": "1990-05-20",
+            "location": "北京",
+            "company": "星河科技",
+            "keywords": ["摄影", "旅行"],
+            "custom_sites": custom_sites,
+            "web_search": false,
+            "timeout_s": 8
+        }),
+    )
+    .await;
+    assert!(
+        profile["account_count"].as_i64().unwrap_or(0) >= 2,
+        "{profile}"
+    );
+    assert!(
+        profile["platforms"]
+            .as_array()
+            .map(|a| a.iter().any(|p| p == "MockGH"))
+            .unwrap_or(false),
+        "未命中 MockGH: {profile}"
+    );
+    assert!(
+        profile["evidenceId"].as_i64().unwrap_or(0) > 0,
+        "画像未落库 evidence: {profile}"
+    );
+    assert!(profile["nodeId"].as_i64().unwrap_or(0) > 0, "{profile}");
+    assert!(
+        profile["profile_snippets"]
+            .as_array()
+            .map(|a| a
+                .iter()
+                .any(|s| s["site"] == "MockGH"
+                    && s["snippet"].as_str().unwrap_or("").contains("摄影")))
+            .unwrap_or(false),
+        "主页简介未提取: {profile}"
+    );
+    assert!(
+        profile["habits"]
+            .as_array()
+            .map(|a| a
+                .iter()
+                .any(|h| h["habit"].as_str().unwrap_or("").contains("兴趣：摄影")))
+            .unwrap_or(false),
+        "习惯画像未提取兴趣: {profile}"
+    );
+    assert!(
+        profile["risk_signals"]
+            .as_array()
+            .map(|a| a.iter().any(|r| r["signal"] == "公开联系方式暴露"))
+            .unwrap_or(false),
+        "风险信号未识别联系方式暴露: {profile}"
+    );
+    assert!(
+        profile["password_clues"]["usernames"]
+            .as_array()
+            .map(|a| !a.is_empty())
+            .unwrap_or(false)
+            && profile["password_clues"]["birth_dates"]
+                .as_array()
+                .map(|a| !a.is_empty())
+                .unwrap_or(false),
+        "口令线索缺失: {profile}"
+    );
+    let ev_id = profile["evidenceId"].as_i64().unwrap();
+    let ev = state
+        .db
+        .query_one(
+            "SELECT kind, title, content FROM biz_evidence WHERE evidence_id = $1",
+            &[json!(ev_id)],
+        )
+        .unwrap()
+        .expect("画像 evidence 不存在");
+    assert_eq!(ev["kind"], "fact", "{ev}");
+    assert!(
+        ev["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("password_clues"),
+        "{ev}"
+    );
+
+    // 定向弱口令生成：画像驱动，包含姓名/拼音/年份/常见弱口令基线
+    let v = run(
+        &ex,
+        "weak_password_generate",
+        json!({"profile": profile, "birthday": "1990-05-20", "include_common": true, "max_candidates": 300}),
+    )
+    .await;
+    let candidates: Vec<String> = v["candidates"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|c| c.as_str().map(|s| s.to_string()))
+        .collect();
+    assert!(candidates.len() >= 50, "候选数量过少: {}", candidates.len());
+    assert!(
+        candidates
+            .iter()
+            .any(|c| c.to_lowercase().contains("alice")),
+        "缺少用户名/姓名派生候选"
+    );
+    assert!(
+        candidates.iter().any(|c| c.contains("1990")),
+        "缺少出生年份派生候选"
+    );
+    assert!(
+        candidates.iter().any(|c| c == "123456"),
+        "缺少常见弱口令基线"
+    );
+
+    // 弱口令授权测试：命中后凭据加密入库、明文不回显、evidence/traffic 落库
+    let (raw_test, hit) = run_wrapped(
+        &ex,
+        "weak_password_test",
+        json!({
+            "login_url": format!("{target}/login"),
+            "username": "alice",
+            "passwords": ["wrongpass1", "Alice1990"],
+            "mode": "form",
+            "delay_ms": 0,
+            "timeout_s": 8
+        }),
+    )
+    .await;
+    assert_eq!(hit["success"], true, "{hit}");
+    assert_eq!(hit["matched_user"], "alice", "{hit}");
+    assert_eq!(hit["matched_index"].as_i64().unwrap_or(-1), 1, "{hit}");
+    assert_eq!(hit["matched_mask"], "Al***90", "{hit}");
+    let cred_id = hit["credential_id"].as_i64().unwrap_or(0);
+    assert!(cred_id > 0, "命中凭据未入库: {hit}");
+    assert!(hit["evidence_id"].as_i64().unwrap_or(0) > 0, "{hit}");
+    assert!(
+        !raw_test.contains("Alice1990"),
+        "弱口令测试输出回显了明文口令: {raw_test}"
+    );
+    let cred = state
+        .db
+        .query_one(
+            "SELECT username, secret, role, status FROM biz_credential WHERE credential_id = $1",
+            &[json!(cred_id)],
+        )
+        .unwrap()
+        .expect("弱口令凭据不存在");
+    assert_eq!(cred["username"], "alice", "{cred}");
+    assert_eq!(cred["role"], "weak-password", "{cred}");
+    let secret = cred["secret"].as_str().unwrap_or("");
+    assert!(
+        !secret.is_empty() && !secret.contains("Alice1990"),
+        "凭据明文未加密: {cred}"
+    );
+    // 命中的加密凭据可直接用于 session_login 复现（login_url 取自凭据记录）
+    let (_raw_sess, sess) =
+        run_wrapped(&ex, "session_login", json!({"credential_id": cred_id})).await;
+    assert!(sess["trafficId"].as_i64().unwrap_or(0) > 0, "{sess}");
+    assert_eq!(sess["success"], true, "{sess}");
+
+    // 锁定保护：检测到锁定/验证码关键词立即停止
+    let (_raw_lock, lock) = run_wrapped(
+        &ex,
+        "weak_password_test",
+        json!({
+            "login_url": format!("{target}/login-lock"),
+            "username": "alice",
+            "passwords": ["p1", "p2", "p3", "p4"],
+            "delay_ms": 0,
+            "timeout_s": 8
+        }),
+    )
+    .await;
+    assert_eq!(lock["success"], false, "{lock}");
+    assert_eq!(lock["attempts_total"].as_i64().unwrap_or(0), 1, "{lock}");
+    assert!(
+        lock["stopped_reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("lockout"),
+        "锁定保护未触发: {lock}"
+    );
+
+    // OSINT 技能与知识库可检索
+    let v = run(&ex, "load_skill", json!({"name": "osint-profiler"})).await;
+    assert!(
+        v["content"].as_str().unwrap_or("").contains("OSINT"),
+        "osint-profiler 技能内容缺失"
+    );
+    let v = run(&ex, "load_skill", json!({"name": "targeted-weak-password"})).await;
+    assert!(
+        v["content"].as_str().unwrap_or("").contains("弱口令"),
+        "targeted-weak-password 技能内容缺失"
+    );
+    let v = run(&ex, "kb_search", json!({"query": "用户画像"})).await;
+    assert!(v["hits"].as_i64().unwrap_or(0) >= 1, "{v}");
+    let v = run(&ex, "kb_search", json!({"query": "Sherlock"})).await;
+    assert!(
+        v["rows"]
+            .as_array()
+            .map(|a| a
+                .iter()
+                .any(|r| r["title"].as_str().unwrap_or("").contains("Sherlock")))
             .unwrap_or(false),
         "{v}"
     );

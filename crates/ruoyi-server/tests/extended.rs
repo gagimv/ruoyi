@@ -1128,10 +1128,7 @@ async fn docx_finding_lifecycle_and_platform_modules() {
         None,
     )
     .await;
-    assert!(
-        presets["data"].as_array().unwrap().len() >= 16,
-        "{presets}"
-    );
+    assert!(presets["data"].as_array().unwrap().len() >= 16, "{presets}");
     let preset_names: Vec<&str> = presets["data"]
         .as_array()
         .unwrap()
@@ -1139,7 +1136,10 @@ async fn docx_finding_lifecycle_and_platform_modules() {
         .filter_map(|p| p["name"].as_str())
         .collect();
     for name in ["Kali MCP 桥接", "Rea 逆向分析", "Ghidra 逆向"] {
-        assert!(preset_names.contains(&name), "缺少 MCP 预设 {name}: {presets}");
+        assert!(
+            preset_names.contains(&name),
+            "缺少 MCP 预设 {name}: {presets}"
+        );
     }
     let (_, mcp_add) = call(
         &app,
@@ -1302,7 +1302,7 @@ async fn docx_finding_lifecycle_and_platform_modules() {
     )
     .await;
     let tpl_rows = tpls["data"].as_array().unwrap();
-    assert_eq!(tpl_rows.len(), 5);
+    assert_eq!(tpl_rows.len(), 6);
     assert!(tpl_rows[0]["playbook"].is_array());
     let (_, ft) = call(
         &app,

@@ -384,6 +384,7 @@ pub fn domain_tool_specs() -> Vec<Value> {
     ];
     specs.extend(agent_tools_ext::extra_tool_specs());
     specs.extend(agent_tools_web::web_tool_specs());
+    specs.extend(agent_tools_osint::osint_tool_specs());
     specs
 }
 
@@ -391,6 +392,8 @@ pub fn domain_tool_specs() -> Vec<Value> {
 mod agent_tools_ext;
 #[path = "agent_tools_ext2.rs"]
 mod agent_tools_ext2;
+#[path = "agent_tools_osint.rs"]
+mod agent_tools_osint;
 #[path = "agent_tools_web.rs"]
 mod agent_tools_web;
 
@@ -1587,6 +1590,10 @@ impl AgentToolExecutor {
             | "waf_detect"
             | "waf_bypass_payload"
             | "payload_library_search" => self.dispatch_web(tool, args).await,
+            "sherlock_search"
+            | "osint_profile"
+            | "weak_password_generate"
+            | "weak_password_test" => self.dispatch_osint(tool, args).await,
             other => self.dispatch_ext(other, args).await,
         }
     }
