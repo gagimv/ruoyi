@@ -28,6 +28,11 @@ import { registerGatewayViews } from "./views-gateway.js";
 import { registerAdminViews } from "./views-admin.js";
 import { CHAT_SEND_MODE_OPTIONS, chatSendModeHint, getChatSendMode, setChatSendMode, shouldSubmitOnKey, subscribeChatSendMode } from "./chat-prefs.js";
 
+// API 基址：默认同源 /api（dev-server 反代到后端）；/runtime-config.js 可注入
+// window.RUOYI_API_BASE（如 https://api.monoi.us.ci）让前端直连独立 API 子域。
+const API_BASE = (window.RUOYI_API_BASE && String(window.RUOYI_API_BASE).trim().replace(/\/+$/, "")) || "/api";
+window.RUOYI_API_BASE = API_BASE;
+
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 // LLM 配置链多选控件（任务向导与任务工作台设置共用）
@@ -201,7 +206,7 @@ async function api(path, { method = "GET", body, raw = false, auth = true } = {}
   if (body !== undefined) headers["Content-Type"] = "application/json";
   let resp;
   try {
-    resp = await fetch("/api" + path, {
+    resp = await fetch(API_BASE + path, {
       method,
       headers,
       body: body !== undefined ? JSON.stringify(body) : undefined,
@@ -235,7 +240,7 @@ async function apiMultipart(path, formData, { method = "POST" } = {}) {
   if (state.token) headers.Authorization = "Bearer " + state.token;
   let resp;
   try {
-    resp = await fetch("/api" + path, { method, headers, body: formData });
+    resp = await fetch(API_BASE + path, { method, headers, body: formData });
   } catch (e) {
     throw new Error("上传失败：" + e.message);
   }
@@ -248,7 +253,7 @@ async function apiStream(path, { method = "POST", body, onEvent, signal } = {}) 
   const headers = {};
   if (state.token) headers.Authorization = "Bearer " + state.token;
   if (body !== undefined) headers["Content-Type"] = "application/json";
-  const resp = await fetch("/api" + path, { method, headers, body: body !== undefined ? JSON.stringify(body) : undefined, signal });
+  const resp = await fetch(API_BASE + path, { method, headers, body: body !== undefined ? JSON.stringify(body) : undefined, signal });
   if (!resp.ok) {
     const txt = await resp.text().catch(() => "");
     throw new Error("HTTP " + resp.status + " " + txt.slice(0, 200));
@@ -356,7 +361,7 @@ function showLogin(msg = "") {
       box.style.display = "block";
       box.innerHTML = '<div class="login-sep">其他登录方式</div>' + html;
       const ob = $("#login-oidc");
-      if (ob) ob.onclick = () => { location.href = "/api/auth/oidc/login"; };
+      if (ob) ob.onclick = () => { location.href = API_BASE + "/auth/oidc/login"; };
       const lb = $("#login-ldap");
       if (lb) lb.onclick = async () => {
         try {
@@ -2586,8 +2591,11 @@ views.workspace = async (el) => {
   $("#ws-term-conn").onclick = () => {
     try { if (termWs) termWs.close(); } catch (e) {}
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const wsBase = API_BASE.startsWith("http")
+      ? API_BASE.replace(/^http/, "ws")
+      : proto + "//" + location.host + API_BASE;
     termOut.textContent = "";
-    termWs = new WebSocket(proto + "//" + location.host + "/api/business/task/" + state.wsTask + "/terminal/ws?token=" + encodeURIComponent(state.token));
+    termWs = new WebSocket(wsBase + "/business/task/" + state.wsTask + "/terminal/ws?token=" + encodeURIComponent(state.token));
     termWs.onopen = () => { termOut.textContent += "[connected]\n"; };
     termWs.onmessage = (e) => { termOut.textContent += e.data; termOut.scrollTop = termOut.scrollHeight; };
     termWs.onclose = () => { termOut.textContent += "\n[closed]\n"; };

@@ -11,6 +11,12 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, "public");
 const PORT = Number(process.env.PORT || process.argv[2] || 8787);
 const BACKEND_ORIGIN = (process.env.BACKEND_ORIGIN || "http://127.0.0.1:8080").replace(/\/+$/, "");
+// 前端 API 基址（可选）：留空时前端走同源 /api（由本服务器反代到 BACKEND_ORIGIN）；
+// 设置为独立 API 域名（如 https://api.monoi.us.ci）时通过 /runtime-config.js 注入前端直连。
+const API_BASE = String(process.env.API_BASE || process.env.RUOYI_API_BASE || "").trim();
+// 静态资源缓存：JS/CSS/图片等允许 Cloudflare 边缘与浏览器缓存 10 分钟；
+// HTML 入口不缓存，保证重新部署后能立即拿到最新资源列表。
+const STATIC_CACHE = "public, max-age=600";
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -83,6 +89,10 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname === "/healthz") {
     return sendJson(res, 200, { status: "ok", role: "dev-server", backendOrigin: BACKEND_ORIGIN });
   }
+  if (url.pathname === "/runtime-config.js") {
+    res.writeHead(200, { "content-type": "text/javascript; charset=utf-8", "cache-control": "no-store" });
+    return res.end("window.RUOYI_API_BASE = " + JSON.stringify(API_BASE) + ";\n");
+  }
   if (url.pathname.startsWith("/api/")) {
     return proxy(req, res);
   }
@@ -91,11 +101,12 @@ const server = http.createServer(async (req, res) => {
   const filePath = path.join(PUBLIC_DIR, path.normalize(rel));
   if (!filePath.startsWith(PUBLIC_DIR) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
     const index = path.join(PUBLIC_DIR, "index.html");
-    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
     return res.end(fs.readFileSync(index));
   }
   const ext = path.extname(filePath).toLowerCase();
-  res.writeHead(200, { "content-type": MIME[ext] || "application/octet-stream", "cache-control": "no-store" });
+  const cacheControl = ext === ".html" ? "no-store" : STATIC_CACHE;
+  res.writeHead(200, { "content-type": MIME[ext] || "application/octet-stream", "cache-control": cacheControl });
   res.end(fs.readFileSync(filePath));
 });
 

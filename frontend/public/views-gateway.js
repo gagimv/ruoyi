@@ -582,7 +582,7 @@ export function registerGatewayViews(ctx) {
           body: {
             model,
             name: $("#gw-llm-name").value.trim(),
-            baseUrl: location.origin + "/api/v1",
+            baseUrl: ((window.RUOYI_API_BASE && window.RUOYI_API_BASE !== "/api") ? window.RUOYI_API_BASE : location.origin + "/api") + "/v1",
             activate: $("#gw-llm-activate").checked,
           },
         });
