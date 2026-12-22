@@ -1256,7 +1256,7 @@ views.tasks = async (el, params = {}) => {
       dataTable(["", "ID", "任务", "目标", "状态", "模式", "漏洞 / 资产", "进度", "Token（用/省）", "更新时间", "操作"], pagedRows, (t) =>
         '<tr><td><input type="checkbox" class="t-check" value="' + t.taskId + '"/></td>' +
         "<td>#" + t.taskId + "</td>" +
-        '<td><b class="link" data-wb="' + t.taskId + '">' + esc(t.taskName) + '</b><div class="sub">' + esc(t.goal || "").slice(0, 72) + '</div><div class="sub">' + (t.category ? badge(t.category, "tier") : "") + (t.pinned ? badge("置顶", "tier") : "") + "</div></td>" +
+        '<td><b class="link" data-wb="' + t.taskId + '">' + esc(t.taskName) + '</b><div class="sub">' + esc(t.goal || "").slice(0, 72) + '</div><div class="sub">' + (t.category ? badge(t.category, "tier") : "") + (t.pinned ? badge("置顶", "tier") : "") + ((t.sourceTaskIds && t.sourceTaskIds.length) ? badge("关联 " + t.sourceTaskIds.map((x) => "#" + x).join(","), "tier") : "") + "</div></td>" +
         '<td class="mono">' + esc(t.target) + "</td>" +
         "<td>" + statusBadge(t.status) + (["failed", "timeout", "stopped"].includes(t.status) && t.stopReason ? '<div class="sub" title="' + esc(t.stopReason) + '">' + esc(t.stopReason).slice(0, 60) + "</div>" : "") + "</td>" +
         "<td>" + esc(t.mode) + "</td>" +
@@ -1500,7 +1500,8 @@ views.workbench = async (el, params = {}) => {
       (e.paused ? badge("已暂停", "tier") : "") +
       (t.stopReason ? badge("停止原因 " + t.stopReason, "tier") : "") +
       (b.tokenBudget > 0 ? badge("预算 " + Math.round((b.ratio || 0) * 100) + "%", (b.exceeded ? "st-failed" : "tier")) : "") +
-      (d.llm && d.llm.bound ? badge("LLM " + d.llm.bound.profileName, "tier") : badge("LLM 按角色路由", "tier"));
+      (d.llm && d.llm.bound ? badge("LLM " + d.llm.bound.profileName, "tier") : badge("LLM 按角色路由", "tier")) +
+      ((d.sourceTasks && d.sourceTasks.length) ? badge("关联任务 " + d.sourceTasks.map((s) => "#" + s.taskId).join(","), "tier") : "");
   };
   const renderAll = () => {
     if (!wb) return;
@@ -1596,6 +1597,9 @@ views.workbench = async (el, params = {}) => {
       '<div class="split"><div class="card"><div class="card-head"><b>活动流水（实时）</b></div><div class="card-body"><div id="wb-activity" class="activity-list">' + activityHtml(d) + "</div></div></div>" +
       '<div class="card"><div class="card-head"><b>任务配置与回执</b></div><div class="card-body"><div class="kv">' +
       "<div><span>目标</span><b>" + esc(t_goal(d)) + "</b></div>" +
+      "<div><span>来源任务（只读继承）</span><b>" + ((d.sourceTasks || []).length
+        ? d.sourceTasks.map((s) => '<button class="btn btn-sm" data-wbsrc="' + s.taskId + '" title="' + esc(s.goal || "") + '">#' + s.taskId + " " + esc(s.taskName || "") + "</button>").join(" ")
+        : "无") + "</b></div>" +
       "<div><span>操作约束</span><b>" + ((d.constraints || []).length ? (d.constraints || []).map((c) => esc(c.content)).join("；") : "无") + "</b></div>" +
       "<div><span>Program Profile</span><b>" + esc(d.programProfile ? JSON.stringify({ allowed: d.programProfile.allowedHosts, denied: d.programProfile.deniedHosts, rps: d.programProfile.rps, dryRun: d.programProfile.dryRun }) : "未配置") + "</b></div>" +
       "<div><span>出口回执</span><b>" + esc(d.egressReceipt ? JSON.stringify(d.egressReceipt.receipt || d.egressReceipt) : "尚未生成（任务首次构建 Agent 时冻结）") + "</b></div>" +
@@ -1633,6 +1637,10 @@ views.workbench = async (el, params = {}) => {
       if (!btn) return;
       const d2 = btn.dataset;
       try {
+        if (d2.wbsrc) {
+          await openWorkbench(Number(d2.wbsrc));
+          return;
+        }
         if (d2.goalEdit) {
           const g = goals.find((x) => String(x.goalId) === d2.goalEdit);
           openModal("编辑目标", '<div class="form-stack"><input id="ge-title" value="' + esc(g.title) + '"/><textarea id="ge-acc" rows="2">' + esc(g.acceptance || "") + '</textarea><button class="btn btn-primary" id="ge-save">保存</button></div>');
@@ -1732,6 +1740,23 @@ views.workbench = async (el, params = {}) => {
         "<tr><td>#" + f.findingId + "</td><td><b>" + esc(f.title) + "</b></td><td>" + sevBadge(f.severity) + "</td><td>" + badge(f.evidenceLevel, "tier") + "</td><td>" + esc(f.status) + "</td><td>" + esc(f.cwe || "-") +
         '</td><td class="ops"><button class="btn btn-sm btn-primary" data-fdetail="' + f.findingId + '">详情</button><button class="btn btn-sm" data-fdeepen="' + f.findingId + '">深化验证</button></td></tr>') +
       "</div></div>" +
+      ((d.inheritedFindings || []).length
+        ? (() => {
+            const groups = {};
+            for (const f of d.inheritedFindings) {
+              const k = String(f.sourceTaskId || "");
+              (groups[k] = groups[k] || []).push(f);
+            }
+            return '<div class="card"><div class="card-head"><b>来自关联任务的历史发现（' + d.inheritedFindings.length + ' 条 · 只读）</b></div><div class="card-body">' +
+              Object.keys(groups).map((k) =>
+                '<div class="sub" style="margin:8px 0 4px">来自任务 #' + esc(k) + ' 的历史发现（' + groups[k].length + ' 条 · 只读）</div>' +
+                dataTable(["ID", "标题", "等级", "证据", "状态", "来源"], groups[k], (f) =>
+                  "<tr><td>#" + f.findingId + "</td><td><b>" + esc(f.title) + "</b></td><td>" + sevBadge(f.severity) + "</td><td>" + badge(f.evidenceLevel, "tier") + "</td><td>" + esc(f.status) +
+                  '</td><td>' + badge("来源 #" + f.sourceTaskId + " · 只读", "tier") + "</td></tr>", "暂无") +
+                "").join("") +
+              "</div></div>";
+          })()
+        : "") +
       '<div class="card"><div class="card-head"><b>证据与附件</b></div><div class="card-body">' +
       dataTable(["ID", "类型", "标题", "SHA256", "时间"], d.evidences || [], (e) => "<tr><td>" + e.evidenceId + "</td><td>" + badge(e.kind, "tier") + "</td><td>" + esc(e.title) + '</td><td class="mono">' + esc((e.sha256 || "").slice(0, 16)) + '</td><td class="mono">' + esc(fmtTime(e.createTime)) + "</td></tr>") +
       "</div></div>";

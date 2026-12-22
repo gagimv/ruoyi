@@ -121,6 +121,101 @@ pub fn ensure_task_visible(
     Ok(())
 }
 
+/// 解析新建任务表单里的「关联任务」（对齐 Pojun `source_task_ids`）：
+/// 最多 8 个，id 必须存在且不重复；支持数组（数字或字符串）与逗号分隔字符串。
+pub(crate) fn parse_source_task_ids(
+    state: &AppState,
+    body: &Value,
+) -> Result<Vec<i64>, ApiError> {
+    let raw = body
+        .get("sourceTaskIds")
+        .or_else(|| body.get("source_task_ids"));
+    let mut ids: Vec<i64> = Vec::new();
+    match raw {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(arr)) => {
+            for v in arr {
+                let id = v
+                    .as_i64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                    .unwrap_or(0);
+                if id <= 0 || ids.contains(&id) {
+                    return Err(ApiError::bad_request("关联任务 id 无效或重复"));
+                }
+                ids.push(id);
+            }
+        }
+        Some(Value::String(s)) => {
+            for part in s.split(',') {
+                let t = part.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                let id = t
+                    .parse::<i64>()
+                    .map_err(|_| ApiError::bad_request("关联任务 id 无效或重复"))?;
+                if id <= 0 || ids.contains(&id) {
+                    return Err(ApiError::bad_request("关联任务 id 无效或重复"));
+                }
+                ids.push(id);
+            }
+        }
+        _ => return Err(ApiError::bad_request("sourceTaskIds 格式错误")),
+    }
+    if ids.len() > crate::context::MAX_SOURCE_TASKS {
+        return Err(ApiError::bad_request(format!(
+            "关联任务最多选择 {} 个",
+            crate::context::MAX_SOURCE_TASKS
+        )));
+    }
+    for id in &ids {
+        let n = state
+            .db
+            .query_i64(
+                "SELECT COUNT(*) FROM biz_task WHERE task_id = ?",
+                &[json!(id)],
+            )
+            .unwrap_or(0);
+        if n == 0 {
+            return Err(ApiError::bad_request(format!("关联任务 #{id} 不存在")));
+        }
+    }
+    Ok(ids)
+}
+
+/// 写入任务→来源任务关系（kind='source'），供新建任务只读继承。
+pub(crate) fn attach_task_sources(
+    state: &AppState,
+    task_id: i64,
+    ids: &[i64],
+) -> Result<(), ApiError> {
+    state
+        .db
+        .execute(
+            "DELETE FROM biz_task_relation WHERE task_id = ? AND kind = 'source'",
+            &[json!(task_id)],
+        )
+        .map_err(db_err)?;
+    for id in ids {
+        if *id == task_id {
+            return Err(ApiError::bad_request("关联任务不能是任务自身"));
+        }
+        state
+            .db
+            .insert(
+                "biz_task_relation",
+                &[
+                    ("task_id", json!(task_id)),
+                    ("related_task_id", json!(id)),
+                    ("kind", json!("source")),
+                    ("create_time", json!(now_string())),
+                ],
+            )
+            .map_err(db_err)?;
+    }
+    Ok(())
+}
+
 pub async fn task_list(
     State(state): State<AppState>,
     Extension(user): Extension<CurrentUser>,
@@ -133,10 +228,44 @@ pub async fn task_list(
         .db
         .list_tasks_scoped(&page, creators.as_deref())
         .map_err(db_err)?;
-    json_ok(RuoYi::table(
-        serde_json::to_value(rows).unwrap_or(json!([])),
-        total,
-    ))
+    let mut vals: Vec<Value> = rows
+        .into_iter()
+        .map(|t| serde_json::to_value(t).unwrap_or(json!({})))
+        .collect();
+    // 批量补齐 sourceTaskIds（一次查询，避免 N+1）
+    let task_ids: Vec<i64> = vals
+        .iter()
+        .filter_map(|v| v["taskId"].as_i64())
+        .collect();
+    let mut rel_map: HashMap<i64, Vec<i64>> = HashMap::new();
+    if !task_ids.is_empty() {
+        let ph = vec!["?"; task_ids.len()].join(",");
+        let params: Vec<Value> = task_ids.iter().map(|id| json!(id)).collect();
+        let rels = state
+            .db
+            .query_json(
+                &format!(
+                    "SELECT task_id AS taskId, related_task_id AS relatedTaskId FROM biz_task_relation WHERE kind IN ('source','related') AND task_id IN ({ph}) ORDER BY relation_id ASC"
+                ),
+                &params,
+            )
+            .unwrap_or_default();
+        for r in rels {
+            let tid = r["taskId"].as_i64().unwrap_or(0);
+            let rid = r["relatedTaskId"].as_i64().unwrap_or(0);
+            if tid > 0 && rid > 0 && rid != tid {
+                let entry = rel_map.entry(tid).or_default();
+                if !entry.contains(&rid) && entry.len() < crate::context::MAX_SOURCE_TASKS {
+                    entry.push(rid);
+                }
+            }
+        }
+    }
+    for v in &mut vals {
+        let id = v["taskId"].as_i64().unwrap_or(0);
+        v["sourceTaskIds"] = json!(rel_map.get(&id).cloned().unwrap_or_default());
+    }
+    json_ok(RuoYi::table(Value::Array(vals), total))
 }
 
 pub async fn task_get(
@@ -160,11 +289,18 @@ pub async fn task_get(
         .map_err(db_err)?
         .into_iter()
         .next();
+    let source_tasks = crate::context::list_source_tasks(&state, task_id);
+    let source_task_ids: Vec<i64> = source_tasks
+        .iter()
+        .filter_map(|s| s["taskId"].as_i64())
+        .collect();
     json_ok(RuoYi::ok_data(json!({
         "task": task,
         "goals": goals,
         "intents": intents,
         "scopes": scopes,
+        "sourceTasks": source_tasks,
+        "sourceTaskIds": source_task_ids,
         "findingStats": stats,
         "latestReport": latest_report.map(|r| json!({"reportId": r.report_id, "title": r.title, "riskLevel": r.risk_level, "findingCount": r.finding_count, "createTime": r.create_time})),
         "latestRun": latest_run.map(|r| json!({"runId": r.run_id, "status": r.status, "turns": r.turns, "slowModelCalls": r.slow_model_calls, "fastSubstitutions": r.fast_substitutions, "savedTokens": r.saved_tokens, "savingRatio": r.saving_ratio, "createTime": r.create_time}))
@@ -325,10 +461,12 @@ pub async fn task_add(
     } else {
         task.babel_tier
     };
+    let source_task_ids = parse_source_task_ids(&state, &body)?;
     let task_id = state
         .db
         .create_task(&task, &user.user_name)
         .map_err(db_err)?;
+    attach_task_sources(&state, task_id, &source_task_ids)?;
     let _ = state.db.execute(
         "UPDATE biz_task SET dept_id = ? WHERE task_id = ?",
         &[json!(user.dept_id), json!(task_id)],
@@ -424,7 +562,10 @@ pub async fn task_add(
             })
             .map_err(db_err)?;
     }
-    json_ok(RuoYi::ok_msg_data("新增成功", json!({ "taskId": task_id })))
+    json_ok(RuoYi::ok_msg_data(
+        "新增成功",
+        json!({ "taskId": task_id, "sourceTaskIds": source_task_ids }),
+    ))
 }
 
 /// POST /business/task/upload?scope=staging&id=<draftId> — 新建任务前暂存附件（可多选）

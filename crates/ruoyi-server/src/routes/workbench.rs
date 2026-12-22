@@ -250,6 +250,27 @@ pub async fn task_workbench(
     let bound_pid = extra["llmProfileId"].as_i64().unwrap_or(0);
     let (_cpid, chain_ids, chain_active) = task_llm_chain(&state, task_id);
     let llm = task_llm_value(&state, task_id, bound_pid, &chain_ids, chain_active);
+    // 关联任务（只读继承）：直接来源任务 + 其确认发现（对齐 Pojun findings-tab inherited 分组）
+    let source_tasks = crate::context::list_source_tasks(&state, task_id);
+    let source_task_ids: Vec<i64> = source_tasks
+        .iter()
+        .filter_map(|s| s["taskId"].as_i64())
+        .collect();
+    let mut inherited_findings: Vec<Value> = Vec::new();
+    for sid in &source_task_ids {
+        let rows = state
+            .db
+            .query_json(
+                "SELECT finding_id AS findingId, task_id AS taskId, asset_id AS assetId, title, severity, status, evidence_level AS evidenceLevel, cvss, cwe, summary, create_time AS createTime FROM biz_finding WHERE task_id = ? ORDER BY finding_id DESC LIMIT 200",
+                &[json!(sid)],
+            )
+            .unwrap_or_default();
+        for mut row in rows {
+            row["sourceTaskId"] = json!(sid);
+            row["inherited"] = json!(true);
+            inherited_findings.push(row);
+        }
+    }
     let mut task_json = serde_json::to_value(&task).unwrap_or(json!({}));
     if let Some(obj) = task_json.as_object_mut() {
         obj.insert("llmProfileId".into(), extra["llmProfileId"].clone());
@@ -263,6 +284,9 @@ pub async fn task_workbench(
     }
     json_ok(RuoYi::ok_data(json!({
         "task": task_json,
+        "sourceTasks": source_tasks,
+        "sourceTaskIds": source_task_ids,
+        "inheritedFindings": inherited_findings,
         "goals": goals,
         "intents": intents,
         "assets": assets,

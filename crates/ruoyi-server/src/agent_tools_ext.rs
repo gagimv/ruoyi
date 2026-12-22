@@ -77,8 +77,8 @@ pub(super) fn extra_tool_specs() -> Vec<Value> {
         ),
         tool(
             "spawn_task",
-            "Create a child task linked to the current task (parent_task_id) with target and goal; returns the new taskId.",
-            json!({"target": {"type": "string"}, "goal": {"type": "string"}, "task_name": {"type": "string"}, "mode": {"type": "string"}, "description": {"type": "string"}}),
+            "Create a child task linked to the current task (parent_task_id) with target and goal; returns the new taskId. Optional source_task_ids (max 8) makes the new task inherit those tasks read-only.",
+            json!({"target": {"type": "string"}, "goal": {"type": "string"}, "task_name": {"type": "string"}, "mode": {"type": "string"}, "description": {"type": "string"}, "source_task_ids": {"type": "array", "items": {"type": "integer"}, "description": "可选：只读继承的来源任务 id 列表(最多 8 个)，新任务可只读引用这些任务已探明的资产/结论作为起点。"}}),
             &["target", "goal"],
         ),
         tool(
@@ -834,6 +834,44 @@ impl AgentToolExecutor {
                 ("create_time", json!(now_string())),
             ],
         );
+        // 关联任务（对齐 Pojun spawn_task source_task_ids）：新任务只读继承直接来源任务
+        let mut source_ids: Vec<i64> = Vec::new();
+        if let Some(arr) = args.get("source_task_ids").and_then(|v| v.as_array()) {
+            for v in arr {
+                let id = v
+                    .as_i64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                    .unwrap_or(0);
+                if id <= 0 || id == new_id || source_ids.contains(&id) {
+                    continue;
+                }
+                if source_ids.len() >= crate::context::MAX_SOURCE_TASKS {
+                    break;
+                }
+                let exists = self
+                    .state
+                    .db
+                    .query_i64(
+                        "SELECT COUNT(*) FROM biz_task WHERE task_id = ?",
+                        &[json!(id)],
+                    )
+                    .unwrap_or(0);
+                if exists > 0 {
+                    source_ids.push(id);
+                }
+            }
+        }
+        for sid in &source_ids {
+            let _ = self.state.db.insert(
+                "biz_task_relation",
+                &[
+                    ("task_id", json!(new_id)),
+                    ("related_task_id", json!(sid)),
+                    ("kind", json!("source")),
+                    ("create_time", json!(now_string())),
+                ],
+            );
+        }
         let goal_id = self
             .state
             .db
@@ -874,6 +912,7 @@ impl AgentToolExecutor {
             "taskName": name,
             "target": target,
             "goalId": goal_id,
+            "sourceTaskIds": source_ids,
         })
         .to_string())
     }

@@ -241,6 +241,12 @@ impl Db {
             ] {
                 self.delete_where(table, "task_id = ?", &[json!(id)])?;
             }
+            // 清理任务关联关系（作为任务自身或作为其他任务的来源任务）
+            self.delete_where(
+                "biz_task_relation",
+                "task_id = ? OR related_task_id = ?",
+                &[json!(id), json!(id)],
+            )?;
         }
         self.delete_ids("biz_task", "task_id", ids)?;
         Ok(())

@@ -1,6 +1,9 @@
 // 新建任务向导（对齐 Pojun TaskTemplateControls + 分步表单）：
 // 第 1 步选模板一键填充描述/目标/分类 → 第 2 步确认目标与 Agent 模式 → 第 3 步核对并创建。
 // @ts-check
+import { createSourceTaskPicker } from "./source-task-picker.js";
+
+const MAX_SOURCE_TASKS = 8;
 
 /**
  * @param {{
@@ -9,6 +12,7 @@
  * }} deps
  */
 export function createTaskWizard({ humanUI, api, apiMultipart, esc, toast, navigate, openWorkbench, llmChain }) {
+  const sourcePicker = createSourceTaskPicker({ esc });
   const UPLOAD_MARKER = "【上传文件（绝对路径）】";
   function fmtBytes(n) {
     if (n >= 1 << 20) return (n / (1 << 20)).toFixed(1) + " MB";
@@ -28,9 +32,12 @@ export function createTaskWizard({ humanUI, api, apiMultipart, esc, toast, navig
   async function openTaskQuickCreate() {
     let templates = [];
     let profiles = [];
+    let tasks = [];
     try { const r = await api("/business/task-template/list"); templates = r.data || []; } catch {}
     // LLM 配置链：创建时即可绑定通道，避免任务创建后因未绑定而卡在通道池路由。
     try { const r = await api("/business/llm/profile/list"); profiles = r.data || []; } catch {}
+    // 关联任务（对齐 Pojun SourceTaskPicker）：可多选已有任务只读继承其黑板/资产/发现
+    try { const r = await api("/business/task/list?pageSize=200"); tasks = r.rows || []; } catch {}
     const f = {
       step: 1,
       templateId: "",
@@ -43,6 +50,7 @@ export function createTaskWizard({ humanUI, api, apiMultipart, esc, toast, navig
       babelTier: "BT-L2",
       llmProfileIds: [],
       activeLlmProfileId: 0,
+      sourceTaskIds: [],
       timeoutMin: "",
       maxRounds: 0,
       tokenBudget: 0,
@@ -102,6 +110,8 @@ export function createTaskWizard({ humanUI, api, apiMultipart, esc, toast, navig
             "</span></div>",
         ) +
         humanUI.field("验收目标", '<textarea class="hu-input" id="w-goal" rows="3" placeholder="要验证什么、交付什么证据">' + esc(f.goal) + "</textarea>", "", true) +
+        humanUI.field("关联任务", '<div id="w-source-tasks"></div>',
+          "最多关联 " + MAX_SOURCE_TASKS + " 个任务。实时只读继承所选任务的持久化黑板、资产范围及相关流量；新任务写入独立黑板。") +
         '<div class="hu-grid-2">' +
         humanUI.field("执行模式", '<select class="hu-input" id="w-mode"><option value="llm" selected>llm（真实 LLM 通道）</option></select>', "需先在「LLM 通道池」配置并激活一个 Base URL 非空的真实通道") +
         humanUI.field("分类", '<input class="hu-input" id="w-category" value="' + esc(f.category) + '"/>') +
@@ -136,6 +146,12 @@ export function createTaskWizard({ humanUI, api, apiMultipart, esc, toast, navig
         '<div class="hu-hint">描述：' + esc(f.description || "(空)") + "</div>" +
         '<div class="hu-hint">验收目标：' + esc(f.goal || "(空)") + "</div>" +
         '<div class="hu-hint">分类：' + esc(f.category) + " · 档位：" + esc(f.babelTier) + "</div>" +
+        '<div class="hu-hint">关联任务：' + esc(f.sourceTaskIds.length
+          ? f.sourceTaskIds.map((id) => {
+              const t = tasks.find((x) => Number(x.taskId) === Number(id));
+              return "#" + id + (t && t.taskName ? " " + t.taskName : "");
+            }).join("、")
+          : "无（不继承其他任务上下文）") + "</div>" +
         '<div class="hu-hint">LLM 配置链：' + esc(f.llmProfileIds.length
           ? f.llmProfileIds.map((id) => (profiles.find((p) => Number(p.profileId) === Number(id)) || {}).profileName || ("#" + id)).join(" → ")
           : "跟随 Agent / 全局激活配置") +
@@ -210,6 +226,7 @@ export function createTaskWizard({ humanUI, api, apiMultipart, esc, toast, navig
         usdBudget: Math.max(0, Number(f.usdBudget) || 0),
         minuteBudget: Math.max(0, Math.floor(Number(f.minuteBudget) || 0)),
         seedFirstIntent: !!f.seedFirstIntent,
+        sourceTaskIds: (f.sourceTaskIds || []).slice(0, MAX_SOURCE_TASKS),
       };
       try {
         let r;
@@ -296,6 +313,18 @@ export function createTaskWizard({ humanUI, api, apiMultipart, esc, toast, navig
     function rebind() {
       setTimeout(() => {
         mountChain();
+        const srcHost = document.getElementById("w-source-tasks");
+        if (srcHost) {
+          sourcePicker.mount(srcHost, {
+            tasks,
+            value: f.sourceTaskIds,
+            max: MAX_SOURCE_TASKS,
+            inputId: "w-source-tasks-input",
+            onChange: (ids) => {
+              f.sourceTaskIds = ids;
+            },
+          });
+        }
         document.querySelectorAll("#hu-sheet-body [data-tpl]").forEach((el) => {
           el.onclick = () => {
             const t = templates.find((x) => String(x.templateId) === el.dataset.tpl);

@@ -157,6 +157,195 @@ fn fit_lines(prefix: &str, priority: Vec<String>, budget: usize) -> String {
     }
 }
 
+/// 新建任务时最多可关联的直接来源任务数（对齐 Pojun `MaxTaskSourceCount`）。
+pub const MAX_SOURCE_TASKS: usize = 8;
+
+/// 直接关联的来源任务（最多 8 个，仅一层，不递归展开）。
+/// 兼容 `kind='source'`（新建任务向导写入）与 `kind='related'`（任务关系接口写入）。
+pub fn list_source_tasks(state: &AppState, task_id: i64) -> Vec<Value> {
+    let rows = state
+        .db
+        .query_json(
+            "SELECT r.related_task_id AS taskId, t.task_name AS taskName, t.target, t.goal, t.description, t.status, t.category, t.progress, t.finding_count AS findingCount, t.asset_count AS assetCount, t.create_time AS createTime \
+             FROM biz_task_relation r JOIN biz_task t ON t.task_id = r.related_task_id \
+             WHERE r.task_id = ? AND r.kind IN ('source','related') ORDER BY r.relation_id ASC",
+            &[json!(task_id)],
+        )
+        .unwrap_or_default();
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for row in rows {
+        let id = row["taskId"].as_i64().unwrap_or(0);
+        if id <= 0 || id == task_id || !seen.insert(id) {
+            continue;
+        }
+        out.push(row);
+        if out.len() >= MAX_SOURCE_TASKS {
+            break;
+        }
+    }
+    out
+}
+
+/// 来源任务的只读继承上下文（对齐 Pojun relatedTaskOverviews / DirectSourceStores）：
+/// 仅读取直接来源任务自身的数据，不展开来源的来源；新任务写入独立图谱。
+fn source_context_lines(state: &AppState, task_id: i64, detailed: bool) -> Vec<String> {
+    let sources = list_source_tasks(state, task_id);
+    if sources.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec![if detailed {
+        "来源任务（只读继承，仅一层，不可写）：".to_string()
+    } else {
+        "来源任务（只读继承）：".to_string()
+    }];
+    for (idx, s) in sources.iter().enumerate() {
+        if !detailed && idx >= 2 {
+            break;
+        }
+        let sid = s["taskId"].as_i64().unwrap_or(0);
+        let name = s["taskName"].as_str().unwrap_or("");
+        let status = s["status"].as_str().unwrap_or("");
+        let target = s["target"].as_str().unwrap_or("");
+        let goal = s["goal"].as_str().unwrap_or("");
+        let asset_total = state
+            .db
+            .query_i64(
+                "SELECT COUNT(*) FROM biz_asset WHERE task_id = ? AND status = 'active'",
+                &[json!(sid)],
+            )
+            .unwrap_or(0);
+        let finding_total = state
+            .db
+            .query_i64(
+                "SELECT COUNT(*) FROM biz_finding WHERE task_id = ? AND status <> 'false_positive'",
+                &[json!(sid)],
+            )
+            .unwrap_or(0);
+        if !detailed {
+            lines.push(format!(
+                "  来源任务 #{} «{}»[{}] 目标：{}；资产 {}；漏洞 {}（只读继承，可用 graph_overview 查看详情）",
+                sid,
+                truncate_bytes(name, 40),
+                status,
+                truncate_bytes(goal, 120),
+                asset_total,
+                finding_total
+            ));
+            continue;
+        }
+        lines.push(format!(
+            "  - 来源任务 #{} «{}»[{}] 范围：{}；目标：{}",
+            sid,
+            truncate_bytes(name, 60),
+            status,
+            truncate_bytes(target, 120),
+            truncate_bytes(goal, 200)
+        ));
+        let desc = s["description"].as_str().unwrap_or("").trim();
+        if !desc.is_empty() {
+            lines.push(format!("    描述：{}", truncate_bytes(desc, 300)));
+        }
+        let goals = state
+            .db
+            .query_json(
+                "SELECT title, goal_met AS goalMet FROM biz_goal WHERE task_id = ? ORDER BY sort ASC, goal_id ASC LIMIT 6",
+                &[json!(sid)],
+            )
+            .unwrap_or_default();
+        if !goals.is_empty() {
+            let gs: Vec<String> = goals
+                .iter()
+                .map(|g| {
+                    format!(
+                        "{}[{}]",
+                        truncate_bytes(g["title"].as_str().unwrap_or(""), 60),
+                        if g["goalMet"].as_bool().unwrap_or(false) {
+                            "已达成"
+                        } else {
+                            "未达成"
+                        }
+                    )
+                })
+                .collect();
+            lines.push(format!("    验收目标：{}", gs.join("；")));
+        }
+        let intents = state
+            .db
+            .query_json(
+                "SELECT summary FROM biz_intent WHERE task_id = ? AND state = 'done' ORDER BY intent_id DESC LIMIT 8",
+                &[json!(sid)],
+            )
+            .unwrap_or_default();
+        if !intents.is_empty() {
+            let xs: Vec<String> = intents
+                .iter()
+                .filter_map(|i| i["summary"].as_str().map(|x| truncate_bytes(x, 80)))
+                .collect();
+            lines.push(format!("    已完成意图：{}", xs.join("；")));
+        }
+        if asset_total > 0 {
+            let assets = state
+                .db
+                .query_json(
+                    "SELECT host, port FROM biz_asset WHERE task_id = ? AND status = 'active' ORDER BY asset_id DESC LIMIT 10",
+                    &[json!(sid)],
+                )
+                .unwrap_or_default();
+            let xs: Vec<String> = assets
+                .iter()
+                .map(|a| {
+                    let h = a["host"].as_str().unwrap_or("");
+                    let p = a["port"].as_i64().unwrap_or(0);
+                    if p > 0 {
+                        format!("{h}:{p}")
+                    } else {
+                        h.to_string()
+                    }
+                })
+                .collect();
+            lines.push(format!("    资产（{}）：{}", asset_total, xs.join(", ")));
+        }
+        if finding_total > 0 {
+            let findings = state
+                .db
+                .query_json(
+                    "SELECT title, severity, evidence_level AS evidenceLevel, status FROM biz_finding WHERE task_id = ? AND status <> 'false_positive' ORDER BY finding_id DESC LIMIT 8",
+                    &[json!(sid)],
+                )
+                .unwrap_or_default();
+            let xs: Vec<String> = findings
+                .iter()
+                .map(|f| {
+                    format!(
+                        "{}[{} {} {}]",
+                        truncate_bytes(f["title"].as_str().unwrap_or(""), 60),
+                        f["severity"].as_str().unwrap_or(""),
+                        f["evidenceLevel"].as_str().unwrap_or(""),
+                        f["status"].as_str().unwrap_or("")
+                    )
+                })
+                .collect();
+            lines.push(format!("    漏洞（{}）：{}", finding_total, xs.join("；")));
+        }
+        let facts = state
+            .db
+            .query_json(
+                "SELECT label FROM biz_graph_node WHERE task_id = ? AND kind = 'fact' ORDER BY node_id DESC LIMIT 8",
+                &[json!(sid)],
+            )
+            .unwrap_or_default();
+        if !facts.is_empty() {
+            let xs: Vec<String> = facts
+                .iter()
+                .filter_map(|f| f["label"].as_str().map(|x| truncate_bytes(x, 80)))
+                .collect();
+            lines.push(format!("    事实：{}", xs.join("；")));
+        }
+    }
+    lines
+}
+
 /// Index 视图（≤ 3000 字节）：目标 + 纪律字段 + 未完成意图 + 关键资产 + 最近结论。
 pub fn build_index(state: &AppState, task_id: i64) -> String {
     let task = state.db.get_task(task_id).ok().flatten();
@@ -221,6 +410,7 @@ pub fn build_index(state: &AppState, task_id: i64) -> String {
             .collect();
         lines.push(format!("漏洞（{}）：{}", findings.len(), list.join("；")));
     }
+    lines.extend(source_context_lines(state, task_id, false));
     let goal_line = task
         .as_ref()
         .map(|t| format!("目标：{}；范围：{}", truncate_bytes(&t.goal, 160), t.target))
@@ -314,6 +504,7 @@ pub fn build_summary(state: &AppState, task_id: i64) -> String {
     if !evidences.is_empty() {
         lines.push(format!("证据（{} 条）", evidences.len()));
     }
+    lines.extend(source_context_lines(state, task_id, true));
     let goal_line = task
         .as_ref()
         .map(|t| format!("目标：{}；范围：{}", t.goal, t.target))

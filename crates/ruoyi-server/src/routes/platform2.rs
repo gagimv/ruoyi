@@ -3158,10 +3158,12 @@ pub async fn task_from_template(
         babel_tier: tpl["bt"].as_str().unwrap_or("BT-L2").to_string(),
         ..Default::default()
     };
+    let source_task_ids = crate::routes::business::parse_source_task_ids(&state, &body)?;
     let task_id = state
         .db
         .create_task(&task, &user.user_name)
         .map_err(db_err)?;
+    crate::routes::business::attach_task_sources(&state, task_id, &source_task_ids)?;
     let _ = state.db.execute(
         "UPDATE biz_task SET dept_id = ? WHERE task_id = ?",
         &[json!(dept_id), json!(task_id)],
@@ -3243,7 +3245,7 @@ pub async fn task_from_template(
     );
     json_ok(RuoYi::ok_msg_data(
         "任务已创建（已预置 Playbook 阶段意图）",
-        json!({ "taskId": task_id, "intents": playbook.len() }),
+        json!({ "taskId": task_id, "intents": playbook.len(), "sourceTaskIds": source_task_ids }),
     ))
 }
 

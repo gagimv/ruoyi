@@ -168,5 +168,12 @@ a { color: inherit; }
 .llm-icon-btn:disabled { opacity: 0.35; cursor: not-allowed; }
 .llm-chain-hint { margin: 0; font-size: 12px; color: var(--muted); }
 
+/* ---------- 关联任务（来源任务）多选组件（对齐 Pojun SourceTaskPicker） ---------- */
+.src-opt-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; }
+.src-opt-main { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 500; }
+.src-opt-goal { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.src-opt:disabled { opacity: 0.45; cursor: not-allowed; }
+.src-picker .llm-chain-menu { max-height: 260px; }
+
 /* 紧凑模式下隐藏品牌副标题 */
 .layout.collapsed .brand-text { display: none; }
