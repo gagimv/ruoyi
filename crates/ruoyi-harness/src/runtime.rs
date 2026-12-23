@@ -758,9 +758,28 @@ fn maybe_inject_fingerprint_hint(
     if !opts.engine_hints {
         return;
     }
+    // 仅对「目标侧」工具输出做指纹识别：技能文档/情报检索/写回/图谱/作业控制类输出
+    // 常提到 Redis、MySQL、Shiro 等组件名，命中后会注入虚假的「联网搜洞」提示，干扰 worker。
     if matches!(
         tool,
-        "web_search" | "search_vulns" | "get_poc" | "vision_analyze"
+        "web_search"
+            | "search_vulns"
+            | "get_poc"
+            | "vision_analyze"
+            | "load_skill"
+            | "record_fact"
+            | "report_finding"
+            | "save_evidence"
+            | "insert_assets"
+            | "graph_overview"
+            | "list_assets"
+            | "traffic_search"
+            | "diff_responses"
+            | "job_status"
+            | "job_output"
+            | "oast_new"
+            | "oast_poll"
+            | "send_agent_message"
     ) {
         return;
     }
@@ -934,6 +953,32 @@ mod tests {
     use super::*;
     use crate::executor::MockBashExecutor;
     use crate::provider::MockProvider;
+
+    #[test]
+    fn fingerprint_hint_ignores_skill_and_writeback_tools() {
+        let dir =
+            std::env::temp_dir().join(format!("ruoyi-harness-{}", uuid::Uuid::new_v4().simple()));
+        let path = dir.join("transcript.json");
+        let mut tr = Transcript::create(&path, "/tmp", "fp test", "L2").unwrap();
+        let opts = RunOptions::new(1, "fp test", &dir);
+        let receipt = Receipt::new(
+            "c1",
+            "load_skill",
+            &serde_json::json!({}),
+            0,
+            "redis mysql shiro log4j",
+            "",
+            1,
+        );
+        let mut seen = HashSet::new();
+        // 技能/写回类工具输出里的组件名不应触发「联网搜洞」提示
+        maybe_inject_fingerprint_hint(&mut tr, "load_skill", &receipt, &mut seen, 1, &opts);
+        assert!(seen.is_empty());
+        // 目标侧工具（bash）输出命中指纹时才注入
+        maybe_inject_fingerprint_hint(&mut tr, "bash", &receipt, &mut seen, 2, &opts);
+        assert!(seen.contains("Redis"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[tokio::test]
     async fn harness_demo_runs_gdr_ccs_and_saves_tokens() {
