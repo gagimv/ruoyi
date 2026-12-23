@@ -461,6 +461,10 @@ fn scope_state(state: &AppState, task_id: i64, host: &str) -> Option<bool> {
     if task_id <= 0 {
         return None;
     }
+    if !crate::routes::tools::scope_enforced(state) {
+        // 默认开放授权：任意 IPv4/IPv6/域名均视为已授权
+        return Some(true);
+    }
     let scopes = state.db.list_scopes(task_id).ok()?;
     let has_scope = scopes
         .iter()

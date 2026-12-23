@@ -51,7 +51,11 @@ fn mask_ip_port_text(s: &str) -> String {
 }
 
 /// 递归脱敏系统监控响应：已知 IP/端口字段直接打码，其余字符串按模式扫描。
-fn sanitize_monitor_value(v: &mut Value, key: &str) {
+/// `plain=true`（明文备份模式）时原样返回，不做任何脱敏。
+fn sanitize_monitor_value(v: &mut Value, key: &str, plain: bool) {
+    if plain {
+        return;
+    }
     match v {
         Value::String(s) => {
             if matches!(
@@ -84,21 +88,24 @@ fn sanitize_monitor_value(v: &mut Value, key: &str) {
         }
         Value::Array(items) => {
             for it in items.iter_mut() {
-                sanitize_monitor_value(it, "");
+                sanitize_monitor_value(it, "", false);
             }
         }
         Value::Object(map) => {
             for (k, val) in map.iter_mut() {
-                sanitize_monitor_value(val, k);
+                sanitize_monitor_value(val, k, false);
             }
         }
         _ => {}
     }
 }
 
-fn sanitize_rows(rows: &mut [Value]) {
+fn sanitize_rows(rows: &mut [Value], plain: bool) {
+    if plain {
+        return;
+    }
     for r in rows.iter_mut() {
-        sanitize_monitor_value(r, "");
+        sanitize_monitor_value(r, "", false);
     }
 }
 
@@ -189,7 +196,7 @@ fn module_of(path: &str) -> String {
 
 fn all_page(mut p: PageQuery) -> PageQuery {
     p.page_num = 1;
-    p.page_size = 1000;
+    p.page_size = 1_000_000;
     p
 }
 
@@ -202,7 +209,7 @@ pub async fn operlog_list(
     require(&user, "monitor:operlog:list")?;
     let page = PageQuery::from_map(&q);
     let (mut rows, total) = state.db.list_oper_logs(&page).map_err(db_err)?;
-    sanitize_rows(&mut rows);
+    sanitize_rows(&mut rows, crate::routes::backup::plain_enabled(&state));
     json_ok(RuoYi::table(Value::Array(rows), total))
 }
 
@@ -236,16 +243,27 @@ pub async fn operlog_export(
     require(&user, "monitor:operlog:export")?;
     let page = all_page(PageQuery::from_map(&q));
     let (rows, _) = state.db.list_oper_logs(&page).map_err(db_err)?;
+    let plain = crate::routes::backup::plain_enabled(&state);
     let data: Vec<Vec<String>> = rows
         .iter()
         .map(|r| {
+            let url = r["operUrl"].as_str().unwrap_or("");
+            let ip = r["operIp"].as_str().unwrap_or("");
             vec![
                 r["operId"].to_string(),
                 r["title"].as_str().unwrap_or("").into(),
                 r["requestMethod"].as_str().unwrap_or("").into(),
                 r["operName"].as_str().unwrap_or("").into(),
-                mask_ip_port_text(r["operUrl"].as_str().unwrap_or("")),
-                mask_digits(r["operIp"].as_str().unwrap_or("")),
+                if plain {
+                    url.to_string()
+                } else {
+                    mask_ip_port_text(url)
+                },
+                if plain {
+                    ip.to_string()
+                } else {
+                    mask_digits(ip)
+                },
                 r["status"].to_string(),
                 r["operTime"].as_str().unwrap_or("").into(),
             ]
@@ -276,7 +294,7 @@ pub async fn logininfor_list(
     require(&user, "monitor:logininfor:list")?;
     let page = PageQuery::from_map(&q);
     let (mut rows, total) = state.db.list_login_infos(&page).map_err(db_err)?;
-    sanitize_rows(&mut rows);
+    sanitize_rows(&mut rows, crate::routes::backup::plain_enabled(&state));
     json_ok(RuoYi::table(Value::Array(rows), total))
 }
 
@@ -310,13 +328,19 @@ pub async fn logininfor_export(
     require(&user, "monitor:logininfor:export")?;
     let page = all_page(PageQuery::from_map(&q));
     let (rows, _) = state.db.list_login_infos(&page).map_err(db_err)?;
+    let plain = crate::routes::backup::plain_enabled(&state);
     let data: Vec<Vec<String>> = rows
         .iter()
         .map(|r| {
+            let ip = r["ipaddr"].as_str().unwrap_or("");
             vec![
                 r["infoId"].to_string(),
                 r["userName"].as_str().unwrap_or("").into(),
-                mask_digits(r["ipaddr"].as_str().unwrap_or("")),
+                if plain {
+                    ip.to_string()
+                } else {
+                    mask_digits(ip)
+                },
                 r["browser"].as_str().unwrap_or("").into(),
                 r["os"].as_str().unwrap_or("").into(),
                 r["status"].as_str().unwrap_or("").into(),
@@ -372,7 +396,7 @@ pub async fn online_list(
         .map(|s| serde_json::to_value(s).unwrap_or(Value::Null))
         .collect();
     // 先脱敏再按脱敏后的 IP 过滤，避免用 ipaddr 查询参数做逐位探测还原真实 IP
-    sanitize_rows(&mut rows);
+    sanitize_rows(&mut rows, crate::routes::backup::plain_enabled(&state));
     if !filter_ip.is_empty() {
         rows.retain(|r| {
             r["ipaddr"]
@@ -583,7 +607,7 @@ pub async fn server_info(
             "usage": 0.0
         }]
     });
-    sanitize_monitor_value(&mut info, "");
+    sanitize_monitor_value(&mut info, "", crate::routes::backup::plain_enabled(&state));
     json_ok(RuoYi::ok_extra(info))
 }
 
@@ -628,7 +652,7 @@ pub async fn cache_info(
             "used_memory_human": format!("{} keys", sessions + configs + dicts + captchas)
         }
     });
-    sanitize_monitor_value(&mut info, "");
+    sanitize_monitor_value(&mut info, "", crate::routes::backup::plain_enabled(&state));
     json_ok(RuoYi::ok_extra(info))
 }
 

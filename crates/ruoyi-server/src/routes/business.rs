@@ -56,7 +56,7 @@ fn page_of(q: &HashMap<String, String>) -> PageQuery {
 
 fn all_page(mut p: PageQuery) -> PageQuery {
     p.page_num = 1;
-    p.page_size = 1000;
+    p.page_size = 1_000_000;
     p
 }
 
@@ -1120,7 +1120,8 @@ fn classify_asset(
     }
     let scopes = state.db.list_scopes(task_id).map_err(db_err)?;
     let has_scope = scopes.iter().any(|s| is_authorized(&s.state, &s.source));
-    if has_scope && !scope_allows_host(&scopes, host) {
+    if crate::routes::tools::scope_enforced(state) && has_scope && !scope_allows_host(&scopes, host)
+    {
         return Ok((false, true, None));
     }
     Ok((true, false, None))
@@ -1777,7 +1778,9 @@ pub async fn scope_check(
     let task_id = body_i64(&body, "taskId");
     let host = body_str(&body, "host");
     let scopes = state.db.list_scopes(task_id).map_err(db_err)?;
-    let allowed = scope_allows_host(&scopes, &host);
+    // 默认开放授权：任意 IPv4/IPv6/域名都视为已授权；仅 biz.scope.enforce=true 时按 scope 判定
+    let allowed =
+        !crate::routes::tools::scope_enforced(&state) || scope_allows_host(&scopes, &host);
     json_ok(RuoYi::ok_data(
         json!({ "taskId": task_id, "host": host, "allowed": allowed }),
     ))

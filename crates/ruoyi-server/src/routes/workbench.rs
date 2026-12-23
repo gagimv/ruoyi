@@ -2346,7 +2346,7 @@ pub async fn traffic_export(
     let rows = state
         .db
         .query_json(
-            &format!("SELECT traffic_id AS trafficId, task_id AS taskId, session, method, url, host, path, status_code AS statusCode, req_headers AS reqHeaders, req_body AS reqBody, resp_headers AS respHeaders, resp_body AS respBody, resp_sha256 AS respSha256, elapsed_ms AS elapsedMs, source, evidence_role AS evidenceRole, create_time AS createTime FROM biz_traffic WHERE {where_sql} ORDER BY traffic_id DESC LIMIT 5000"),
+            &format!("SELECT traffic_id AS trafficId, task_id AS taskId, session, method, url, host, path, status_code AS statusCode, req_headers AS reqHeaders, req_body AS reqBody, resp_headers AS respHeaders, resp_body AS respBody, resp_sha256 AS respSha256, elapsed_ms AS elapsedMs, source, evidence_role AS evidenceRole, create_time AS createTime FROM biz_traffic WHERE {where_sql} ORDER BY traffic_id DESC LIMIT 1000000"),
             &params,
         )
         .map_err(db_err)?;
@@ -2485,7 +2485,15 @@ const EDITABLE_KEYS: &[(&str, &str)] = &[
     ("biz.llm.vision.profile_id", "视觉模型 LLM 通道 ID"),
     (
         "biz.scope.auto_approve",
-        "范围自动审批策略（all/covered/off）",
+        "范围自动审批策略（all/covered/off，默认 all）",
+    ),
+    (
+        "biz.scope.enforce",
+        "范围强制开关（true/false，默认 false=开放授权：所有 IPv4/IPv6/域名默认已授权）",
+    ),
+    (
+        "biz.backup.plaintext",
+        "明文显示/普通导出开关（true/false，默认 true：列表与普通导出不加密不脱敏；false 恢复脱敏。全量备份 /system/backup/export 始终明文全量，不受此开关影响）",
     ),
     ("biz.traffic.retention_days", "流量保留天数（0=关闭）"),
     ("biz.update.proxy", "版本更新专用代理（留空跟随回退链）"),
@@ -2498,7 +2506,10 @@ const EDITABLE_KEYS: &[(&str, &str)] = &[
     ("sys.admin.pathPrefix", "管理面路径前缀（需重启生效）"),
     ("sys.account.captchaEnabled", "登录验证码开关（true/false）"),
     ("biz.honeyguard.enabled", "蜜罐防线开关（true/false）"),
-    ("biz.honeyguard.mode", "蜜罐防线动作（audit/ask/block）"),
+    (
+        "biz.honeyguard.mode",
+        "蜜罐防线动作（audit/ask/block，默认 block）",
+    ),
     (
         "biz.opsec.identity_enabled",
         "OPSEC 扫描器统一 UA 开关（true/false）",
@@ -2548,7 +2559,7 @@ const EDITABLE_KEYS: &[(&str, &str)] = &[
     ),
     (
         "biz.roe.require_scope",
-        "RoE 最小授权（fail-closed）：无已批准范围时拒绝发包（true/false，默认 true）",
+        "RoE 最小授权（fail-closed）：仅在 biz.scope.enforce=true 的严格模式下生效（true/false，默认 true）",
     ),
     (
         "biz.roe.window_start",
@@ -2586,9 +2597,20 @@ pub async fn settings_full(
 ) -> ApiResp {
     require(&user, "business:task:query")?;
     let mut items = Vec::new();
+    let plain_mode = crate::routes::backup::plain_enabled(&state);
     for (key, label) in EDITABLE_KEYS {
-        let raw = state.settings.lock().get(*key).cloned().unwrap_or_default();
-        let val = if crate::secret::is_sensitive_key(key) {
+        let default_val = if *key == "biz.backup.plaintext" {
+            "true"
+        } else {
+            ""
+        };
+        let raw = state
+            .settings
+            .lock()
+            .get(*key)
+            .cloned()
+            .unwrap_or_else(|| default_val.to_string());
+        let val = if crate::secret::is_sensitive_key(key) && !plain_mode {
             crate::secret::mask_secret(&raw)
         } else {
             raw
@@ -2755,6 +2777,8 @@ pub async fn settings_put(
         if matches!(
             key.as_str(),
             "biz.honeyguard.enabled"
+                | "biz.scope.enforce"
+                | "biz.backup.plaintext"
                 | "biz.opsec.identity_enabled"
                 | "biz.opsec.lateral_enabled"
                 | "biz.roe.require_scope"

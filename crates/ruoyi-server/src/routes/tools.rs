@@ -132,8 +132,31 @@ pub(crate) fn program_max_concurrent(state: &AppState, task_id: i64) -> i64 {
     }
 }
 
+/// 范围强制开关。
+///
+/// 默认关闭（开放授权）：用户输入的所有目标——任意 IPv4 / IPv6 主机、域名、URL——都视为
+/// 已授权，不要求任务先登记并批准 scope。需要恢复严格范围校验时，设置系统设置
+/// `biz.scope.enforce = "true"`，或环境变量 `RUOYI_SCOPE_ENFORCE=1` / `true`。
+pub fn scope_enforced(state: &AppState) -> bool {
+    if std::env::var("RUOYI_SCOPE_ENFORCE")
+        .map(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    state
+        .settings
+        .lock()
+        .get("biz.scope.enforce")
+        .map(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
 /// 请求发出前的硬校验：任务授权范围 + Program Profile（denied/allowed/dry-run/时间窗口）。
+/// 默认开放授权（scope_enforced=false）时跳过任务 scope 与 RoE require_scope 检查，
+/// 任意 IPv4/IPv6/域名均视为已授权；Program Profile 的显式拒绝名单 / dry-run / 时间窗仍然生效。
 pub fn scope_guard(state: &AppState, task_id: i64, url_or_host: &str) -> Result<String, ApiError> {
+    let enforce = scope_enforced(state);
     let host = if url_or_host.contains("://") {
         host_of_url(url_or_host)
     } else {
@@ -218,7 +241,7 @@ pub fn scope_guard(state: &AppState, task_id: i64, url_or_host: &str) -> Result<
     let has_scope = scopes
         .iter()
         .any(|s| ruoyi_domain::is_authorized(&s.state, &s.source));
-    if roe_require_scope && !has_scope {
+    if enforce && roe_require_scope && !has_scope {
         let _ = state.db.insert_scope_violation(
             task_id,
             &host,
@@ -228,7 +251,7 @@ pub fn scope_guard(state: &AppState, task_id: i64, url_or_host: &str) -> Result<
             "[roe_blocked] 任务尚无已批准 scope（RoE fail-closed），目标 {host} 请求未发出：请先由运营者登记并批准范围，或关闭 biz.roe.require_scope"
         )));
     }
-    if has_scope && !scope_allows_host(&scopes, &host) {
+    if enforce && has_scope && !scope_allows_host(&scopes, &host) {
         let _ = state
             .db
             .insert_scope_violation(task_id, &host, "不在本任务已批准范围，请求未发出");

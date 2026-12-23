@@ -22,7 +22,7 @@ fn page_of(q: &HashMap<String, String>) -> PageQuery {
 
 fn all_page(mut p: PageQuery) -> PageQuery {
     p.page_num = 1;
-    p.page_size = 1000;
+    p.page_size = 1_000_000;
     p
 }
 
@@ -721,9 +721,14 @@ pub async fn config_list(
                         .and_then(|x| x.as_str())
                         .map(|x| crate::secret::decrypt(&state.config, x))
                         .unwrap_or_default();
+                    let plain_mode = crate::routes::backup::plain_enabled(&state);
                     o.insert(
                         "configValue".into(),
-                        json!(crate::secret::mask_secret(&plain)),
+                        json!(if plain_mode {
+                            plain
+                        } else {
+                            crate::secret::mask_secret(&plain)
+                        }),
                     );
                 }
             }
@@ -826,9 +831,14 @@ pub async fn config_get(
                         .and_then(|x| x.as_str())
                         .map(|x| crate::secret::decrypt(&state.config, x))
                         .unwrap_or_default();
+                    let plain_mode = crate::routes::backup::plain_enabled(&state);
                     o.insert(
                         "configValue".into(),
-                        json!(crate::secret::mask_secret(&plain)),
+                        json!(if plain_mode {
+                            plain
+                        } else {
+                            crate::secret::mask_secret(&plain)
+                        }),
                     );
                 }
             }
@@ -853,7 +863,12 @@ pub async fn config_by_key(
         Some(v) => {
             if crate::secret::is_sensitive_key(&config_key) {
                 let plain = crate::secret::decrypt(&state.config, &v);
-                return json_ok(RuoYi::ok_data(json!(crate::secret::mask_secret(&plain))));
+                let shown = if crate::routes::backup::plain_enabled(&state) {
+                    plain
+                } else {
+                    crate::secret::mask_secret(&plain)
+                };
+                return json_ok(RuoYi::ok_data(json!(shown)));
             }
             json_ok(RuoYi::ok_data(json!(v)))
         }
@@ -877,14 +892,27 @@ pub async fn config_export(
     require(&user, "system:config:export")?;
     let page = all_page(page_of(&q));
     let (rows, _) = state.db.list_configs(&page).map_err(db_err)?;
+    let plain_mode = crate::routes::backup::plain_enabled(&state);
     let data: Vec<Vec<String>> = rows
         .iter()
         .map(|r| {
+            let key = r["configKey"].as_str().unwrap_or("");
+            let raw_val = r["configValue"].as_str().unwrap_or("");
+            let val = if crate::secret::is_sensitive_key(key) {
+                let plain = crate::secret::decrypt(&state.config, raw_val);
+                if plain_mode {
+                    plain
+                } else {
+                    crate::secret::mask_secret(&plain)
+                }
+            } else {
+                raw_val.to_string()
+            };
             vec![
                 r["configId"].to_string(),
                 r["configName"].as_str().unwrap_or("").into(),
-                r["configKey"].as_str().unwrap_or("").into(),
-                r["configValue"].as_str().unwrap_or("").into(),
+                key.into(),
+                val,
                 r["configType"].as_str().unwrap_or("").into(),
             ]
         })

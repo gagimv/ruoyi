@@ -3,6 +3,7 @@
 pub mod advanced;
 pub mod auth;
 pub mod babel;
+pub mod backup;
 pub mod business;
 pub mod chat;
 pub mod codegen;

@@ -630,12 +630,13 @@ pub async fn scope_policy_get(
     require(&user, "business:scope:list")?;
     let mode = {
         let m = config_val(&state, "biz.scope.auto_approve");
-        if m.is_empty() { "off".into() } else { m }
+        if m.is_empty() { "all".into() } else { m }
     };
     json_ok(RuoYi::ok_data(json!({
         "mode": mode,
+        "scopeEnforced": crate::routes::tools::scope_enforced(&state),
         "options": ["all", "covered", "off"],
-        "description": "all=Agent 申请即批准；covered=仅已覆盖/已登记资产自动批准；off=人工逐条审批（默认，保持最小授权）"
+        "description": "all=Agent 申请即批准（默认，所有输入默认已授权）；covered=仅已覆盖/已登记资产自动批准；off=人工逐条审批。仅在 biz.scope.enforce=true 的严格模式下 scope 才会拦截发包"
     })))
 }
 
@@ -691,13 +692,14 @@ pub async fn task_scope_apply(
     }
     let policy = {
         let m = config_val(&state, "biz.scope.auto_approve");
-        if m.is_empty() { "off".into() } else { m }
+        if m.is_empty() { "all".into() } else { m }
     };
     let state_str = match policy.as_str() {
         "all" => "approved",
         "covered" => {
             let scopes = state.db.list_scopes(task_id).unwrap_or_default();
-            let covered = ruoyi_domain::scope_allows_host(&scopes, &normalized)
+            let covered = !crate::routes::tools::scope_enforced(&state)
+                || ruoyi_domain::scope_allows_host(&scopes, &normalized)
                 || state
                     .db
                     .list_assets_by_task(task_id)
@@ -1176,6 +1178,7 @@ pub async fn diagnostics_export(
     Extension(user): Extension<CurrentUser>,
 ) -> Result<Response, ApiError> {
     require(&user, "business:task:query")?;
+    let plain_mode = crate::routes::backup::plain_enabled(&state);
     let version = json!({
         "version": env!("CARGO_PKG_VERSION"),
         "startedAt": state.started_time,
@@ -1187,13 +1190,45 @@ pub async fn diagnostics_export(
         "updateUrl": state.config.update_url,
         "hostdEnabled": state.config.hostd_enabled,
         "dataDir": state.config.data_dir.display().to_string(),
-        "note": "敏感配置（JWT secret / LLM api key / 凭据）已脱敏，不进入诊断包"
+        "note": if plain_mode {
+            "明文备份模式：诊断包含明文配置（已解密，未脱敏）"
+        } else {
+            "敏感配置（JWT secret / LLM api key / 凭据）已脱敏，不进入诊断包"
+        }
     });
     let metrics = state.telemetry.snapshot();
     let tasks = state.db.query_json("SELECT task_id AS taskId, task_name AS taskName, target, status, mode, progress, tokens_used AS tokensUsed, finding_count AS findingCount, create_time AS createTime FROM biz_task ORDER BY task_id DESC LIMIT 50", &[]).unwrap_or_default();
     let findings = state.db.query_json("SELECT finding_id AS findingId, task_id AS taskId, title, severity, status, evidence_level AS evidenceLevel, create_time AS createTime FROM biz_finding ORDER BY finding_id DESC LIMIT 100", &[]).unwrap_or_default();
     let logs = state.logs.list(0, 500);
-    let configs = state.db.query_json("SELECT config_key AS configKey, config_value AS configValue FROM sys_config WHERE config_key LIKE 'biz.%' ORDER BY config_key", &[]).unwrap_or_default();
+    let mut configs = state.db.query_json("SELECT config_key AS configKey, config_value AS configValue FROM sys_config WHERE config_key LIKE 'biz.%' ORDER BY config_key", &[]).unwrap_or_default();
+    if plain_mode {
+        let mut failures = 0u64;
+        for c in configs.iter_mut() {
+            crate::routes::backup::decrypt_deep(&state.config, c, &mut failures);
+        }
+    } else {
+        for c in configs.iter_mut() {
+            if let Some(o) = c.as_object_mut() {
+                let key = o
+                    .get("configKey")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if crate::secret::is_sensitive_key(&key) {
+                    let raw = o
+                        .get("configValue")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let plain = crate::secret::decrypt(&state.config, &raw);
+                    o.insert(
+                        "configValue".into(),
+                        json!(crate::secret::mask_secret(&plain)),
+                    );
+                }
+            }
+        }
+    }
     let files: Vec<(&str, Vec<u8>)> = vec![
         (
             "version.json",
@@ -1672,7 +1707,7 @@ pub async fn settings_all(
     let retention = retention_days(&state);
     let scope_policy = {
         let m = config_val(&state, "biz.scope.auto_approve");
-        if m.is_empty() { "off".into() } else { m }
+        if m.is_empty() { "all".into() } else { m }
     };
     let mfa_enabled = state
         .db
@@ -1697,7 +1732,7 @@ pub async fn settings_all(
             "allowInstall": state.config.allow_install,
             "dataDir": state.config.data_dir.display().to_string()
         },
-        "scope": { "autoApprove": scope_policy, "options": ["all", "covered", "off"] },
+        "scope": { "autoApprove": scope_policy, "enforced": crate::routes::tools::scope_enforced(&state), "options": ["all", "covered", "off"] },
         "traffic": { "retentionDays": retention },
         "scheduler": { "peakValley": pv },
         "i18n": { "locales": locales, "default": "zh-CN" },

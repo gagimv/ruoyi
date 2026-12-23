@@ -203,6 +203,16 @@ async fn agent_domain_tools_evidence_and_graph() {
     let app = build_router(state.clone());
     let token = login(&app, "admin", "admin123").await;
     let target = spawn_target().await;
+    // 本用例验证严格范围护栏：显式打开 biz.scope.enforce（默认开放授权）
+    let (_, enf) = call(
+        &app,
+        Method::PUT,
+        "/business/settings",
+        Some(&token),
+        Some(json!({"items": {"biz.scope.enforce": "true"}})),
+    )
+    .await;
+    assert_eq!(enf["code"], 200, "{enf}");
 
     // 新建任务 + 授权范围（127.0.0.1）
     let (_, created) = call(&app, Method::POST, "/business/task", Some(&token), Some(json!({

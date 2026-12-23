@@ -291,6 +291,11 @@ async function apiStream(path, { method = "POST", body, onEvent, signal } = {}) 
 
 async function downloadWithAuth(path, fallbackName) {
   const resp = await api(path, { raw: true });
+  const ct = resp.headers.get("content-type") || "";
+  if (ct.includes("application/json")) {
+    const j = await resp.json().catch(() => ({}));
+    throw new Error(j.msg || "导出失败");
+  }
   const blob = await resp.blob();
   const cd = resp.headers.get("content-disposition") || "";
   const m = /filename="?([^";]+)"?/.exec(cd);

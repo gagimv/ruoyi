@@ -4,7 +4,10 @@
 //! - 每个任务一个持久容器 `ruoyi-sbx-{taskId}`，工作目录挂载为 `/workspace`，容器内可保留
 //!   下载的工具、临时文件与后台进程（`sleep infinity` 常驻）；
 //! - 网络使用独立 `sandbox-net`（默认 `ruoyi-sandbox-net`），不加入管理面网络；
-//! - 容器能力只保留 `NET_RAW`/`NET_ADMIN`（nmap SYN 扫描等需要），不挂载 docker socket；
+//! - 容器能力从 ALL 丢弃后仅保留 `NET_RAW`（nmap SYN 扫描等需要）；`NET_ADMIN` 默认关闭，
+//!   需 `RUOYI_SANDBOX_NET_ADMIN=true` 显式开启；不挂载 docker socket；
+//! - 加固基线：`--init`、`no-new-privileges`、只读根文件系统 + 受限 tmpfs、内存/CPU/pids 限额、
+//!   core dump 关闭；`RUOYI_SANDBOX_EXTRA_ARGS` 中的特权/宿主命名空间/任意挂载会被拒绝；
 //! - 未启用沙箱或未安装 docker 时给出明确错误，不静默回退到宿主机执行。
 
 use crate::state::AppState;
@@ -20,7 +23,66 @@ pub fn container_name(task_id: i64) -> String {
     format!("ruoyi-sbx-{task_id}")
 }
 
+fn env_bool(name: &str, default: bool) -> bool {
+    std::env::var(name)
+        .map(|v| {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+        })
+        .unwrap_or(default)
+}
+
+fn env_or(name: &str, default: &str) -> String {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| default.to_string())
+}
+
+/// 校验额外的 `docker run` 参数（按空白切分）；拒绝可逃逸隔离的选项（fail-closed）。
+///
+/// 被拒绝的形态：特权容器、宿主命名空间（pid/ipc/uts/userns/net=host）、
+/// 额外设备、任意 volume/mount 挂载、cap-add=ALL、seccomp/apparmor=unconfined。
+pub fn validate_extra_args(extra_args: &str) -> Result<Vec<String>, String> {
+    let toks: Vec<&str> = extra_args.split_whitespace().collect();
+    let mut out: Vec<String> = Vec::with_capacity(toks.len());
+    for (i, tok) in toks.iter().enumerate() {
+        let lower = tok.to_lowercase();
+        let (flag, val) = match lower.split_once('=') {
+            Some((f, v)) => (f.to_string(), Some(v.to_string())),
+            None => (lower.clone(), None),
+        };
+        let next = |v: Option<String>| -> Option<String> {
+            v.or_else(|| toks.get(i + 1).map(|s| s.to_lowercase()))
+        };
+        let bad = match flag.as_str() {
+            "--privileged" => true,
+            "--pid" | "--ipc" | "--uts" | "--userns" | "--net" | "--network" => {
+                matches!(next(val.clone()).as_deref(), Some("host"))
+            }
+            "--device" | "-v" | "--volume" | "--mount" | "--volumes-from" => true,
+            "--cap-add" => matches!(next(val.clone()).as_deref(), Some("all")),
+            "--security-opt" => next(val.clone())
+                .map(|v| v.contains("unconfined") || v.contains("disable"))
+                .unwrap_or(false),
+            _ => false,
+        };
+        if bad {
+            return Err(format!(
+                "[sandbox] RUOYI_SANDBOX_EXTRA_ARGS 含危险参数「{tok}」，拒绝启动沙箱容器"
+            ));
+        }
+        out.push((*tok).to_string());
+    }
+    Ok(out)
+}
+
 /// 构造 `docker run` 参数（纯函数，便于单测）。
+///
+/// 加固基线：`--init`、`--cap-drop ALL`（默认只补回 `NET_RAW`，`NET_ADMIN` 需
+/// `RUOYI_SANDBOX_NET_ADMIN=true`）、`no-new-privileges`、只读根文件系统 + 受限 tmpfs、
+/// 内存 / CPU / pids 限额、core dump 关闭；`RUOYI_SANDBOX_READ_ONLY=false` 可关闭只读根。
 pub fn docker_run_args(
     image: &str,
     network: &str,
@@ -31,21 +93,59 @@ pub fn docker_run_args(
     let mut args: Vec<String> = vec![
         "run".into(),
         "-d".into(),
+        "--init".into(),
         "--name".into(),
         name.into(),
         "--network".into(),
         network.into(),
+        // 能力最小化：默认仅 NET_RAW（nmap SYN 扫描等）
+        "--cap-drop".into(),
+        "ALL".into(),
         "--cap-add".into(),
         "NET_RAW".into(),
-        "--cap-add".into(),
-        "NET_ADMIN".into(),
+    ];
+    if env_bool("RUOYI_SANDBOX_NET_ADMIN", false) {
+        args.push("--cap-add".into());
+        args.push("NET_ADMIN".into());
+    }
+    args.push("--security-opt".into());
+    args.push("no-new-privileges:true".into());
+    // 根文件系统默认只读，可写面仅限任务工作区与受控 tmpfs
+    if env_bool("RUOYI_SANDBOX_READ_ONLY", true) {
+        args.push("--read-only".into());
+        for (path, opts) in [
+            ("/tmp", "rw,nosuid,nodev,size=512m,mode=1777"),
+            ("/var/tmp", "rw,nosuid,nodev,size=256m,mode=1777"),
+            ("/run", "rw,nosuid,nodev,size=64m,mode=755"),
+            ("/root", "rw,nosuid,nodev,size=512m,mode=0700"),
+        ] {
+            args.push("--tmpfs".into());
+            args.push(format!("{path}:{opts}"));
+        }
+    }
+    args.extend([
+        "--memory".into(),
+        env_or("RUOYI_SANDBOX_MEMORY", "2g"),
+        "--pids-limit".into(),
+        env_or("RUOYI_SANDBOX_PIDS_LIMIT", "512"),
+        "--cpus".into(),
+        env_or("RUOYI_SANDBOX_CPUS", "2"),
+        "--ulimit".into(),
+        "core=0".into(),
+    ]);
+    let user = env_or("RUOYI_SANDBOX_USER", "");
+    if !user.is_empty() {
+        args.push("--user".into());
+        args.push(user);
+    }
+    args.extend([
         "-v".into(),
         format!("{}:{WORKDIR_IN_CONTAINER}", host_workdir.display()),
         "-w".into(),
         WORKDIR_IN_CONTAINER.into(),
         "-e".into(),
         "HOME=/root".into(),
-    ];
+    ]);
     for a in extra_args.split_whitespace() {
         args.push(a.to_string());
     }
@@ -143,7 +243,8 @@ async fn ensure_inner(
     }
     // 残留容器（已退出/配置变更）先清理
     remove_container(&name).await;
-    let args = docker_run_args(image, network, extra_args, &name, &workdir);
+    let extra = validate_extra_args(extra_args)?;
+    let args = docker_run_args(image, network, &extra.join(" "), &name, &workdir);
     let out = tokio::process::Command::new("docker")
         .args(&args)
         .stdin(Stdio::null())
@@ -373,6 +474,47 @@ mod tests {
             &args[args.len() - 2..],
             &["sleep".to_string(), "infinity".to_string()]
         );
+    }
+
+    #[test]
+    fn run_args_harden_isolation() {
+        let args = docker_run_args(
+            "ruoyi-sandbox:kali",
+            "ruoyi-sandbox-net",
+            "",
+            "ruoyi-sbx-8",
+            Path::new("/data/tasks/8"),
+        );
+        assert!(args.contains(&"--init".to_string()));
+        assert!(args.contains(&"--cap-drop".to_string()));
+        assert!(args.contains(&"ALL".to_string()));
+        assert!(args.contains(&"no-new-privileges:true".to_string()));
+        assert!(args.contains(&"--read-only".to_string()));
+        assert!(args.contains(&"--pids-limit".to_string()));
+        assert!(args.contains(&"--memory".to_string()));
+        assert!(args.contains(&"--cpus".to_string()));
+        assert!(
+            !args.contains(&"NET_ADMIN".to_string()),
+            "NET_ADMIN must be opt-in"
+        );
+    }
+
+    #[test]
+    fn extra_args_reject_escape_flags() {
+        for bad in [
+            "--privileged",
+            "--pid=host",
+            "--net=host",
+            "--cap-add=ALL",
+            "-v /:/host",
+            "--device /dev/sda",
+            "--security-opt seccomp=unconfined",
+            "--mount type=bind,source=/,target=/host",
+        ] {
+            assert!(validate_extra_args(bad).is_err(), "should reject {bad}");
+        }
+        assert!(validate_extra_args("--memory 4g --label x=1").is_ok());
+        assert!(validate_extra_args("--cap-add NET_ADMIN").is_ok());
     }
 
     #[test]

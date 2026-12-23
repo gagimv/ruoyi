@@ -251,6 +251,11 @@ async fn gateway_end_to_end() {
     let (state, _dir) = test_state();
     let app = build_router(state.clone());
     let admin = login(&app, "admin", "admin123").await;
+    // 本用例断言 LLM 通道 apiKey 脱敏：关闭默认明文备份模式以恢复掩码（仅内存态）
+    state
+        .settings
+        .lock()
+        .insert("biz.backup.plaintext".to_string(), "false".to_string());
     let mock_base = start_mock().await;
 
     // ---------- 1) 渠道保存 / 探测 / 发现 ----------

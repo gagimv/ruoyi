@@ -214,6 +214,11 @@ async fn login_lockout_password_policy_and_secret_encryption() {
     let app = build_router(state.clone());
     let (_, v) = login(&app, "admin", "admin123").await;
     let token = v["token"].as_str().unwrap().to_string();
+    // 本用例断言敏感字段掩码：关闭默认明文备份模式以恢复脱敏（仅内存态）
+    state
+        .settings
+        .lock()
+        .insert("biz.backup.plaintext".to_string(), "false".to_string());
 
     // 1) 口令策略：弱口令创建/重置被拒绝
     let (_, weak) = call(
@@ -691,5 +696,147 @@ async fn object_storage_roundtrip_and_checkpoint_resume() {
         loaded.messages.len()
     );
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn plaintext_full_backup_exports_all_tables_and_files() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (state, dir) = test_state();
+    let app = build_router(state.clone());
+    let token = login(&app, "admin", "admin123").await.1["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1) 敏感配置（密文落库）与封装的凭据（seal_secret）
+    let (sc, sv) = call(
+        &app,
+        Method::PUT,
+        "/business/settings",
+        Some(&token),
+        Some(json!({"items": {"biz.search.api_key": "sk-backup-plain-123456"}})),
+    )
+    .await;
+    assert_eq!(sc, StatusCode::OK, "{sv}");
+    assert_eq!(sv["code"], 200, "{sv}");
+    let sealed =
+        ruoyi_core::crypto::seal_secret(state.config.jwt_secret.as_bytes(), "cred-plain-secret");
+    state
+        .db
+        .insert(
+            "biz_credential",
+            &[
+                ("task_id", json!(0)),
+                ("name", json!("backup-demo")),
+                ("role", json!("user")),
+                ("username", json!("demo")),
+                ("secret", json!(sealed)),
+                ("login_url", json!("http://example.test/login")),
+                ("status", json!("valid")),
+                ("create_time", json!("2026-01-01 00:00:00")),
+                ("update_time", json!("2026-01-01 00:00:00")),
+            ],
+        )
+        .unwrap();
+
+    // 2) 数据目录用户文件
+    let art = state.config.data_dir.join("artifacts/t1/demo.txt");
+    std::fs::create_dir_all(art.parent().unwrap()).unwrap();
+    std::fs::write(&art, "artifact-plain-body").unwrap();
+
+    // 3) 全量明文备份：所有表 + 文件，解密且不脱敏
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/system/backup/export")
+        .header("Authorization", format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let ct = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    assert!(ct.contains("application/zip"), "content-type={ct}");
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let raw = String::from_utf8_lossy(&bytes);
+    assert!(raw.contains("db/sys_config.json"), "missing table dump");
+    assert!(
+        raw.contains("db/biz_credential.json"),
+        "missing credential dump"
+    );
+    assert!(
+        raw.contains("sk-backup-plain-123456"),
+        "sensitive config must be exported in plaintext"
+    );
+    assert!(
+        raw.contains("cred-plain-secret"),
+        "sealed credential must be exported in plaintext"
+    );
+    assert!(
+        raw.contains("artifact-plain-body"),
+        "data dir artifact must be included"
+    );
+    assert!(
+        !raw.contains("enc:v1:"),
+        "ciphertext must not remain in backup"
+    );
+    assert!(
+        !raw.contains("******"),
+        "masked values must not appear in backup"
+    );
+
+    // 4) 关闭明文模式后：全量备份接口仍必须成功，且内容继续为明文、不抽样
+    state
+        .settings
+        .lock()
+        .insert("biz.backup.plaintext".to_string(), "false".to_string());
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/system/backup/export")
+        .header("Authorization", format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "backup must never be refused when plaintext toggle is off"
+    );
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let raw = String::from_utf8_lossy(&bytes);
+    assert!(raw.contains("db/sys_config.json"), "missing table dump");
+    assert!(
+        raw.contains("db/biz_credential.json"),
+        "missing credential dump"
+    );
+    assert!(
+        raw.contains("sk-backup-plain-123456"),
+        "backup must stay plaintext even when biz.backup.plaintext=false"
+    );
+    assert!(
+        raw.contains("cred-plain-secret"),
+        "sealed credential must stay plaintext even when biz.backup.plaintext=false"
+    );
+    assert!(
+        raw.contains("artifact-plain-body"),
+        "data dir artifact must stay included even when biz.backup.plaintext=false"
+    );
+    assert!(
+        !raw.contains("enc:v1:"),
+        "ciphertext must not remain in backup"
+    );
+    assert!(
+        !raw.contains("******"),
+        "masked values must not appear in backup"
+    );
+
+    state
+        .settings
+        .lock()
+        .insert("biz.backup.plaintext".to_string(), "true".to_string());
     let _ = std::fs::remove_dir_all(&dir);
 }

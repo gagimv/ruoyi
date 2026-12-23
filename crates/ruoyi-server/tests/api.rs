@@ -207,6 +207,11 @@ async fn system_crud_and_monitor_endpoints_work() {
     let (state, dir) = test_state();
     let app = build_router(state.clone());
     let token = login(&app, "admin", "admin123").await;
+    // 本用例断言监控/配置响应脱敏：关闭默认明文备份模式以恢复掩码（仅内存态，不落库以免影响配置计数断言）
+    state
+        .settings
+        .lock()
+        .insert("biz.backup.plaintext".to_string(), "false".to_string());
 
     // 用户列表（分页结构 total/rows/code/msg）
     let (_, users) = call(
@@ -902,6 +907,11 @@ async fn scope_intercept_evidence_gates_and_permissions() {
     let (state, dir) = test_state();
     let app = build_router(state.clone());
     let admin = login(&app, "admin", "admin123").await;
+    // 本用例断言范围拦截：显式开启严格范围校验（默认开放授权）
+    state
+        .settings
+        .lock()
+        .insert("biz.scope.enforce".to_string(), "true".to_string());
 
     // ---------- 范围控制 ----------
     // Agent 申请范围默认 pending

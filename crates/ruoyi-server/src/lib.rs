@@ -268,6 +268,12 @@ pub fn build_router(state: AppState) -> Router {
         // ---------- 参数管理 ----------
         .route("/system/config/list", get(routes::system::config_list))
         .route("/system/config/export", get(routes::system::config_export))
+        // 全量明文备份导出（测试/迁移）：所有表全量行 + 数据目录文件，解密不脱敏
+        .route("/system/backup/export", get(routes::backup::backup_export))
+        .route(
+            "/business/backup/export",
+            get(routes::backup::backup_export),
+        )
         .route(
             "/system/config/refreshCache",
             put(routes::system::config_refresh_cache),

@@ -130,7 +130,7 @@ views.settings = async (el) => {
     "</div></div>" +
     '<div class="card"><div class="card-head"><b>' + t("settings.diag.title", "运行信息与诊断") + '</b></div><div class="card-body">' +
     '<div class="kv"><div><span>BabelTele</span><b>' + esc(rt.babelteleTier) + "</b></div><div><span>" + t('settings.diag.otel', 'OTLP 端点') + "</span><b>" + esc(rt.otelEndpoint || "未启用") + "</b></div><div><span>" + t('settings.diag.updateUrl', '更新源') + "</span><b>" + esc(rt.updateUrl || "未配置") + "</b></div><div><span>" + t('settings.diag.dataDir', '数据目录') + "</span><b>" + esc(rt.dataDir || "") + "</b></div></div>" +
-    '<div class="ops" style="margin-top:8px"><button class="btn btn-sm" id="set-diag">' + t("settings.diag.export", "导出诊断包 zip") + '</button><button class="btn btn-sm" id="set-update">' + t("settings.diag.checkUpdate", "检查更新") + '</button></div><div id="set-update-out"></div></div></div>' +
+    '<div class="ops" style="margin-top:8px"><button class="btn btn-sm" id="set-diag">' + t("settings.diag.export", "导出诊断包 zip") + '</button><button class="btn btn-sm" id="set-fullbackup">' + t("settings.diag.fullBackup", "全量明文备份 zip") + '</button><button class="btn btn-sm" id="set-update">' + t("settings.diag.checkUpdate", "检查更新") + '</button></div><div id="set-update-out"></div></div></div>' +
     "</div>";
 
   const saveItems = async (itemsMap, okMsg) => {
@@ -215,6 +215,9 @@ views.settings = async (el) => {
   };
   $("#set-diag").onclick = async () => {
     try { await downloadWithAuth("/business/diagnostics/export", "ruoyi-diagnostics.zip"); toast("诊断包已导出"); } catch (e) { toast(e.message, "err"); }
+  };
+  $("#set-fullbackup").onclick = async () => {
+    try { await downloadWithAuth("/system/backup/export", "ruoyi-full-backup.zip"); toast("全量明文备份已导出"); } catch (e) { toast(e.message, "err"); }
   };
   $("#set-update").onclick = async () => {
     try {

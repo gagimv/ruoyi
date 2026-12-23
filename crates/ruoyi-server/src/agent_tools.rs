@@ -514,6 +514,10 @@ pub fn asset_write_guard(state: &AppState, task_id: i64, asset: &str) -> Result<
     if host.is_empty() {
         return Ok(String::new());
     }
+    if !crate::routes::tools::scope_enforced(state) {
+        // 默认开放授权：任意 IPv4/IPv6/域名资产均视为已授权，可直接写回
+        return Ok(host);
+    }
     let assets = state
         .db
         .list_assets_by_task(task_id)
@@ -551,7 +555,7 @@ fn scope_auto_approve(state: &AppState) -> String {
         .flatten()
         .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "off".into())
+        .unwrap_or_else(|| "all".into())
 }
 
 pub struct AgentToolExecutor {
@@ -740,6 +744,8 @@ impl AgentToolExecutor {
                 outcome.pending_id.unwrap_or(0)
             ));
         }
+        // 蜜罐反制防线：外部工具命令同样要过静态高危执行形态检测
+        self.honey_guard(command, None).map_err(|(_, msg)| msg)?;
         let ua = self
             .state
             .settings
@@ -2015,7 +2021,10 @@ impl AgentToolExecutor {
                 quarantined.push(json!({ "host": host, "reason": reason }));
                 continue;
             }
-            if has_auth && !ruoyi_domain::scope_allows_host(&scopes, &host) {
+            if crate::routes::tools::scope_enforced(&self.state)
+                && has_auth
+                && !ruoyi_domain::scope_allows_host(&scopes, &host)
+            {
                 let _ = self.state.db.insert(
                     "biz_asset_quarantine",
                     &[
@@ -3029,7 +3038,8 @@ impl AgentToolExecutor {
             "all" => "approved",
             "covered" => {
                 let scopes = self.state.db.list_scopes(self.task_id).unwrap_or_default();
-                let covered = ruoyi_domain::scope_allows_host(&scopes, &normalized)
+                let covered = !crate::routes::tools::scope_enforced(&self.state)
+                    || ruoyi_domain::scope_allows_host(&scopes, &normalized)
                     || self
                         .state
                         .db
@@ -3612,6 +3622,126 @@ impl ToolExecutor for AgentToolExecutor {
 }
 
 impl AgentToolExecutor {
+    /// 蜜罐反制防线（G4）：对交由 shell 执行的命令做高危执行形态静态检测。
+    ///
+    /// 返回 `Err((code, message))`：code=1 表示 block（直接拒绝执行），code=2 表示 ask
+    /// （已写入 `biz_intercept_pending` 待人工审批，可凭同一 `payload_hash` 的已批准票据放行一次）。
+    /// `biz.honeyguard.mode` 缺省为 `block`（audit 仅记录放行；ask 走审批队列）。
+    fn honey_guard(&self, command: &str, approval_id: Option<i64>) -> Result<(), (u8, String)> {
+        let hg_enabled = self
+            .state
+            .settings
+            .lock()
+            .get("biz.honeyguard.enabled")
+            .map(|v| v != "false")
+            .unwrap_or(true);
+        if !hg_enabled {
+            return Ok(());
+        }
+        let findings = crate::honeyguard::scan(command);
+        if findings.is_empty() {
+            return Ok(());
+        }
+        let mode = self
+            .state
+            .settings
+            .lock()
+            .get("biz.honeyguard.mode")
+            .cloned()
+            .unwrap_or_else(|| "block".into())
+            .to_lowercase();
+        // 未知取值一律按最严格的 block 处理（fail-closed）
+        let mode = match mode.as_str() {
+            "audit" | "ask" | "block" => mode.clone(),
+            _ => "block".to_string(),
+        };
+        let items: Vec<Value> = findings.iter().map(|f| f.to_json()).collect();
+        let detail = findings
+            .iter()
+            .map(|f| format!("[{}:{}] {}", f.severity, f.category, f.pattern))
+            .collect::<Vec<_>>()
+            .join("；");
+        record_activity(
+            &self.state,
+            self.task_id,
+            "honeyguard",
+            &self.actor,
+            &format!("蜜罐防线命中（mode={mode}）：{detail}"),
+            json!({ "mode": mode, "findings": items }),
+        );
+        if mode == "audit" {
+            return Ok(());
+        }
+        let hash_full = sha256_hex(command.as_bytes());
+        let payload_hash: String = hash_full.chars().take(16).collect();
+        if mode == "ask" {
+            // 已批准票据：必须同一任务、同一 payload_hash 且状态为 approved，消费后转 consumed
+            if let Some(aid) = approval_id {
+                if let Ok(Some(row)) = self.state.db.query_one(
+                    "SELECT state, payload_hash AS h, task_id AS tid FROM biz_intercept_pending WHERE pending_id = ?",
+                    &[json!(aid)],
+                ) {
+                    if row["state"].as_str() == Some("approved")
+                        && row["h"].as_str() == Some(payload_hash.as_str())
+                        && row["tid"].as_i64() == Some(self.task_id)
+                    {
+                        let _ = self.state.db.execute(
+                            "UPDATE biz_intercept_pending SET state = 'consumed', decided_at = ? WHERE pending_id = ?",
+                            &[json!(now_string()), json!(aid)],
+                        );
+                        return Ok(());
+                    }
+                }
+            }
+            let existing = self
+                .state
+                .db
+                .query_one(
+                    "SELECT pending_id AS id FROM biz_intercept_pending WHERE task_id = ? AND payload_hash = ? AND state = 'pending' ORDER BY pending_id DESC LIMIT 1",
+                    &[json!(self.task_id), json!(payload_hash)],
+                )
+                .ok()
+                .flatten();
+            let pid = match existing {
+                Some(r) => r["id"].as_i64().unwrap_or(0),
+                None => self
+                    .state
+                    .db
+                    .insert(
+                        "biz_intercept_pending",
+                        &[
+                            ("task_id", json!(self.task_id)),
+                            ("kind", json!("command")),
+                            ("payload", json!(command)),
+                            ("payload_hash", json!(payload_hash)),
+                            ("rule_id", json!(0)),
+                            ("rule_name", json!("honeyguard")),
+                            ("layer", json!("honeyguard")),
+                            ("action", json!("ask")),
+                            ("state", json!("pending")),
+                            ("requested_by", json!(self.actor)),
+                            ("create_time", json!(now_string())),
+                        ],
+                    )
+                    .unwrap_or(0),
+            };
+            return Err((
+                2,
+                format!(
+                    "[honeyguard] 命令待人工审批（pendingId={pid}）：{detail}。命中明细：{}",
+                    json!(items)
+                ),
+            ));
+        }
+        Err((
+            1,
+            format!(
+                "[honeyguard] 命令被蜜罐防线拦截：{detail}。命中明细：{}",
+                json!(items)
+            ),
+        ))
+    }
+
     async fn execute_raw(&self, call_id: &str, tool: &str, arguments: &Value) -> Receipt {
         let started = Instant::now();
         if tool == "bash" {
@@ -3673,64 +3803,26 @@ impl AgentToolExecutor {
                 }
             }
             // 蜜罐反制防线：执行前静态检测高危执行形态（curl|bash、pickle.loads、目标来源包、git 外部程序等）
-            let hg_enabled = self
-                .state
-                .settings
-                .lock()
-                .get("biz.honeyguard.enabled")
-                .map(|v| v != "false")
-                .unwrap_or(true);
-            if hg_enabled {
-                let findings = crate::honeyguard::scan(command);
-                if !findings.is_empty() {
-                    let mode = self
-                        .state
-                        .settings
-                        .lock()
-                        .get("biz.honeyguard.mode")
-                        .cloned()
-                        .unwrap_or_else(|| "audit".into())
-                        .to_lowercase();
-                    let items: Vec<Value> = findings.iter().map(|f| f.to_json()).collect();
-                    let detail = findings
-                        .iter()
-                        .map(|f| format!("[{}:{}] {}", f.severity, f.category, f.pattern))
-                        .collect::<Vec<_>>()
-                        .join("；");
-                    record_activity(
-                        &self.state,
-                        self.task_id,
-                        "honeyguard",
-                        &self.actor,
-                        &format!("蜜罐防线命中（mode={mode}）：{detail}"),
-                        json!({ "mode": mode, "findings": items }),
-                    );
-                    if mode == "block" || mode == "ask" {
-                        let code = if mode == "block" { 1 } else { 2 };
-                        let prefix = if mode == "block" {
-                            "[honeyguard] 命令被蜜罐防线拦截"
-                        } else {
-                            "[honeyguard] 命令待人工确认（ask 模式）"
-                        };
-                        let msg = format!("{prefix}：{detail}。命中明细：{}", json!(items));
-                        self.audit(
-                            tool,
-                            arguments,
-                            &msg,
-                            if mode == "block" { "blocked" } else { "ask" },
-                            started.elapsed().as_millis() as u64,
-                        );
-                        return Receipt::new(
-                            call_id,
-                            tool,
-                            arguments,
-                            code,
-                            "",
-                            &msg,
-                            started.elapsed().as_millis() as u64,
-                        );
-                    }
-                }
+            if let Err((code, msg)) = self.honey_guard(
+                command,
+                arguments.get("approval_id").and_then(|v| v.as_i64()),
+            ) {
+                self.audit(
+                    tool,
+                    arguments,
+                    &msg,
+                    if code == 1 { "blocked" } else { "ask" },
+                    started.elapsed().as_millis() as u64,
+                );
+                return Receipt::new(
+                    call_id,
+                    tool,
+                    arguments,
+                    code as i32,
+                    "",
+                    &msg,
+                    started.elapsed().as_millis() as u64,
+                );
             }
             // 执行器层流量身份统一：扫描器命令自动补齐统一 UA；git 命令附加消毒环境变量
             let mut exec_args = arguments.clone();

@@ -112,13 +112,15 @@ pub async fn llm_list(
     Extension(_user): Extension<CurrentUser>,
 ) -> ApiResp {
     let rows = state.db.list_llm_profiles().map_err(db_err)?;
+    let plain_mode = crate::routes::backup::plain_enabled(&state);
     let mut arr = serde_json::to_value(rows).unwrap_or(json!([]));
     if let Some(list) = arr.as_array_mut() {
         for p in list.iter_mut() {
             if let Some(obj) = p.as_object_mut() {
                 if let Some(k) = obj.get("apiKey").and_then(|v| v.as_str()) {
                     let plain = crate::secret::decrypt(&state.config, k);
-                    obj.insert("apiKey".into(), json!(mask_key(&plain)));
+                    let shown = if plain_mode { plain } else { mask_key(&plain) };
+                    obj.insert("apiKey".into(), json!(shown));
                 }
             }
         }
@@ -134,7 +136,11 @@ pub async fn llm_get(
     match state.db.get_llm_profile(profile_id).map_err(db_err)? {
         Some(mut p) => {
             let plain = crate::secret::decrypt(&state.config, &p.api_key);
-            p.api_key = mask_key(&plain);
+            p.api_key = if crate::routes::backup::plain_enabled(&state) {
+                plain
+            } else {
+                mask_key(&plain)
+            };
             json_ok(RuoYi::ok_data(p))
         }
         None => Err(ApiError::not_found("LLM 通道不存在")),

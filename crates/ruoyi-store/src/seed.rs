@@ -1898,7 +1898,13 @@ fn seed_system(db: &Db) -> Result<(), StoreError> {
             "1024",
             "Y",
         ),
-        (7, "范围控制强制校验开关", "biz.scope.enforce", "true", "Y"),
+        (
+            7,
+            "范围控制强制校验开关（默认开放授权：所有 IPv4/IPv6/域名默认已授权）",
+            "biz.scope.enforce",
+            "false",
+            "Y",
+        ),
     ];
     for (id, name, key, value, ty) in configs {
         db.insert(

@@ -826,7 +826,12 @@ pub async fn notify_channel_list(
                 if let Some(Value::String(s)) = obj.get("config").cloned() {
                     let parsed: Value = serde_json::from_str(&s).unwrap_or(json!({}));
                     let plain = crate::secret::decrypt_json_secrets(&state.config, &parsed);
-                    obj.insert("config".into(), crate::secret::mask_json_secrets(&plain));
+                    let shown = if crate::routes::backup::plain_enabled(&state) {
+                        plain
+                    } else {
+                        crate::secret::mask_json_secrets(&plain)
+                    };
+                    obj.insert("config".into(), shown);
                 }
                 let en = obj.get("enabled").and_then(|v| v.as_i64()).unwrap_or(1) != 0;
                 obj.insert("enabled".into(), json!(en));
