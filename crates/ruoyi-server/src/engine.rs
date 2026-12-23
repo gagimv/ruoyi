@@ -1865,7 +1865,7 @@ async fn run_engine(
         // 轮间目标闸门：仅用于向 Planner 展示进度；是否收束由原版 auto_finish 判据
         // （最小轮数 + 连续无新增且无待执行意图 / 最大轮数）决定，避免一个高危漏洞
         // 就让任务在第一轮后提前结束。
-        let (gate_now, all_met_now) = evaluate_and_persist_gate(&state, task_id);
+        let (gate_now, _all_met_now) = evaluate_and_persist_gate(&state, task_id);
 
         // 规划（无待执行意图时）
         *handle.phase.lock() = "planning".into();
@@ -1902,23 +1902,18 @@ async fn run_engine(
                 }
                 // LLM 暂不可用（非认证/权限硬错误）：不结束任务，继续走到下方共享的
                 // 任务级退避阶梯（1/3/5/30 分钟）重试。
+                // Planner 未产出新意图时不再直接 break（即使目标闸门已达成）：
+                // 交由本轮末尾的原版 auto_finish 判据决定（最小轮数 + 连续空闲 +
+                // 无待执行意图 / 最大轮数），避免闸门刚达成即提前收尾。
                 if !round_llm_failed {
-                    if all_met_now || round >= max_rounds {
-                        break;
-                    }
-                    final_status = "timeout";
-                    stop_reason = "planner_no_intents".into();
                     record_activity(
                         &state,
                         task_id,
                         "planner_empty",
                         "planner",
-                        "Planner 未能产出新意图，结束自主循环",
+                        "Planner 本轮未产出新意图，等待 auto_finish 判据决定是否收尾",
                         json!({ "round": round, "unmet": gate_now.iter().filter(|g| !g.met).count() }),
                     );
-                    break;
-                } else if all_met_now {
-                    break;
                 }
             }
         }

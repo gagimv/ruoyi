@@ -752,7 +752,7 @@ pub async fn task_edit(
     Json(body): Json<Value>,
 ) -> ApiResp {
     require(&user, "business:task:edit")?;
-    let task: Task = serde_json::from_value(body)
+    let task: Task = serde_json::from_value(body.clone())
         .map_err(|e| ApiError::bad_request(format!("任务参数格式错误: {e}")))?;
     if task.task_id <= 0 {
         return Err(ApiError::bad_request("缺少 taskId"));
@@ -761,6 +761,18 @@ pub async fn task_edit(
         return Err(ApiError::not_found("任务不存在"));
     }
     state.db.update_task(&task).map_err(db_err)?;
+    // 最大规划轮数（auto_finish 硬上限）：显式传入 >0 时更新，0/缺省保持原值。
+    if let Some(max_rounds) = body.get("maxRounds").and_then(|v| v.as_i64()) {
+        if max_rounds > 0 {
+            state
+                .db
+                .execute(
+                    "UPDATE biz_task SET max_rounds = ? WHERE task_id = ?",
+                    &[json!(max_rounds), json!(task.task_id)],
+                )
+                .map_err(db_err)?;
+        }
+    }
     json_ok(RuoYi::ok_msg("修改成功"))
 }
 
