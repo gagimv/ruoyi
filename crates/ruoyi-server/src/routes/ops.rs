@@ -9,7 +9,8 @@ use crate::engine::{record_activity, start_engine};
 use crate::llm::{complete_with_pool, has_real_llm};
 use crate::routes::business::record_babel_message;
 use crate::routes::tools::{
-    evaluate_action, load_cookies, pick_proxy, record_proxy_failure, save_cookies, scope_guard,
+    evaluate_action, load_cookies, pick_proxy, record_egress_fallback, record_proxy_failure,
+    save_cookies, scope_guard,
 };
 use crate::state::AppState;
 use crate::util::{ApiResp, body_i64, body_str, db_err, json_ok};
@@ -23,7 +24,7 @@ use ruoyi_core::time::now_string;
 use ruoyi_domain::{
     ConversationMessage, Task, render_finding_detail_cn, validate_scope_entry, version_in_range,
 };
-use ruoyi_harness::http::{HttpRequestSpec, cookie_header, merge_set_cookies, send_http};
+use ruoyi_harness::http::{HttpRequestSpec, cookie_header, merge_set_cookies, send_http_resilient};
 use ruoyi_harness::{ModelRequest, TranscriptMessage};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -891,8 +892,13 @@ pub async fn finding_regression_replay(
     } else {
         Some(cookie_header(&jar))
     };
-    let receipt = match send_http(&spec, cookie.as_deref(), proxy.as_deref()).await {
-        Ok(r) => r,
+    let receipt = match send_http_resilient(&spec, cookie.as_deref(), proxy.as_deref()).await {
+        Ok((r, fallback)) => {
+            if let Some(reason) = fallback {
+                record_egress_fallback(&state, f.task_id, "verifier", proxy.as_deref(), &reason);
+            }
+            r
+        }
         Err(e) => {
             if let Some(p) = proxy.as_deref() {
                 record_proxy_failure(&state, p);

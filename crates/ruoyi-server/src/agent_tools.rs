@@ -23,7 +23,7 @@ use ruoyi_domain::{
     validate_finding, validate_scope_entry, version_in_range, wrap_untrusted,
 };
 use ruoyi_harness::http::{
-    HttpRequestSpec, build_login_body, cookie_header, merge_set_cookies, send_http,
+    HttpRequestSpec, build_login_body, cookie_header, merge_set_cookies, send_http_resilient,
 };
 use ruoyi_harness::{BashExecutor, MockBashExecutor, Receipt, ToolExecutor};
 use serde_json::{Value, json};
@@ -1801,8 +1801,23 @@ impl AgentToolExecutor {
                 "[concurrency_limited] Program Profile 并发上限 {maxc}，请稍后重试"
             ));
         }
-        let receipt = match send_http(&spec, cookie.as_deref(), proxy.as_deref()).await {
-            Ok(r) => r,
+        let receipt = match send_http_resilient(&spec, cookie.as_deref(), proxy.as_deref()).await {
+            Ok((r, fallback)) => {
+                if let Some(reason) = fallback {
+                    if let Some(p) = proxy.as_deref() {
+                        record_proxy_failure(&self.state, p);
+                    }
+                    record_activity(
+                        &self.state,
+                        self.task_id,
+                        "egress_fallback",
+                        &self.actor,
+                        &format!("出口代理不可用，已自动直连重试：{reason}"),
+                        json!({ "reason": reason, "url": &url }),
+                    );
+                }
+                r
+            }
             Err(e) => {
                 self.state.release_slot(self.task_id);
                 if let Some(p) = proxy.as_deref() {
@@ -1938,8 +1953,23 @@ impl AgentToolExecutor {
                 "[concurrency_limited] Program Profile 并发上限 {maxc}"
             ));
         }
-        let receipt = match send_http(&spec, None, proxy.as_deref()).await {
-            Ok(r) => r,
+        let receipt = match send_http_resilient(&spec, None, proxy.as_deref()).await {
+            Ok((r, fallback)) => {
+                if let Some(reason) = fallback {
+                    if let Some(p) = proxy.as_deref() {
+                        record_proxy_failure(&self.state, p);
+                    }
+                    record_activity(
+                        &self.state,
+                        self.task_id,
+                        "egress_fallback",
+                        &self.actor,
+                        &format!("出口代理不可用，登录请求已自动直连重试：{reason}"),
+                        json!({ "reason": reason, "url": &url }),
+                    );
+                }
+                r
+            }
             Err(e) => {
                 self.state.release_slot(self.task_id);
                 if let Some(p) = proxy.as_deref() {

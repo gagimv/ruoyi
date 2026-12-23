@@ -18,7 +18,8 @@ use ruoyi_domain::{
     validate_scope_entry,
 };
 use ruoyi_harness::http::{
-    HttpReceipt, HttpRequestSpec, build_login_body, cookie_header, merge_set_cookies, send_http,
+    HttpReceipt, HttpRequestSpec, build_login_body, cookie_header, merge_set_cookies,
+    send_http_resilient,
 };
 use ruoyi_store::db::parse_ids;
 use serde_json::{Value, json};
@@ -336,6 +337,27 @@ pub fn record_proxy_failure(state: &AppState, proxy_url: &str) {
     let _ = state.db.execute(
         "UPDATE biz_proxy SET enabled = 0, status = 'failed' WHERE url = ? AND fail_count >= 3",
         &[json!(proxy_url)],
+    );
+}
+
+/// 出口代理回退时调用：累计代理失败并写活动流水，便于线上诊断代理池健康度。
+pub fn record_egress_fallback(
+    state: &AppState,
+    task_id: i64,
+    actor: &str,
+    proxy: Option<&str>,
+    reason: &str,
+) {
+    if let Some(p) = proxy {
+        record_proxy_failure(state, p);
+    }
+    crate::engine::record_activity(
+        state,
+        task_id,
+        "egress_fallback",
+        actor,
+        &format!("出口代理不可用，已自动直连重试：{reason}"),
+        json!({ "reason": reason }),
     );
 }
 
@@ -747,8 +769,13 @@ pub async fn http_request(
             "[concurrency_limited] Program Profile 并发上限 {maxc}，请稍后重试"
         )));
     }
-    let receipt = match send_http(&spec, cookie.as_deref(), proxy.as_deref()).await {
-        Ok(r) => r,
+    let receipt = match send_http_resilient(&spec, cookie.as_deref(), proxy.as_deref()).await {
+        Ok((r, fallback)) => {
+            if let Some(reason) = fallback {
+                record_egress_fallback(&state, task_id, &user.user_name, proxy.as_deref(), &reason);
+            }
+            r
+        }
         Err(e) => {
             state.release_slot(task_id);
             if let Some(p) = proxy.as_deref() {
@@ -863,8 +890,13 @@ pub async fn http_login(
             "[concurrency_limited] Program Profile 并发上限 {maxc}，请稍后重试"
         )));
     }
-    let receipt = match send_http(&spec, None, proxy.as_deref()).await {
-        Ok(r) => r,
+    let receipt = match send_http_resilient(&spec, None, proxy.as_deref()).await {
+        Ok((r, fallback)) => {
+            if let Some(reason) = fallback {
+                record_egress_fallback(&state, task_id, &user.user_name, proxy.as_deref(), &reason);
+            }
+            r
+        }
         Err(e) => {
             state.release_slot(task_id);
             if let Some(p) = proxy.as_deref() {
@@ -1059,8 +1091,13 @@ pub async fn traffic_replay(
     } else {
         Some(cookie_header(&jar))
     };
-    let receipt = match send_http(&spec, cookie.as_deref(), proxy.as_deref()).await {
-        Ok(r) => r,
+    let receipt = match send_http_resilient(&spec, cookie.as_deref(), proxy.as_deref()).await {
+        Ok((r, fallback)) => {
+            if let Some(reason) = fallback {
+                record_egress_fallback(&state, task_id, &user.user_name, proxy.as_deref(), &reason);
+            }
+            r
+        }
         Err(e) => {
             if let Some(p) = proxy.as_deref() {
                 record_proxy_failure(&state, p);
@@ -1928,9 +1965,12 @@ pub async fn credential_check(
             timeout_s: 15,
         };
         let proxy = pick_proxy(&state)?;
-        let receipt = send_http(&spec, None, proxy.as_deref())
+        let (receipt, fallback) = send_http_resilient(&spec, None, proxy.as_deref())
             .await
             .map_err(ApiError::error)?;
+        if let Some(reason) = fallback {
+            record_egress_fallback(&state, task_id, &user.user_name, proxy.as_deref(), &reason);
+        }
         let session = format!("cred-{credential_id}");
         let mut jar = load_cookies(&state, task_id, &session);
         merge_set_cookies(&mut jar, &receipt.set_cookies);

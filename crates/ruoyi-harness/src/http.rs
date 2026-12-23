@@ -220,6 +220,61 @@ pub async fn send_http(
     })
 }
 
+/// 判断响应是否更像「代理层失败」而非目标业务响应：
+/// - 407 Proxy Authentication Required（代理要求认证）
+/// - 403 + `x-content-type-options: nosniff` + 纯文本 `Forbidden`/空正文（Go 代理/网关拒绝）
+/// - 501/502/503/504 + 小体积纯文本/空正文（免费代理/网关自身错误，非目标 HTML 错误页）
+///
+/// 免费代理池常见返回 `Forbidden\n`（Go `http.Error` 风格）或 502/503/504 纯文本，
+/// 若不做识别，目标请求会被误判为 403/50x 导致登录/接口测试全盘失败。
+pub fn looks_like_proxy_failure(r: &HttpReceipt) -> bool {
+    let small_plain = r.body_len <= 256 && !r.body.contains('<');
+    match r.status_code {
+        407 => true,
+        403 => {
+            let nosniff = r.headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("x-content-type-options")
+                    && v.trim().eq_ignore_ascii_case("nosniff")
+            });
+            let body = r.body.trim();
+            nosniff && (body.is_empty() || body.eq_ignore_ascii_case("forbidden"))
+        }
+        501..=504 => small_plain,
+        _ => false,
+    }
+}
+
+/// 带直连回退的 HTTP 发送：先按 `proxy` 出网；若命中代理层失败特征（或代理连接失败），
+/// 自动直连重试一次。返回 `(回执, 代理失败原因)`：走代理成功时原因为 `None`。
+pub async fn send_http_resilient(
+    spec: &HttpRequestSpec,
+    cookie_header: Option<&str>,
+    proxy: Option<&str>,
+) -> Result<(HttpReceipt, Option<String>), String> {
+    let Some(p) = proxy.filter(|p| !p.trim().is_empty()) else {
+        return send_http(spec, cookie_header, None)
+            .await
+            .map(|r| (r, None));
+    };
+    match send_http(spec, cookie_header, Some(p)).await {
+        Ok(r) if !looks_like_proxy_failure(&r) => Ok((r, None)),
+        Ok(r) => {
+            let reason = format!("出口代理 {p} 返回疑似代理层错误 HTTP {}", r.status_code);
+            match send_http(spec, cookie_header, None).await {
+                Ok(d) => Ok((d, Some(reason))),
+                Err(e) => Err(format!("{reason}；直连重试失败: {e}")),
+            }
+        }
+        Err(e) => {
+            let reason = format!("出口代理 {p} 请求失败: {e}");
+            match send_http(spec, cookie_header, None).await {
+                Ok(d) => Ok((d, Some(reason))),
+                Err(e2) => Err(format!("{reason}；直连重试失败: {e2}")),
+            }
+        }
+    }
+}
+
 /// 把 `Set-Cookie` 响应头合并进 cookie 列表（按 name 覆盖，保留 path 之外的最小语义）。
 pub fn merge_set_cookies(jar: &mut Vec<(String, String)>, set_cookies: &[String]) {
     for sc in set_cookies {
@@ -299,6 +354,53 @@ fn urlencode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_failure_signatures() {
+        let mk = |code: i64, headers: Vec<(&str, &str)>, body: &str| HttpReceipt {
+            url: "http://example.test/".into(),
+            method: "GET".into(),
+            status_code: code,
+            headers: headers
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            set_cookies: vec![],
+            body: body.to_string(),
+            body_len: body.len(),
+            body_sha256: String::new(),
+            elapsed_ms: 1,
+        };
+        // Go 风格代理拒绝：403 + nosniff + 纯文本 Forbidden
+        assert!(looks_like_proxy_failure(&mk(
+            403,
+            vec![
+                ("content-type", "text/plain; charset=utf-8"),
+                ("x-content-type-options", "nosniff")
+            ],
+            "Forbidden\n"
+        )));
+        // 目标自己的 HTML/JSON 403 不是代理层失败
+        assert!(!looks_like_proxy_failure(&mk(
+            403,
+            vec![("content-type", "text/html")],
+            "<html>Forbidden</html>"
+        )));
+        assert!(!looks_like_proxy_failure(&mk(
+            403,
+            vec![],
+            "{\"code\":403,\"msg\":\"无权限\"}"
+        )));
+        assert!(looks_like_proxy_failure(&mk(407, vec![], "")));
+        assert!(looks_like_proxy_failure(&mk(502, vec![], "Bad Gateway")));
+        assert!(!looks_like_proxy_failure(&mk(
+            502,
+            vec![("content-type", "text/html")],
+            "<html>502 Bad Gateway</html>"
+        )));
+        assert!(!looks_like_proxy_failure(&mk(404, vec![], "Not Found")));
+        assert!(!looks_like_proxy_failure(&mk(200, vec![], "ok")));
+    }
 
     #[test]
     fn cookie_jar_merges_and_formats() {

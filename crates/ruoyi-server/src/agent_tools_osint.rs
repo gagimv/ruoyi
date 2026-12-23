@@ -3336,8 +3336,23 @@ impl AgentToolExecutor {
                     stopped_reason = Some("concurrency_limited".into());
                     break 'users;
                 }
-                let receipt = match send_http(&spec, None, proxy.as_deref()).await {
-                    Ok(r) => r,
+                let receipt = match send_http_resilient(&spec, None, proxy.as_deref()).await {
+                    Ok((r, fallback)) => {
+                        if let Some(reason) = fallback {
+                            if let Some(p) = proxy.as_deref() {
+                                record_proxy_failure(&self.state, p);
+                            }
+                            record_activity(
+                                &self.state,
+                                self.task_id,
+                                "egress_fallback",
+                                &self.actor,
+                                &format!("出口代理不可用，已自动直连重试：{reason}"),
+                                json!({ "reason": reason }),
+                            );
+                        }
+                        r
+                    }
                     Err(e) => {
                         self.state.release_slot(self.task_id);
                         if let Some(p) = proxy.as_deref() {
