@@ -1501,7 +1501,7 @@ views.workbench = async (el, params = {}) => {
     const t = d.task || {};
     const e = d.engine || {};
     const b = d.budget || {};
-    return statusBadge(t.status) + badge("进度 " + (t.progress ?? 0) + "%", "tier") + badge("引擎 " + (e.running ? e.phase || "running" : "空闲"), e.running ? "st-completed" : "tier") + badge("轮次 " + (e.round ?? t.engineRounds ?? 0) + " / " + (t.maxRounds ?? 4), "tier") +
+    return statusBadge(t.status) + badge("进度 " + (t.progress ?? 0) + "%", "tier") + badge("引擎 " + (e.running ? e.phase || "running" : "空闲"), e.running ? "st-completed" : "tier") + badge("轮次 " + (e.round ?? t.engineRounds ?? 0) + " / " + (t.maxRounds ?? 80), "tier") +
       (e.paused ? badge("已暂停", "tier") : "") +
       (t.stopReason ? badge("停止原因 " + t.stopReason, "tier") : "") +
       (b.tokenBudget > 0 ? badge("预算 " + Math.round((b.ratio || 0) * 100) + "%", (b.exceeded ? "st-failed" : "tier")) : "") +
