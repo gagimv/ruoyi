@@ -258,6 +258,7 @@
   "settings.logs.hint": "메모리 로그 링을 매 tick DB에 저장; 재시작 후에도 유지",
   "settings.diag.title": "런타임 정보 및 진단",
   "settings.diag.export": "진단 패키지 zip 내보내기",
+  "settings.diag.fullBackup": "전체 평문 백업 zip",
   "settings.diag.checkUpdate": "업데이트 확인",
   "settings.diag.otel": "OTLP 엔드포인트",
   "settings.diag.updateUrl": "업데이트 소스",

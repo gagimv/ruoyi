@@ -258,6 +258,7 @@
   "settings.logs.hint": "内存日志环每 tick 落库；重启不丢失",
   "settings.diag.title": "运行信息与诊断",
   "settings.diag.export": "导出诊断包 zip",
+  "settings.diag.fullBackup": "全量明文备份 zip",
   "settings.diag.checkUpdate": "检查更新",
   "settings.diag.otel": "OTLP 端点",
   "settings.diag.updateUrl": "更新源",

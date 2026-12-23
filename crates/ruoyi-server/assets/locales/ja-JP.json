@@ -258,6 +258,7 @@
   "settings.logs.hint": "メモリ ログ リングを毎 tick DB に保存。再起動でも失われません",
   "settings.diag.title": "実行情報と診断",
   "settings.diag.export": "診断パッケージ zip をエクスポート",
+  "settings.diag.fullBackup": "全量平文バックアップ zip",
   "settings.diag.checkUpdate": "更新を確認",
   "settings.diag.otel": "OTLP エンドポイント",
   "settings.diag.updateUrl": "更新ソース",

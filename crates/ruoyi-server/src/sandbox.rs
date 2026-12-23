@@ -241,6 +241,14 @@ async fn ensure_inner(
     if let Err(e) = std::fs::create_dir_all(&workdir) {
         return Err(format!("[sandbox] 创建任务工作目录失败：{e}"));
     }
+    // 容器默认以 root 运行但已 `--cap-drop ALL`（无 DAC_OVERRIDE），若宿主机工作目录由
+    // 非 root 进程创建（如 CI runner / 以普通用户运行的 API），容器内将无法写入挂载目录；
+    // 这里显式放开目录权限，保证容器可写（容器内文件系统其余部分仍为只读）。
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&workdir, std::fs::Permissions::from_mode(0o777));
+    }
     // 残留容器（已退出/配置变更）先清理
     remove_container(&name).await;
     let extra = validate_extra_args(extra_args)?;

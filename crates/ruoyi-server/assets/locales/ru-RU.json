@@ -258,6 +258,7 @@
   "settings.logs.hint": "Кольцевой буфер сбрасывается в БД каждый tick; переживает перезапуск",
   "settings.diag.title": "Информация и диагностика",
   "settings.diag.export": "Экспорт диагностики zip",
+  "settings.diag.fullBackup": "Полный резервный архив в открытом виде zip",
   "settings.diag.checkUpdate": "Проверить обновления",
   "settings.diag.otel": "OTLP эндпоинт",
   "settings.diag.updateUrl": "Источник обновлений",

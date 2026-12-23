@@ -258,6 +258,7 @@
   "settings.logs.hint": "In-memory ring flushed to DB every tick; survives restarts",
   "settings.diag.title": "Runtime info & diagnostics",
   "settings.diag.export": "Export diagnostics zip",
+  "settings.diag.fullBackup": "Full plaintext backup zip",
   "settings.diag.checkUpdate": "Check for updates",
   "settings.diag.otel": "OTLP endpoint",
   "settings.diag.updateUrl": "Update source",
