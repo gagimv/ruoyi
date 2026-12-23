@@ -41,6 +41,13 @@ fn test_state() -> (AppState, PathBuf) {
         &[],
     )
     .unwrap();
+    // 本测试验证严格模式下的范围拦截与策略：默认开放授权（biz.scope.enforce=false）下
+    // 任意目标都视为已授权，需显式开启强制校验。
+    db.execute(
+        "UPDATE sys_config SET config_value = 'true' WHERE config_key = 'biz.scope.enforce'",
+        &[],
+    )
+    .unwrap();
     let cfg = AppConfig {
         pg_dsn: test_dsn(),
         data_dir: dir.join("data"),
