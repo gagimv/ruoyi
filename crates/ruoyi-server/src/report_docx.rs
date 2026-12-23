@@ -368,6 +368,7 @@ fn render_burp_png(chrome: &str, html: &str) -> Option<Vec<u8>> {
     std::fs::create_dir_all(&dir).ok()?;
     let html_path = dir.join("burp.html");
     let png_path = dir.join("shot.png");
+    let profile_dir = dir.join("profile");
     std::fs::write(&html_path, html.as_bytes()).ok()?;
     let url = {
         let p = html_path.to_string_lossy().replace('\\', "/");
@@ -377,15 +378,21 @@ fn render_burp_png(chrome: &str, html: &str) -> Option<Vec<u8>> {
             format!("file:///{p}")
         }
     };
+    // 注意：Chromium 命令行只识别 `--switch=value` 形式；`--screenshot <path>` 这种
+    // 分开写法会把路径当成普通参数，导致截图写到默认位置而取不到 PNG。
+    let shot_arg = format!("--screenshot={}", png_path.to_string_lossy());
+    let profile_arg = format!("--user-data-dir={}", profile_dir.to_string_lossy());
     let mut child = Command::new(chrome)
         .args([
             "--headless",
             "--no-sandbox",
             "--disable-gpu",
             "--disable-dev-shm-usage",
+            "--disable-extensions",
+            "--no-first-run",
             "--hide-scrollbars",
-            "--screenshot",
-            &png_path.to_string_lossy(),
+            &profile_arg,
+            &shot_arg,
             "--window-size=1200,900",
             &url,
         ])
