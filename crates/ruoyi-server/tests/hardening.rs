@@ -784,9 +784,11 @@ async fn plaintext_full_backup_exports_all_tables_and_files() {
         !raw.contains("enc:v1:"),
         "ciphertext must not remain in backup"
     );
+    // 审计流水（biz_audit）中的敏感字段本身以 ****** 脱敏落库，全量备份按原样导出，
+    // 因此不能对整包断言不含 ******；这里校验目标配置值的脱敏形态未出现。
     assert!(
-        !raw.contains("******"),
-        "masked values must not appear in backup"
+        !raw.contains("******3456"),
+        "sensitive config value must not be masked in backup"
     );
 
     // 4) 关闭明文模式后：全量备份接口仍必须成功，且内容继续为明文、不抽样
@@ -829,9 +831,11 @@ async fn plaintext_full_backup_exports_all_tables_and_files() {
         !raw.contains("enc:v1:"),
         "ciphertext must not remain in backup"
     );
+    // 审计流水（biz_audit）中的敏感字段本身以 ****** 脱敏落库，全量备份按原样导出，
+    // 因此不能对整包断言不含 ******；这里校验目标配置值的脱敏形态未出现。
     assert!(
-        !raw.contains("******"),
-        "masked values must not appear in backup"
+        !raw.contains("******3456"),
+        "sensitive config value must not be masked in backup"
     );
 
     state
