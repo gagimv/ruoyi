@@ -231,6 +231,9 @@ impl Db {
                 "biz_intent",
                 "biz_asset",
                 "biz_finding",
+                "biz_finding_traffic",
+                "biz_finding_retest",
+                "biz_traffic",
                 "biz_evidence",
                 "biz_scope",
                 "biz_scope_violation",
@@ -238,6 +241,9 @@ impl Db {
                 "biz_report",
                 "biz_babel_message",
                 "biz_token_usage",
+                "biz_activity",
+                "biz_graph_edge",
+                "biz_graph_node",
             ] {
                 self.delete_where(table, "task_id = ?", &[json!(id)])?;
             }
