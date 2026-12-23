@@ -14,7 +14,23 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-pub const DEFAULT_SHOT_CAP: usize = 24;
+pub const DEFAULT_SHOT_CAP: usize = 60;
+pub const MAX_SHOT_CAP: usize = 300;
+
+/// 解析报告截图上限：query 参数 `shots` 优先，其次系统设置 `biz.report.shot_cap`，
+/// 最后使用默认值 60；上限 300（避免单份报告过大 / 渲染超时）。
+pub fn resolve_shot_cap(state: &AppState, query: Option<&str>) -> usize {
+    let from_q = query.and_then(|s| s.trim().parse::<usize>().ok());
+    let from_cfg = state
+        .settings
+        .lock()
+        .get("biz.report.shot_cap")
+        .and_then(|v| v.trim().parse::<usize>().ok());
+    from_q
+        .or(from_cfg)
+        .unwrap_or(DEFAULT_SHOT_CAP)
+        .min(MAX_SHOT_CAP)
+}
 
 struct TrafficStep {
     index: usize,

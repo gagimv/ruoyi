@@ -650,10 +650,8 @@ pub async fn report_export(
         .into_response());
     }
     if fmt == "docx" {
-        let shot_cap = q
-            .get("shots")
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(crate::report_docx::DEFAULT_SHOT_CAP);
+        let shot_cap =
+            crate::report_docx::resolve_shot_cap(&state, q.get("shots").map(|s| s.as_str()));
         let task = state
             .db
             .get_task(r.task_id)

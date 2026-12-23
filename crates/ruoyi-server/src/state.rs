@@ -441,11 +441,40 @@ impl EngineRegistry {
 
 // ==================== LLM 多通道池运行态 ====================
 
+/// 单通道健康状态（对齐原版 llmpool：确定性硬错误立即熔断，瞬时错误连续 3 次熔断，
+/// 冷却阶梯 1 分钟 → 5 分钟 → 30 分钟）。
+#[derive(Default, Clone, Debug)]
+pub struct LlmProfileHealth {
+    /// 连续瞬时失败次数（硬错误会立即计入熔断，不累积在这里）
+    pub fails: u32,
+    /// 累计熔断次数（决定冷却阶梯）
+    pub trips: u32,
+    /// 冷却截止时间戳（Unix 秒，0=未冷却）
+    pub open_until: i64,
+    pub last_error: String,
+    pub last_at: i64,
+}
+
+impl LlmProfileHealth {
+    pub fn is_open(&self, now: i64) -> bool {
+        self.open_until > now
+    }
+}
+
+/// 熔断冷却阶梯（秒）：第 1 次 1 分钟，第 2 次 5 分钟，之后 30 分钟。
+pub fn llm_cooldown_ladder(trips: u32) -> i64 {
+    match trips {
+        0 | 1 => 60,
+        2 => 300,
+        _ => 1800,
+    }
+}
+
 #[derive(Default)]
 pub struct LlmPoolState {
     pub rr: AtomicUsize,
-    /// profile_id -> (连续失败次数, 冷却截止时间戳)
-    pub fail: Mutex<HashMap<i64, (u32, i64)>>,
+    /// profile_id -> 健康状态
+    pub fail: Mutex<HashMap<i64, LlmProfileHealth>>,
 }
 
 impl LlmPoolState {
@@ -462,23 +491,49 @@ impl LlmPoolState {
     pub fn is_cooling(&self, profile_id: i64) -> bool {
         let map = self.fail.lock();
         map.get(&profile_id)
-            .map(|(_, until)| *until > ruoyi_core::time::now_ts())
+            .map(|h| h.is_open(ruoyi_core::time::now_ts()))
             .unwrap_or(false)
+    }
+    /// 冷却剩余秒数（0=未冷却）。
+    pub fn cooldown_secs(&self, profile_id: i64) -> i64 {
+        let now = ruoyi_core::time::now_ts();
+        let map = self.fail.lock();
+        map.get(&profile_id)
+            .map(|h| (h.open_until - now).max(0))
+            .unwrap_or(0)
+    }
+    /// 读取健康快照（供通道池状态接口展示）。
+    pub fn health(&self, profile_id: i64) -> LlmProfileHealth {
+        self.fail
+            .lock()
+            .get(&profile_id)
+            .cloned()
+            .unwrap_or_default()
     }
     pub fn record_success(&self, profile_id: i64) {
         self.fail.lock().remove(&profile_id);
     }
-    /// 返回是否触发熔断冷却（连续失败 >= 3 次冷却 60 秒）。
-    pub fn record_failure(&self, profile_id: i64) -> bool {
+    /// 记录一次失败；返回本次触发的冷却秒数（未熔断返回 None）。
+    /// `hard=true`：认证/权限/额度等确定性硬错误，首次即熔断；
+    /// `hard=false`：超时/5xx/限流等瞬时错误，连续 3 次才熔断。
+    pub fn record_failure(&self, profile_id: i64, hard: bool, err: &str) -> Option<i64> {
+        let now = ruoyi_core::time::now_ts();
         let mut map = self.fail.lock();
-        let entry = map.entry(profile_id).or_insert((0, 0));
-        entry.0 += 1;
-        if entry.0 >= 3 {
-            entry.1 = ruoyi_core::time::now_ts() + 60;
-            entry.0 = 0;
-            return true;
+        let entry = map.entry(profile_id).or_default();
+        entry.last_error = err.chars().take(300).collect();
+        entry.last_at = now;
+        if entry.open_until <= now {
+            entry.open_until = 0;
         }
-        false
+        entry.fails += 1;
+        if hard || entry.fails >= 3 {
+            entry.trips += 1;
+            let secs = llm_cooldown_ladder(entry.trips);
+            entry.open_until = now + secs;
+            entry.fails = 0;
+            return Some(secs);
+        }
+        None
     }
     pub fn reset(&self) {
         self.fail.lock().clear();

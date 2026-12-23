@@ -1345,7 +1345,7 @@ async fn execute_intent(
         Err(e) => {
             // 把真实错误（含通道名与 HTTP 状态码）透传给引擎收尾，避免只显示
             // 笼统的 "LLM 通道池全部失败"，用户无法据此修正通道配置。
-            let fatal = crate::llm::is_fatal_llm_error(&e);
+            let fatal = crate::llm::is_fatal_llm_pool_error(&e);
             {
                 let mut slot = last_error.lock().unwrap_or_else(|p| p.into_inner());
                 if slot.is_empty() || fatal {
@@ -1357,6 +1357,7 @@ async fn execute_intent(
             // 认证/权限硬错误（401/403）不再重试，避免整任务无意义地空转三轮。
             let llm_unavailable = !fatal
                 && (e.contains("LLM 通道池全部失败")
+                    || e.contains("配置链已耗尽")
                     || e.contains("未配置可用的 LLM 通道")
                     || crate::llm::is_transient_llm_error(&e));
             if llm_unavailable {
@@ -1642,7 +1643,7 @@ async fn run_engine(
                 .count();
             if open == 0 {
                 // Planner 因认证/权限硬错误失败：换通道才能恢复，直接明确失败原因。
-                if round_llm_failed && crate::llm::is_fatal_llm_error(&last_llm_error) {
+                if round_llm_failed && crate::llm::is_fatal_llm_pool_error(&last_llm_error) {
                     final_status = "failed";
                     let short: String = last_llm_error.chars().take(240).collect();
                     stop_reason = format!("llm_auth_error: {short}");
@@ -1819,12 +1820,12 @@ async fn run_engine(
                 .clone();
             if !worker_error.is_empty()
                 && (last_llm_error.is_empty()
-                    || crate::llm::is_fatal_llm_error(&worker_error)
-                    || !crate::llm::is_fatal_llm_error(&last_llm_error))
+                    || crate::llm::is_fatal_llm_pool_error(&worker_error)
+                    || !crate::llm::is_fatal_llm_pool_error(&last_llm_error))
             {
                 last_llm_error = worker_error;
             }
-            if crate::llm::is_fatal_llm_error(&last_llm_error) {
+            if crate::llm::is_fatal_llm_pool_error(&last_llm_error) {
                 round_llm_failed = true;
             }
             if (llm_failed_any || round_llm_failed) && last_llm_error.is_empty() {
@@ -1839,7 +1840,7 @@ async fn run_engine(
                 .unwrap_or(0);
             // 认证/权限硬错误（401/403）：即使本轮有部分意图完成，也必须立即终止，
             // 因为后续轮次仍会撞上同一堵墙，只会继续烧 token 和时间。
-            if round_llm_failed && crate::llm::is_fatal_llm_error(&last_llm_error) {
+            if round_llm_failed && crate::llm::is_fatal_llm_pool_error(&last_llm_error) {
                 final_status = "failed";
                 let short: String = last_llm_error.chars().take(240).collect();
                 stop_reason = format!("llm_auth_error: {short}");
