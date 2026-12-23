@@ -621,7 +621,7 @@ async fn plan_round(
         let req = ModelRequest {
             model: "planner".into(),
             system: format!(
-                "{planner_prompt}\n基于任务图谱索引、已登记事实与未达成目标，输出 1-4 条新的中文探索意图，每行一条，不要编号与多余解释。不要重复已完成的意图。{wildcard_note}\n{PLANNER_EASY_FIRST_RULE}\n{PLANNER_QUALITY_RULE}"
+                "{planner_prompt}\n基于任务图谱索引、已登记事实与未达成目标，输出 1-4 条新的中文探索意图，每行一条，不要编号与多余解释。不要重复已完成的意图。即使目标闸门已达成，只要还有未覆盖的攻击面（越权/IDOR、支付与资金逻辑、验证码/密码重置、文件上传/读取、注入、SSRF、配置泄露等）或已登记事实指向的深挖方向，必须继续输出新意图；只有在所有可测方向都已 exhausted 且无新线索时才停止产出。{wildcard_note}\n{PLANNER_EASY_FIRST_RULE}\n{PLANNER_QUALITY_RULE}"
             ),
             messages: vec![TranscriptMessage::user(format!(
                 "任务目标：{}\n授权目标：{}\n{}\n{}\n{}\n未达成目标：{}\n已有意图：{}\n请输出下一轮意图（每行一条，必须具体到接口/账号/验证方法与成功判据）。",
@@ -639,7 +639,7 @@ async fn plan_round(
                     format!("\n{failed_txt}")
                 },
                 if unmet.is_empty() {
-                    "无".into()
+                    "无（目标闸门已达成，但探索尚未收敛：请基于已登记事实与契约清单，继续规划尚未覆盖的攻击面与业务接口深挖意图，不要原样重复已 exhausted 的意图）".into()
                 } else {
                     unmet.join("；")
                 },
@@ -1637,6 +1637,37 @@ async fn execute_intent(
     }
 }
 
+/// 原版 auto_finish 判定（纯函数，便于单测）：
+/// 最大轮数硬上限 → 最小轮数门槛 → 无待执行意图且连续无新增达到阈值。
+pub fn evaluate_auto_finish(
+    round: i64,
+    idle_rounds: i64,
+    active: i64,
+    progressed: bool,
+    min_rounds: i64,
+    idle_threshold: i64,
+    max_rounds: i64,
+) -> Option<(&'static str, String)> {
+    if max_rounds > 0 && round >= max_rounds {
+        return Some(("auto_rounds", format!("达到最大规划轮数 {max_rounds}")));
+    }
+    if round < min_rounds {
+        return None;
+    }
+    if progressed || active > 0 {
+        return None;
+    }
+    if idle_rounds >= idle_threshold {
+        return Some((
+            "auto_idle",
+            format!(
+                "连续 {idle_rounds} 轮无新增事实/漏洞且无待执行意图（第 {round} 轮，最小轮数 {min_rounds}）"
+            ),
+        ));
+    }
+    None
+}
+
 async fn run_engine(
     state: AppState,
     task_id: i64,
@@ -1710,6 +1741,42 @@ async fn run_engine(
     let mut round: i64 = 0;
     let mut worker_seq = 0usize;
     let mut stopped = false;
+    // 对齐原版 auto_finish：默认最小轮数 5、连续 3 轮无新增事实/漏洞才允许收尾
+    // （可由系统设置 biz.auto_finish_min_rounds / biz.auto_finish_idle_rounds 覆盖），
+    // 避免「一个高危漏洞就让目标闸门达成、第一轮后直接结束」。
+    let (auto_min_rounds, auto_idle_rounds) = {
+        let s = state.settings.lock();
+        let min = s
+            .get("biz.auto_finish_min_rounds")
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .map(|n| n.clamp(1, 50))
+            .unwrap_or(5);
+        let idle = s
+            .get("biz.auto_finish_idle_rounds")
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .map(|n| n.clamp(2, 20))
+            .unwrap_or(3);
+        (min, idle)
+    };
+    let count_progress = |st: &AppState, tid: i64| -> (i64, i64) {
+        let facts = st
+            .db
+            .query_i64(
+                "SELECT COUNT(*) FROM biz_evidence WHERE task_id = ? AND kind = 'fact'",
+                &[json!(tid)],
+            )
+            .unwrap_or(0);
+        let findings = st
+            .db
+            .query_i64(
+                "SELECT COUNT(*) FROM biz_finding WHERE task_id = ?",
+                &[json!(tid)],
+            )
+            .unwrap_or(0);
+        (facts, findings)
+    };
+    let (mut progress_facts, mut progress_findings) = count_progress(&state, task_id);
+    let mut idle_rounds: i64 = 0;
     // 任务级 LLM 不可用退避阶梯（秒）：1 → 3 → 5 → 30 分钟；全部重试仍失败才终止任务。
     const LLM_RETRY_LADDER_SECS: [u64; 4] = [60, 180, 300, 1800];
     let mut llm_retry_idx: usize = 0;
@@ -1795,23 +1862,10 @@ async fn run_engine(
             }
         }
 
-        // 轮间目标闸门：全部达成则收束（先执行完本轮已规划的意图）
+        // 轮间目标闸门：仅用于向 Planner 展示进度；是否收束由原版 auto_finish 判据
+        // （最小轮数 + 连续无新增且无待执行意图 / 最大轮数）决定，避免一个高危漏洞
+        // 就让任务在第一轮后提前结束。
         let (gate_now, all_met_now) = evaluate_and_persist_gate(&state, task_id);
-        if all_met_now && round > 1 {
-            record_activity(
-                &state,
-                task_id,
-                "goal_gate",
-                "planner",
-                &format!(
-                    "目标闸门：{}/{} 达成，事件驱动循环收束",
-                    gate_now.len(),
-                    gate_now.len()
-                ),
-                json!({ "results": gate_now, "round": round }),
-            );
-            break;
-        }
 
         // 规划（无待执行意图时）
         *handle.phase.lock() = "planning".into();
@@ -1850,9 +1904,6 @@ async fn run_engine(
                 // 任务级退避阶梯（1/3/5/30 分钟）重试。
                 if !round_llm_failed {
                     if all_met_now || round >= max_rounds {
-                        break;
-                    }
-                    if gate_now.iter().all(|g| g.met) || gate_now.is_empty() {
                         break;
                     }
                     final_status = "timeout";
@@ -1953,7 +2004,7 @@ async fn run_engine(
             let mut prepared: Vec<(String, Intent)> = Vec::new();
             for mut intent in claimable.into_iter().take(worker_conc) {
                 worker_seq += 1;
-                let worker = format!("worker-{}", ((worker_seq - 1) % 3) + 1);
+                let worker = format!("worker-{}", ((worker_seq - 1) % worker_conc) + 1);
                 intent.state = "claimed".into();
                 intent.worker = worker.clone();
                 let _ = state.db.update_intent(&intent);
@@ -2139,35 +2190,80 @@ async fn run_engine(
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
 
-        // 一轮结束：评估目标闸门，未达成且还有轮次则事件驱动进入下一轮
+        // 一轮结束：按原版 auto_finish 判据决定是否收束
+        //  - auto_rounds：达到最大轮数（硬上限）
+        //  - auto_idle：达到最小轮数后，连续 N 轮无新增事实/漏洞且无待执行意图
         let (gate_after, all_met_after) = evaluate_and_persist_gate(&state, task_id);
-        if all_met_after {
-            break;
+        let (facts_now, findings_now) = count_progress(&state, task_id);
+        let progressed = facts_now > progress_facts || findings_now > progress_findings;
+        progress_facts = facts_now;
+        progress_findings = findings_now;
+        if progressed {
+            idle_rounds = 0;
+        }
+        let active = state
+            .db
+            .query_i64(
+                "SELECT COUNT(*) FROM biz_intent WHERE task_id = ? AND state IN ('open','pending','claimed')",
+                &[json!(task_id)],
+            )
+            .unwrap_or(0);
+        if active == 0 && !progressed {
+            idle_rounds += 1;
         }
         let unmet_n = gate_after.iter().filter(|g| !g.met).count();
-        if round < max_rounds {
+        let settle = evaluate_auto_finish(
+            round,
+            idle_rounds,
+            active,
+            progressed,
+            auto_min_rounds,
+            auto_idle_rounds,
+            max_rounds,
+        );
+        if let Some((reason, detail)) = settle {
+            if all_met_after {
+                stop_reason = reason.to_string();
+            } else {
+                final_status = "timeout";
+                stop_reason = "goals_unmet".into();
+            }
             record_activity(
                 &state,
                 task_id,
-                "round_complete",
-                "planner",
+                "auto_finish",
+                "engine",
                 &format!(
-                    "第 {round} 轮完成：目标未全部达成（未达成 {unmet_n} 项），唤醒 Planner 进入下一轮"
+                    "自主探索收尾（{reason}）：{detail}；累计事实 {facts_now} 条 / 漏洞 {findings_now} 个"
                 ),
-                json!({ "round": round, "unmet": unmet_n }),
+                json!({
+                    "reason": reason,
+                    "round": round,
+                    "idleRounds": idle_rounds,
+                    "facts": facts_now,
+                    "findings": findings_now,
+                    "unmet": unmet_n
+                }),
             );
-        } else {
-            final_status = "timeout";
-            stop_reason = "goals_unmet".into();
-            record_activity(
-                &state,
-                task_id,
-                "round_limit",
-                "planner",
-                &format!("达到最大轮次 {max_rounds}，仍有 {unmet_n} 项目标未达成"),
-                json!({ "round": round, "unmet": unmet_n }),
-            );
+            break;
         }
+        record_activity(
+            &state,
+            task_id,
+            "round_complete",
+            "planner",
+            &format!(
+                "第 {round} 轮完成：累计事实 {facts_now} 条 / 漏洞 {findings_now} 个，连续无新增 {idle_rounds} 轮，唤醒 Planner 进入下一轮"
+            ),
+            json!({
+                "round": round,
+                "facts": facts_now,
+                "findings": findings_now,
+                "idleRounds": idle_rounds,
+                "active": active,
+                "unmet": unmet_n
+            }),
+        );
     }
 
     // ---------- 收尾：LLM 不可用直接失败（不生成误导性的空报告） ----------
@@ -2435,4 +2531,26 @@ pub fn engine_status(state: &AppState, task_id: i64) -> Result<Value, ApiError> 
         "goals": goals,
         "activities": activities
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::evaluate_auto_finish;
+
+    #[test]
+    fn auto_finish_requires_min_rounds_and_idle_without_active_intents() {
+        // 第一轮就达成目标闸门也不能收尾（最小轮数 5）
+        assert!(evaluate_auto_finish(1, 0, 0, false, 5, 3, 80).is_none());
+        // 未到最小轮数即使 idle 很多也不收
+        assert!(evaluate_auto_finish(4, 9, 0, false, 5, 3, 80).is_none());
+        // 有新增进度 / 还有待执行意图 → 继续
+        assert!(evaluate_auto_finish(6, 3, 0, true, 5, 3, 80).is_none());
+        assert!(evaluate_auto_finish(6, 3, 1, false, 5, 3, 80).is_none());
+        // 最小轮数后连续 3 轮无新增且无活跃意图 → auto_idle
+        let (r, _) = evaluate_auto_finish(8, 3, 0, false, 5, 3, 80).unwrap();
+        assert_eq!(r, "auto_idle");
+        // 达到最大轮数 → auto_rounds（硬上限）
+        let (r2, _) = evaluate_auto_finish(80, 0, 2, true, 5, 3, 80).unwrap();
+        assert_eq!(r2, "auto_rounds");
+    }
 }
