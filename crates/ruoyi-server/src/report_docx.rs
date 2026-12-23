@@ -1,9 +1,9 @@
 //! Word 报告导出（每步带 HTTP 数据包与 Burp 风格截图）。
 //!
-//! - 每个漏洞的每个验证步骤都输出：完整 HTTP 请求/响应数据包（头 + 正文预览）
-//!   + 按 Burp Suite Repeater 浅色主题渲染的截图（由服务端 chrome-headless-shell /
-//!   Chromium 渲染，无需本机安装 Burp；找不到浏览器时优雅降级为仅数据包文本）。
-//! - 纯标准库 + 现有 OOXML 生成器实现，零新增依赖。
+//! 每个漏洞的每个验证步骤都输出：完整 HTTP 请求/响应数据包（头 + 正文预览）+
+//! 按 Burp Suite Repeater 浅色主题渲染的截图（由服务端 chrome-headless-shell /
+//! Chromium 渲染，无需本机安装 Burp；找不到浏览器时优雅降级为仅数据包文本）。
+//! 纯标准库 + 现有 OOXML 生成器实现，零新增依赖。
 
 use crate::state::AppState;
 use ruoyi_core::time::now_string;
@@ -663,4 +663,46 @@ pub fn build_report_docx(
         blocks.push(DocxBlock::P("（无发现）".into()));
     }
     blocks_to_docx(title, &blocks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn headers_support_json_pairs_and_objects() {
+        let v = json!([["Host", "example.com"], ["X-Test", "1"]]);
+        let out = format_headers(&v);
+        assert!(out.contains("Host: example.com"));
+        assert!(out.contains("X-Test: 1"));
+        let v2 = json!({"Content-Type": "text/html"});
+        assert!(format_headers(&v2).contains("Content-Type: text/html"));
+    }
+
+    #[test]
+    fn burp_html_contains_packets_and_escapes() {
+        let html = burp_light_html(
+            "Repeater · 步骤 1",
+            "POST",
+            "https://example.com/login",
+            200,
+            "POST /login HTTP/1.1\nHost: example.com\n",
+            "user=<script>",
+            "HTTP/1.1 200\nContent-Type: text/html\n",
+            "ok",
+        );
+        assert!(html.contains("Burp Suite — Repeater"));
+        assert!(html.contains("POST"));
+        assert!(html.contains("/login"));
+        assert!(html.contains("&lt;script&gt;"));
+        assert!(html.contains("— 请求正文 —"));
+        assert!(html.contains("— 响应正文 —"));
+    }
+
+    #[test]
+    fn url_path_extracts_path_and_query() {
+        assert_eq!(url_path("https://example.com/a/b?x=1"), "/a/b?x=1");
+        assert_eq!(url_path("https://example.com"), "/");
+        assert_eq!(url_path("https://example.com?x=1"), "/?x=1");
+    }
 }

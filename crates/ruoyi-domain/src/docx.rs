@@ -514,6 +514,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn blocks_to_docx_embeds_png_and_packets() {
+        // 最小合法 PNG 头（1x1，仅用于尺寸解析与嵌入校验）
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        png.extend_from_slice(&[0, 0, 0, 13, b'I', b'H', b'D', b'R']);
+        png.extend_from_slice(&1u32.to_be_bytes());
+        png.extend_from_slice(&1u32.to_be_bytes());
+        png.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        let blocks = vec![
+            DocxBlock::H1("报告".into()),
+            DocxBlock::H2("漏洞一".into()),
+            DocxBlock::H3("步骤 1：GET https://example.com/a".into()),
+            DocxBlock::Image(png),
+            DocxBlock::P("HTTP 请求：".into()),
+            DocxBlock::Code("GET /a HTTP/1.1\nHost: example.com".into()),
+        ];
+        let bytes = blocks_to_docx("测试报告", &blocks);
+        let doc = read_stored_entry(&bytes, "word/document.xml").expect("document.xml");
+        let doc_s = String::from_utf8_lossy(&doc);
+        assert!(doc_s.contains("<w:drawing>"), "drawing missing");
+        assert!(doc_s.contains("HTTP 请求"));
+        assert!(read_stored_entry(&bytes, "word/media/image1.png").is_some());
+        let rels = read_stored_entry(&bytes, "word/_rels/document.xml.rels").unwrap();
+        assert!(String::from_utf8_lossy(&rels).contains("rIdImg1"));
+        let ct = read_stored_entry(&bytes, "[Content_Types].xml").unwrap();
+        assert!(String::from_utf8_lossy(&ct).contains("image/png"));
+    }
+
+    #[test]
     fn docx_contains_valid_zip_and_document_xml() {
         let md = "# 示例渗透测试报告\n\n## 一、测试概述\n\n本次测试共确认 2 个漏洞。\n\n| 等级 | 数量 |\n| --- | --- |\n| 高危 | 1 |\n\n```\nGET /api/users?userId=2\n```\n\n- 修复建议：增加归属校验\n";
         let bytes = markdown_to_docx("示例渗透测试报告", md);
