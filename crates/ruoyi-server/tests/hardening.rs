@@ -785,9 +785,19 @@ async fn plaintext_full_backup_exports_all_tables_and_files() {
         "ciphertext must not remain in backup"
     );
     // 审计流水（biz_audit）中的敏感字段本身以 ****** 脱敏落库，全量备份按原样导出，
-    // 因此不能对整包断言不含 ******；这里校验目标配置值的脱敏形态未出现。
+    // 因此不能对整包断言不含 ******；这里只检查 sys_config 表导出内容未被脱敏。
+    let cfg_start = raw
+        .find("db/sys_config.json")
+        .expect("sys_config dump missing");
+    let cfg_tail = &raw[cfg_start + "db/sys_config.json".len()..];
+    let cfg_end = cfg_tail.find("PK\u{3}\u{4}").unwrap_or(cfg_tail.len());
+    let cfg_dump = &cfg_tail[..cfg_end];
     assert!(
-        !raw.contains("******3456"),
+        cfg_dump.contains("sk-backup-plain-123456"),
+        "sensitive config must be plaintext in sys_config dump"
+    );
+    assert!(
+        !cfg_dump.contains("******3456"),
         "sensitive config value must not be masked in backup"
     );
 
@@ -832,9 +842,19 @@ async fn plaintext_full_backup_exports_all_tables_and_files() {
         "ciphertext must not remain in backup"
     );
     // 审计流水（biz_audit）中的敏感字段本身以 ****** 脱敏落库，全量备份按原样导出，
-    // 因此不能对整包断言不含 ******；这里校验目标配置值的脱敏形态未出现。
+    // 因此不能对整包断言不含 ******；这里只检查 sys_config 表导出内容未被脱敏。
+    let cfg_start = raw
+        .find("db/sys_config.json")
+        .expect("sys_config dump missing");
+    let cfg_tail = &raw[cfg_start + "db/sys_config.json".len()..];
+    let cfg_end = cfg_tail.find("PK\u{3}\u{4}").unwrap_or(cfg_tail.len());
+    let cfg_dump = &cfg_tail[..cfg_end];
     assert!(
-        !raw.contains("******3456"),
+        cfg_dump.contains("sk-backup-plain-123456"),
+        "sensitive config must be plaintext in sys_config dump"
+    );
+    assert!(
+        !cfg_dump.contains("******3456"),
         "sensitive config value must not be masked in backup"
     );
 
