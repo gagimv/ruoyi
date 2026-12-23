@@ -1523,7 +1523,9 @@ async fn run_engine(
     let mut round: i64 = 0;
     let mut worker_seq = 0usize;
     let mut stopped = false;
-    let mut llm_fail_rounds: i64 = 0;
+    // 任务级 LLM 不可用退避阶梯（秒）：1 → 3 → 5 → 30 分钟；全部重试仍失败才终止任务。
+    const LLM_RETRY_LADDER_SECS: [u64; 4] = [60, 180, 300, 1800];
+    let mut llm_retry_idx: usize = 0;
     let mut last_llm_error = String::new();
     // Worker 并发执行时把真实 LLM 错误写入共享槽，收尾时用于生成可操作的 stopReason。
     let last_error_slot: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
@@ -1657,23 +1659,29 @@ async fn run_engine(
                     );
                     break 'outer;
                 }
-                if all_met_now || round >= max_rounds {
+                // LLM 暂不可用（非认证/权限硬错误）：不结束任务，继续走到下方共享的
+                // 任务级退避阶梯（1/3/5/30 分钟）重试。
+                if !round_llm_failed {
+                    if all_met_now || round >= max_rounds {
+                        break;
+                    }
+                    if gate_now.iter().all(|g| g.met) || gate_now.is_empty() {
+                        break;
+                    }
+                    final_status = "timeout";
+                    stop_reason = "planner_no_intents".into();
+                    record_activity(
+                        &state,
+                        task_id,
+                        "planner_empty",
+                        "planner",
+                        "Planner 未能产出新意图，结束自主循环",
+                        json!({ "round": round, "unmet": gate_now.iter().filter(|g| !g.met).count() }),
+                    );
+                    break;
+                } else if all_met_now {
                     break;
                 }
-                if gate_now.iter().all(|g| g.met) || gate_now.is_empty() {
-                    break;
-                }
-                final_status = "timeout";
-                stop_reason = "planner_no_intents".into();
-                record_activity(
-                    &state,
-                    task_id,
-                    "planner_empty",
-                    "planner",
-                    "Planner 未能产出新意图，结束自主循环",
-                    json!({ "round": round, "unmet": gate_now.iter().filter(|g| !g.met).count() }),
-                );
-                break;
             }
         }
         sync_graph(&state, task_id, &task.task_name);
@@ -1855,11 +1863,10 @@ async fn run_engine(
                 break 'outer;
             }
             if done_after > done_before {
-                llm_fail_rounds = 0;
+                llm_retry_idx = 0;
             } else if round_llm_failed {
-                // 本轮没有任何意图完成且全部卡在 LLM：退避后重试；连续 3 轮失败或轮次用尽则明确失败
-                llm_fail_rounds += 1;
-                if llm_fail_rounds >= 3 || round >= max_rounds {
+                // 任务级 LLM 不可用退避：按 1 → 3 → 5 → 30 分钟阶梯重试，而不是一次失败就终止任务。
+                if llm_retry_idx >= LLM_RETRY_LADDER_SECS.len() {
                     final_status = "failed";
                     let short: String = last_llm_error.chars().take(240).collect();
                     stop_reason = format!("llm_unavailable: {short}");
@@ -1868,24 +1875,75 @@ async fn run_engine(
                         task_id,
                         "engine_failed",
                         "engine",
-                        &format!("连续 {llm_fail_rounds} 轮 LLM 调用失败，任务终止：{short}"),
-                        json!({ "round": round, "rounds": llm_fail_rounds, "error": short }),
+                        &format!(
+                            "已按 1/3/5/30 分钟退避重试 {} 次，LLM 通道仍不可用，任务终止：{short}",
+                            LLM_RETRY_LADDER_SECS.len()
+                        ),
+                        json!({
+                            "round": round,
+                            "retries": llm_retry_idx,
+                            "error": short
+                        }),
                     );
                     break 'outer;
                 }
-                let backoff = (3u64 << (llm_fail_rounds - 1).min(3)).min(15);
+                let delay = LLM_RETRY_LADDER_SECS[llm_retry_idx];
+                llm_retry_idx += 1;
+                let next_retry_at = ruoyi_core::time::now_ts() + delay as i64;
                 record_activity(
                     &state,
                     task_id,
                     "llm_backoff",
                     "engine",
                     &format!(
-                        "LLM 暂不可用（第 {llm_fail_rounds} 次），{backoff} 秒后重试：{}",
+                        "LLM 暂不可用（第 {}/{} 次退避），{} 秒（{} 分钟）后重试：{}",
+                        llm_retry_idx,
+                        LLM_RETRY_LADDER_SECS.len(),
+                        delay,
+                        delay / 60,
                         last_llm_error.chars().take(160).collect::<String>()
                     ),
-                    json!({ "round": round, "backoffSeconds": backoff }),
+                    json!({
+                        "round": round,
+                        "attempt": llm_retry_idx,
+                        "backoffSeconds": delay,
+                        "nextRetryAt": next_retry_at,
+                        "error": last_llm_error
+                    }),
                 );
-                tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
+                // 退避等待不消耗规划轮次（回退本轮计数），并每秒检查停止/超时信号。
+                round = (round - 1).max(0);
+                let _ = state.db.execute(
+                    "UPDATE biz_task SET engine_rounds = ? WHERE task_id = ?",
+                    &[json!(round), json!(task_id)],
+                );
+                let wait_start = std::time::Instant::now();
+                let mut last_beat = 0u64;
+                while wait_start.elapsed().as_secs() < delay {
+                    if handle.stop.load(Ordering::SeqCst) {
+                        stopped = true;
+                        break 'outer;
+                    }
+                    if timeout_s > 0 && started.elapsed().as_secs() as i64 > timeout_s {
+                        final_status = "timeout";
+                        stop_reason = "timeout_seconds".into();
+                        record_activity(
+                            &state,
+                            task_id,
+                            "timeout",
+                            "engine",
+                            &format!("任务超过墙钟预算 {} 秒，已终止", timeout_s),
+                            json!({ "timeoutSeconds": timeout_s }),
+                        );
+                        break 'outer;
+                    }
+                    let elapsed = wait_start.elapsed().as_secs();
+                    if elapsed >= last_beat + 30 {
+                        last_beat = elapsed;
+                        heartbeat(&state, task_id);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
             }
             if handle.stop.load(Ordering::SeqCst) {
                 stopped = true;

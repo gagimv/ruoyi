@@ -588,14 +588,23 @@ pub async fn complete_with_pool(
         ready.push((p, ci));
     }
     if ready.is_empty() {
-        if let Some(first) = cooling.into_iter().next() {
-            ready.push(first);
-        } else {
+        if cooling.is_empty() {
             let detail = all_errors.join("；");
             return Err(ApiError::error(format!(
                 "所有 LLM 通道均不可用：{detail}。请在「LLM 通道池」检查通道状态或稍后重试"
             )));
         }
+        // 所有通道都在熔断冷却中：不再探测冷却通道（否则会再次失败并把冷却阶梯推高到
+        // 30 分钟），直接返回可重试错误，由引擎按 1/3/5/30 分钟阶梯等待后重试。
+        let min_cd = cooling
+            .iter()
+            .map(|(p, _)| state.llm_pool.cooldown_secs(p.profile_id))
+            .min()
+            .unwrap_or(0);
+        let detail = all_errors.join("；");
+        return Err(ApiError::error(format!(
+            "【可重试】所有 LLM 通道均熔断冷却中（最早约 {min_cd} 秒后恢复）：{detail}"
+        )));
     }
 
     for (p, ci) in ready {
