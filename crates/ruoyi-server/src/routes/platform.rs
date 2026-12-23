@@ -660,13 +660,8 @@ pub async fn report_export(
             .map_err(db_err)?
             .unwrap_or_default();
         let findings = state.db.list_findings_by_task(r.task_id).map_err(db_err)?;
-        let bytes = crate::report_docx::build_report_docx(
-            &state,
-            &task,
-            &findings,
-            &r.title,
-            shot_cap,
-        );
+        let bytes =
+            crate::report_docx::build_report_docx(&state, &task, &findings, &r.title, shot_cap);
         return Ok((
             StatusCode::OK,
             [

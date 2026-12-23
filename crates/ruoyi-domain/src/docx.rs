@@ -369,11 +369,7 @@ fn png_dimensions(png: &[u8]) -> Option<(u32, u32)> {
     }
     let w = u32::from_be_bytes(png[16..20].try_into().ok()?);
     let h = u32::from_be_bytes(png[20..24].try_into().ok()?);
-    if w == 0 || h == 0 {
-        None
-    } else {
-        Some((w, h))
-    }
+    if w == 0 || h == 0 { None } else { Some((w, h)) }
 }
 
 /// 将结构化块（标题/段落/代码块/图片）生成 `.docx` 字节流（支持嵌入 PNG 截图）。
@@ -489,11 +485,17 @@ pub fn blocks_to_docx(title: &str, blocks: &[DocxBlock]) -> Vec<u8> {
         body
     );
     let mut files: Vec<(String, Vec<u8>)> = vec![
-        ("[Content_Types].xml".to_string(), content_types.as_bytes().to_vec()),
+        (
+            "[Content_Types].xml".to_string(),
+            content_types.as_bytes().to_vec(),
+        ),
         ("_rels/.rels".to_string(), rels.as_bytes().to_vec()),
         ("docProps/core.xml".to_string(), core.into_bytes()),
         ("docProps/app.xml".to_string(), app.as_bytes().to_vec()),
-        ("word/_rels/document.xml.rels".to_string(), doc_rels.into_bytes()),
+        (
+            "word/_rels/document.xml.rels".to_string(),
+            doc_rels.into_bytes(),
+        ),
         ("word/styles.xml".to_string(), styles.as_bytes().to_vec()),
         ("word/document.xml".to_string(), body_xml.into_bytes()),
     ];

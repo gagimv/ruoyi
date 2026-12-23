@@ -10,7 +10,12 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 
 /// 生成并写入 `workdir/state.md`，返回文件路径。
-pub fn write_state_md(state: &AppState, task_id: i64, workdir: &Path, tool_calls: usize) -> PathBuf {
+pub fn write_state_md(
+    state: &AppState,
+    task_id: i64,
+    workdir: &Path,
+    tool_calls: usize,
+) -> PathBuf {
     let mut out = String::new();
     out.push_str("# 指挥官状态文件 state.md\n\n");
     let task = state.db.get_task(task_id).ok().flatten();
@@ -83,7 +88,12 @@ pub fn write_state_md(state: &AppState, task_id: i64, workdir: &Path, tool_calls
         .collect();
     let dropped: Vec<_> = intents
         .iter()
-        .filter(|i| matches!(i.state.as_str(), "exhausted" | "failed" | "abandoned" | "cancelled"))
+        .filter(|i| {
+            matches!(
+                i.state.as_str(),
+                "exhausted" | "failed" | "abandoned" | "cancelled"
+            )
+        })
         .collect();
     let done: Vec<_> = intents.iter().filter(|i| i.state == "done").collect();
     out.push_str(&format!("## 未测角度（{}）\n", untested.len()));
@@ -111,7 +121,10 @@ pub fn write_state_md(state: &AppState, task_id: i64, workdir: &Path, tool_calls
             crate::context::truncate_bytes(&i.summary, 140)
         );
         if !i.stop_reason.is_empty() {
-            line.push_str(&format!(" · 原因：{}", crate::context::truncate_bytes(&i.stop_reason, 100)));
+            line.push_str(&format!(
+                " · 原因：{}",
+                crate::context::truncate_bytes(&i.stop_reason, 100)
+            ));
         }
         out.push_str(&line);
         out.push('\n');

@@ -1156,7 +1156,9 @@ async fn execute_intent(
                     })
                     .unwrap_or_default();
                 let msg = if kind == "fingerprint_search" {
-                    format!("{obs_worker} 引擎注入：工具输出命中组件指纹（{fps}），已要求联网检索最新披露与 PoC")
+                    format!(
+                        "{obs_worker} 引擎注入：工具输出命中组件指纹（{fps}），已要求联网检索最新披露与 PoC"
+                    )
                 } else {
                     format!("{obs_worker} 引擎注入：收工门禁三问自检")
                 };

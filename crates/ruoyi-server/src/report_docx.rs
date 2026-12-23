@@ -7,8 +7,8 @@
 
 use crate::state::AppState;
 use ruoyi_core::time::now_string;
-use ruoyi_domain::{blocks_to_docx, DocxBlock, Finding, Task};
-use serde_json::{json, Value};
+use ruoyi_domain::{DocxBlock, Finding, Task, blocks_to_docx};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -95,7 +95,11 @@ fn format_headers(v: &Value) -> String {
                         .unwrap_or("");
                     let val = obj
                         .get("value")
-                        .map(|x| x.as_str().map(|s| s.to_string()).unwrap_or_else(|| x.to_string()))
+                        .map(|x| {
+                            x.as_str()
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| x.to_string())
+                        })
                         .unwrap_or_default();
                     if !k.is_empty() {
                         out.push_str(&format!("{k}: {val}\n"));
@@ -202,7 +206,11 @@ fn burp_light_html(
         .collect::<Vec<_>>()
         .join("\n");
     let resp_header_block = resp_head.replace("\r\n", "\n");
-    let status_cls = if status >= 400 { "status-err" } else { "status-ok" };
+    let status_cls = if status >= 400 {
+        "status-err"
+    } else {
+        "status-ok"
+    };
     let body_req_html = if req_body.trim().is_empty() {
         String::new()
     } else {
@@ -496,7 +504,10 @@ pub fn build_report_docx(
     let mut fs = findings.to_vec();
     fs.sort_by_key(|f| (severity_order(&f.severity), f.finding_id));
     let (steps, has_chrome) = collect_steps(state, &fs, shot_cap);
-    let assets = state.db.list_assets_by_task(task.task_id).unwrap_or_default();
+    let assets = state
+        .db
+        .list_assets_by_task(task.task_id)
+        .unwrap_or_default();
     let mut blocks: Vec<DocxBlock> = Vec::new();
     blocks.push(DocxBlock::H1(title.to_string()));
     blocks.push(DocxBlock::P(format!(

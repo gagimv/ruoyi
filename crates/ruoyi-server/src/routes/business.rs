@@ -123,10 +123,7 @@ pub fn ensure_task_visible(
 
 /// 解析新建任务表单里的「关联任务」（对齐 `source_task_ids`）：
 /// 最多 8 个，id 必须存在且不重复；支持数组（数字或字符串）与逗号分隔字符串。
-pub(crate) fn parse_source_task_ids(
-    state: &AppState,
-    body: &Value,
-) -> Result<Vec<i64>, ApiError> {
+pub(crate) fn parse_source_task_ids(state: &AppState, body: &Value) -> Result<Vec<i64>, ApiError> {
     let raw = body
         .get("sourceTaskIds")
         .or_else(|| body.get("source_task_ids"));
@@ -233,10 +230,7 @@ pub async fn task_list(
         .map(|t| serde_json::to_value(t).unwrap_or(json!({})))
         .collect();
     // 批量补齐 sourceTaskIds（一次查询，避免 N+1）
-    let task_ids: Vec<i64> = vals
-        .iter()
-        .filter_map(|v| v["taskId"].as_i64())
-        .collect();
+    let task_ids: Vec<i64> = vals.iter().filter_map(|v| v["taskId"].as_i64()).collect();
     let mut rel_map: HashMap<i64, Vec<i64>> = HashMap::new();
     if !task_ids.is_empty() {
         let ph = vec!["?"; task_ids.len()].join(",");

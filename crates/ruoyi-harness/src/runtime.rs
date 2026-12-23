@@ -363,7 +363,9 @@ impl HarnessRuntime {
                             }),
                         );
                     }
-                    transcript.save().map_err(|e| format!("save transcript failed: {e}"))?;
+                    transcript
+                        .save()
+                        .map_err(|e| format!("save transcript failed: {e}"))?;
                     continue;
                 }
                 final_text = visible.trim().to_string();
@@ -587,7 +589,10 @@ fn maybe_inject_fingerprint_hint(
     if !opts.engine_hints {
         return;
     }
-    if matches!(tool, "web_search" | "search_vulns" | "get_poc" | "vision_analyze") {
+    if matches!(
+        tool,
+        "web_search" | "search_vulns" | "get_poc" | "vision_analyze"
+    ) {
         return;
     }
     let text = format!("{}\n{}", receipt.stdout, receipt.stderr);
