@@ -40,6 +40,11 @@ pub struct RunOptions {
     pub engine_hints: bool,
     /// Stop 收工门禁：模型给出最终答复前先做三问自检（默认关闭，真实 LLM 任务开启）。
     pub stop_gate: bool,
+    /// 无增量自动收尾（对齐原版 idleStop）：连续多回合没有写回 fact/finding/证据时
+    /// 先提示、再强制收尾，避免模型死磕同一失败动作烧光步数（默认关闭，真实 LLM 任务开启）。
+    pub idle_stop: bool,
+    /// 单次工具回执字符上限（0=不限）。超大输出会挤爆上下文，默认截断到 12000 字符。
+    pub tool_output_limit: usize,
 }
 
 impl std::fmt::Debug for RunOptions {
@@ -77,6 +82,8 @@ impl RunOptions {
             observer: None,
             engine_hints: true,
             stop_gate: false,
+            idle_stop: false,
+            tool_output_limit: 12000,
         }
     }
     /// 引擎注入开关（指纹触发联网搜洞指令）。
@@ -87,6 +94,11 @@ impl RunOptions {
     /// Stop 收工门禁开关（回合结束前三问自检）。
     pub fn with_stop_gate(mut self, on: bool) -> Self {
         self.stop_gate = on;
+        self
+    }
+    /// 无增量自动收尾开关（连续无写回时提示/强制收尾）。
+    pub fn with_idle_stop(mut self, on: bool) -> Self {
+        self.idle_stop = on;
         self
     }
     /// 注入实时进度观察者（模型回合 / 工具调用回调）。
@@ -187,6 +199,15 @@ impl HarnessRuntime {
         let mut tool_seq = 0usize;
         let mut hinted_fps: HashSet<String> = HashSet::new();
         let mut stop_gate_used = false;
+        // 无增量收尾（idleStop）状态：连续无写回回合数 / 是否已提示 / 是否已强制收尾
+        let mut idle_rounds: u32 = 0;
+        let mut idle_nudged = false;
+        let mut idle_stopped = false;
+        // 重复失败检测：同一工具 + 同一参数连续失败次数
+        let mut last_fail_key: Option<(String, String)> = None;
+        let mut fail_streak: u32 = 0;
+        let mut fail_nudged_at: u32 = 0;
+        let mut last_assistant_text = String::new();
         let started = Instant::now();
         let started_at = now_string();
         let mut system_prompt = render_runtime_prompt(&transcript.path, "{image_part}");
@@ -340,6 +361,9 @@ impl HarnessRuntime {
                 bank_admission = Some(adm);
             }
             let visible = strip_plan_block(&resp.content);
+            if !visible.trim().is_empty() {
+                last_assistant_text = visible.trim().to_string();
+            }
             transcript.turn = turns as u64;
             transcript.total_tokens = ledger.actual_tokens;
             transcript.cost_usd = ledger.cost_estimate(&opts.model).total_cost_usd;
@@ -390,6 +414,8 @@ impl HarnessRuntime {
             }
 
             transcript.append_assistant(visible, resp.tool_calls.clone());
+            let mut writes_this_turn = 0u32;
+            let mut repeat_hint: Option<String> = None;
             for tc in &resp.tool_calls {
                 call_seq += 1;
                 let call_id = if tc.id.trim().is_empty() {
@@ -399,27 +425,25 @@ impl HarnessRuntime {
                 };
                 let t_tool = Instant::now();
                 let receipt = executor.execute(&call_id, &tc.name, &tc.arguments).await;
+                let preview = preview_from_args(&tc.arguments);
                 if let Some(obs) = &opts.observer {
-                    let preview = tc
-                        .arguments
-                        .get("command")
-                        .or_else(|| tc.arguments.get("url"))
-                        .or_else(|| tc.arguments.get("target"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
                     obs(
                         "tool_call",
                         serde_json::json!({
                             "turn": turns,
                             "name": tc.name,
-                            "preview": preview_text(preview, 120),
+                            "preview": preview_text(&preview, 120),
                             "returnCode": receipt.return_code,
                             "durationMs": t_tool.elapsed().as_millis() as u64
                         }),
                     );
                 }
                 ledger.record_tool(&tc.name, &format!("call {call_id}"));
-                transcript.append_tool(&call_id, &tc.name, format_receipt(&receipt));
+                transcript.append_tool(
+                    &call_id,
+                    &tc.name,
+                    format_receipt_limited(&receipt, opts.tool_output_limit),
+                );
                 tool_seq += 1;
                 maybe_inject_fingerprint_hint(
                     &mut transcript,
@@ -429,17 +453,162 @@ impl HarnessRuntime {
                     tool_seq,
                     opts,
                 );
+                // 写回统计：只有成功落库的 fact/finding/证据/资产才算产出
+                if receipt.return_code == 0 && is_writeback_tool(&tc.name) {
+                    writes_this_turn += 1;
+                }
+                // 重复失败检测：同一工具 + 同一动作连续失败 ≥3 次 → 注入纠偏提示
+                if receipt.return_code != 0 {
+                    let key = tool_call_key(&tc.name, &tc.arguments);
+                    let same = last_fail_key
+                        .as_ref()
+                        .map(|(t, k)| t == &tc.name && k == &key)
+                        .unwrap_or(false);
+                    if same {
+                        fail_streak += 1;
+                    } else {
+                        last_fail_key = Some((tc.name.clone(), key));
+                        fail_streak = 1;
+                        fail_nudged_at = 0;
+                    }
+                    if fail_streak >= 3
+                        && fail_streak >= fail_nudged_at + 3
+                        && repeat_hint.is_none()
+                    {
+                        fail_nudged_at = fail_streak;
+                        repeat_hint = Some(format!(
+                            "【引擎·重复失败】同一动作（{}：{}）已连续失败 {} 次（最近退出码 {}）。停止重复同一命令/URL：换工具或换路径（如 session_login 登录后直接用 http_request 调业务接口；接口发现用 js_audit / api_contract），或把已有结论用 record_fact / report_finding / save_evidence 写回后收工。",
+                            tc.name,
+                            preview_text(&preview, 100),
+                            fail_streak,
+                            receipt.return_code
+                        ));
+                    }
+                } else {
+                    last_fail_key = None;
+                    fail_streak = 0;
+                    fail_nudged_at = 0;
+                }
                 receipts.push(receipt);
+            }
+            if let Some(h) = repeat_hint {
+                transcript.append_user(h);
+                if let Some(obs) = &opts.observer {
+                    obs(
+                        "engine_hint",
+                        serde_json::json!({
+                            "kind": "repeat_fail",
+                            "turn": turns,
+                            "streak": fail_streak,
+                            "tool": last_fail_key.as_ref().map(|(t, _)| t.clone()).unwrap_or_default()
+                        }),
+                    );
+                }
+            }
+            // 无增量自动收尾（idleStop）：连续多回合没有写回任何产出
+            if opts.idle_stop {
+                if writes_this_turn > 0 {
+                    idle_rounds = 0;
+                    idle_nudged = false;
+                } else {
+                    idle_rounds += 1;
+                    if idle_rounds >= 3 && !idle_nudged {
+                        idle_nudged = true;
+                        transcript.append_user(
+                            "【引擎·无增量提示】你已连续 3 回合没有写回任何 fact / finding / 资产 / 证据。立即用 record_fact 写回已确认结论（接口路径、账号、响应特征、失败原因），发现漏洞立即 report_finding（critical/high 需 L3：真实越权数据/命令回显并绑定流量）；若当前方向走不通，直接换策略或给出最终答复收工，禁止继续重复无效动作。"
+                                .to_string(),
+                        );
+                        if let Some(obs) = &opts.observer {
+                            obs(
+                                "engine_hint",
+                                serde_json::json!({
+                                    "kind": "idle_nudge",
+                                    "turn": turns,
+                                    "idleRounds": idle_rounds
+                                }),
+                            );
+                        }
+                    }
+                    if idle_rounds >= 5 {
+                        idle_stopped = true;
+                        transcript.append_user(
+                            "【引擎·强制收尾】连续 5 回合没有任何写回，本意图判定为无增量，立即收尾。"
+                                .to_string(),
+                        );
+                        if let Some(obs) = &opts.observer {
+                            obs(
+                                "engine_hint",
+                                serde_json::json!({
+                                    "kind": "idle_stop",
+                                    "turn": turns,
+                                    "idleRounds": idle_rounds
+                                }),
+                            );
+                        }
+                        transcript
+                            .save()
+                            .map_err(|e| format!("save transcript failed: {e}"))?;
+                        break;
+                    }
+                }
             }
             transcript
                 .save()
                 .map_err(|e| format!("save transcript failed: {e}"))?;
         }
 
-        let status = if final_text.is_empty() {
-            "max_turns"
-        } else {
+        // 收尾回合（对齐原版 settlement）：步数耗尽/无增量收尾时若没有最终答复，
+        // 再给模型一次总结机会（禁止工具调用），把已确认结论写进 final_text。
+        let finished_normally = !final_text.is_empty();
+        if final_text.is_empty() {
+            if idle_stopped {
+                final_text = last_assistant_text.clone();
+            } else {
+                transcript.append_user(
+                    "【引擎·步数收尾】本意图步数预算已耗尽，禁止再调用工具。请用一段最终答复总结：已确认的事实/接口/账号、已登记的 finding 与证据、未完成的方向与原因（供规划者换角度继续）。"
+                        .to_string(),
+                );
+                let req = ModelRequest {
+                    model: opts.model.clone(),
+                    system: system_prompt.clone(),
+                    messages: transcript.messages.clone(),
+                    tools: tools.clone(),
+                };
+                if let Ok(resp) = provider.complete(req).await {
+                    subs.record_slow_call(&format!("slow-turn-{turns}-wrapup"));
+                    ledger.record_slow_call(
+                        &format!("turn-{turns}-wrapup"),
+                        resp.usage,
+                        &format!("wrapup model call via {}", provider.name()),
+                    );
+                    let visible = strip_plan_block(&resp.content);
+                    if !visible.trim().is_empty() {
+                        final_text = visible.trim().to_string();
+                    }
+                    if let Some(obs) = &opts.observer {
+                        obs(
+                            "model_turn",
+                            serde_json::json!({
+                                "turn": turns + 1,
+                                "toolCalls": 0,
+                                "promptTokens": resp.usage.prompt_tokens,
+                                "completionTokens": resp.usage.completion_tokens,
+                                "preview": preview_text(&final_text, 100),
+                                "wrapup": true
+                            }),
+                        );
+                    }
+                    transcript.append_assistant(visible, vec![]);
+                    let _ = transcript.save();
+                }
+            }
+        }
+        let status = if idle_stopped {
+            "idle_stop"
+        } else if finished_normally {
             "completed"
+        } else {
+            "max_turns"
         }
         .to_string();
         Ok(RunReport {
@@ -656,6 +825,78 @@ fn format_receipt(r: &Receipt) -> String {
     )
 }
 
+/// 写回型工具：成功调用才算本回合有产出（idleStop 判据）。
+fn is_writeback_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "record_fact" | "report_finding" | "save_evidence" | "insert_assets"
+    )
+}
+
+/// 单次工具回执截断：保留首尾、中间标注，避免超大输出挤爆上下文。
+fn format_receipt_limited(r: &Receipt, limit: usize) -> String {
+    let raw = format_receipt(r);
+    if limit == 0 {
+        return raw;
+    }
+    let total = raw.chars().count();
+    if total <= limit {
+        return raw;
+    }
+    let head_n = limit * 3 / 4;
+    let tail_n = limit - head_n;
+    let head: String = raw.chars().take(head_n).collect();
+    let tail: String = raw.chars().skip(total - tail_n).collect();
+    format!(
+        "{head}\n…[工具输出已截断：原始 {total} 字符，仅保留首尾共 {limit} 字符；完整内容请用 grep/head/tail 或更精确的命令查看]…\n{tail}"
+    )
+}
+
+/// 重复失败判定的动作指纹：工具名 + 关键参数（命令/URL/URL 列表）摘要。
+fn tool_call_key(tool: &str, args: &serde_json::Value) -> String {
+    let raw = args
+        .get("command")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .or_else(|| {
+            args.get("url")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        })
+        .or_else(|| args.get("urls").map(|v| v.to_string()))
+        .unwrap_or_else(|| args.to_string());
+    format!("{tool}::{}", preview_text(&raw, 160))
+}
+
+/// 工具调用参数摘要（日志预览）：覆盖常见参数名，避免 http_probe 等参数不在
+/// command/url/target 时预览为空。
+fn preview_from_args(args: &serde_json::Value) -> String {
+    for key in [
+        "command", "url", "target", "base_url", "urls", "query", "name", "path", "title", "domain",
+        "image",
+    ] {
+        if let Some(v) = args.get(key) {
+            if let Some(s) = v.as_str() {
+                if !s.trim().is_empty() {
+                    return s.to_string();
+                }
+            }
+            if let Some(a) = v.as_array() {
+                let joined = a
+                    .iter()
+                    .filter_map(|x| x.as_str())
+                    .take(3)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if !joined.is_empty() {
+                    return joined;
+                }
+            }
+        }
+    }
+    String::new()
+}
+
 /// 从模型回复中解析 `<CHISEL_PLAN>...</CHISEL_PLAN>` 决策库（HarnessMM 风格）。
 pub fn parse_bank_from_content(content: &str) -> Option<DecisionBank> {
     let start = content.find("<CHISEL_PLAN>")? + "<CHISEL_PLAN>".len();
@@ -739,5 +980,55 @@ mod tests {
         let saved = std::fs::read_to_string(&report.transcript_path).unwrap();
         assert!(saved.contains("turn "));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn idle_stop_and_max_turns_wrapup_statuses() {
+        use crate::provider::{MockProvider, MockStep, ToolCall};
+        let tool_step = |i: usize| MockStep::Tool {
+            content: format!("step {i}"),
+            calls: vec![ToolCall {
+                id: format!("c{i}"),
+                name: "bash".into(),
+                arguments: serde_json::json!({"command": "echo hi"}),
+            }],
+            prompt_tokens: 10,
+            completion_tokens: 5,
+        };
+
+        // 连续 5 回合无写回 → idle_stop（且提示过无增量）
+        let dir =
+            std::env::temp_dir().join(format!("ruoyi-harness-{}", uuid::Uuid::new_v4().simple()));
+        let opts = RunOptions::new(7, "idle stop test", &dir)
+            .with_max_turns(10)
+            .with_idle_stop(true);
+        let provider = MockProvider::new((0..5).map(tool_step).collect());
+        let executor = MockBashExecutor::new();
+        let rep = HarnessRuntime::run(&provider, &executor, &opts)
+            .await
+            .expect("run ok");
+        assert_eq!(rep.status, "idle_stop");
+        assert_eq!(rep.turns, 5);
+        assert!(
+            rep.messages
+                .iter()
+                .any(|m| m.content.contains("无增量提示")),
+            "missing idle nudge"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 步数耗尽 → 收尾回合调用模型总结，但状态仍是 max_turns（不是 completed）
+        let dir2 =
+            std::env::temp_dir().join(format!("ruoyi-harness-{}", uuid::Uuid::new_v4().simple()));
+        let opts2 = RunOptions::new(8, "wrapup test", &dir2).with_max_turns(2);
+        let provider2 = MockProvider::new(vec![tool_step(0), tool_step(1)]);
+        let rep2 = HarnessRuntime::run(&provider2, &executor, &opts2)
+            .await
+            .expect("run ok");
+        assert_eq!(rep2.status, "max_turns");
+        assert_eq!(rep2.turns, 2);
+        assert!(!rep2.final_text.is_empty());
+        assert!(rep2.messages.iter().any(|m| m.content.contains("步数收尾")));
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }

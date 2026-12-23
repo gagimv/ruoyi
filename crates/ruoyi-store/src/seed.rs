@@ -71,8 +71,11 @@ fn seed_ext(db: &Db) -> Result<(), StoreError> {
                 ],
             )?;
         } else {
+            // 空壳/占位内容（<500 字节）视为未编辑的内置技能，随版本升级覆盖；
+            // 历史占位内容（如 web-attack-methods 126 字节）不会触发 update_time=create_time
+            // 条件，需要显式按长度兜底，否则线上永远停留在空壳版本。
             let _ = db.execute(
-                "UPDATE biz_skill SET category = ?, description = ?, content = ?, update_time = ? WHERE name = ? AND (update_time = create_time OR content = '')",
+                "UPDATE biz_skill SET category = ?, description = ?, content = ?, update_time = ? WHERE name = ? AND (update_time = create_time OR content = '' OR length(content) < 500)",
                 &[
                     json!(sk.category),
                     json!(sk.description),

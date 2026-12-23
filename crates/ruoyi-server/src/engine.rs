@@ -453,6 +453,82 @@ const PLANNER_EASY_FIRST_RULE: &str = "规划铁律（Easy-first，优先于深�
 const STOP_GATE_RULE: &str = "收工门禁（引擎强制）：在给出最终答复（不调用工具）前必须完成三问自检：1) 五视角（信息收集 / 认证授权 / 注入 / 业务逻辑 / 配置与依赖）跑完了吗？2) 每个放弃点是否记录了 3 种尝试姿势？3) 还有哪些角度未测？未完成则继续调用工具补齐，不要提前收工。";
 /// Worker 代码级规则：指挥官状态文件 state.md。
 const STATE_MD_RULE: &str = "指挥官状态文件：任务目录下的 state.md 记录已测目标/已确认漏洞/未测角度/已放弃/当前攻击链，引擎每 40 次工具调用会强制刷新。上下文被压缩、截断或重启后的第一动作 = 读取任务目录 state.md 恢复进度，不要从零推导。";
+/// Worker 代码级执行纪律（对齐原版 worker 工具/取证纪律，直接针对「下载 JS 死磕」类跑偏）。
+const WORKER_EXEC_RULE: &str = "执行纪律（引擎强制）：1) 任务目标里给出的测试账号/密码/手机号必须先用 session_login 或 http_request 登录建立命名会话（session），再带同一 session 调用 http_request 测业务接口；不要只做匿名探测。2) 优先使用平台工具：http_request/http_probe/session_login/diff_responses/js_audit/api_contract/record_fact/report_finding/save_evidence；bash curl 仅作补充。3) 同一命令/URL 连续失败 2 次必须换策略或换工具，禁止反复下载同一静态 JS/大文件（接口发现用 js_audit/api_contract）；单个大文件失败不影响直接测业务接口。4) 有结论立即 record_fact（接口路径/账号/响应特征/失败原因），确认漏洞立即 report_finding（critical/high 需 L3：真实越权数据/命令回显并绑定流量或证据）。5) 意图是你的唯一职责，只做它；做完或确认走不通就给出最终答复，不要空转。";
+/// Planner 代码级意图质量铁律（针对空泛意图/重复失败方向）。
+const PLANNER_QUALITY_RULE: &str = "意图质量铁律（优先于其它规划风格）：每条意图一行，必须包含【具体目标 URL/接口路径 + 使用的账号/会话（任务给了测试账号就写明用哪个账号登录）+ 要验证的漏洞类型 + 成功判据（看到什么响应/数据算成功）】；禁止只写空泛方向。任务给了测试账号时，优先派「用账号登录 → 访问业务接口（订单/支付/流水/用户/商户）→ 改对象 ID/参数/手机号验证越权或逻辑漏洞」类意图。禁止派「下载前端静态 JS/资源」类意图（接口发现交给 js_audit/api_contract 工具）。已 exhausted/blocked 且无新信息的意图不得原样重复，必须换角度、换接口或先补前置信息。";
+
+/// 最近登记的 facts（record_fact 写入 biz_evidence kind='fact'），供 planner/worker 复用前序结论。
+fn recent_facts(state: &AppState, task_id: i64, limit: usize) -> Vec<(String, String)> {
+    let sql = format!(
+        "SELECT title, content FROM biz_evidence WHERE task_id = ? AND kind = 'fact' ORDER BY evidence_id DESC LIMIT {}",
+        limit.clamp(1, 50)
+    );
+    state
+        .db
+        .query_json(&sql, &[json!(task_id)])
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| {
+            (
+                r["title"].as_str().unwrap_or("").to_string(),
+                r["content"].as_str().unwrap_or("").to_string(),
+            )
+        })
+        .collect()
+}
+
+/// 渲染 facts 块（供 planner/worker 注入；content 截断避免撑爆上下文）。
+fn facts_block(state: &AppState, task_id: i64, limit: usize, content_bytes: usize) -> String {
+    let facts = recent_facts(state, task_id, limit);
+    if facts.is_empty() {
+        return String::new();
+    }
+    let mut out = format!(
+        "【已登记事实 facts（最近 {} 条，record_fact 写回）】：\n",
+        facts.len()
+    );
+    for (i, (title, content)) in facts.iter().enumerate() {
+        let c = crate::context::truncate_bytes(content.trim(), content_bytes).replace('\n', " ");
+        out.push_str(&format!(
+            "{}. {}：{}\n",
+            i + 1,
+            crate::context::truncate_bytes(title.trim(), 120),
+            c
+        ));
+    }
+    out
+}
+
+/// 已失败/无产出意图摘要（供 planner 避免原样重复）。
+fn failed_intents_block(intents: &[Intent], limit: usize) -> String {
+    let failed: Vec<&Intent> = intents
+        .iter()
+        .filter(|i| {
+            matches!(
+                i.state.as_str(),
+                "exhausted" | "blocked" | "failed" | "abandoned"
+            )
+        })
+        .collect();
+    if failed.is_empty() {
+        return String::new();
+    }
+    let mut out = format!(
+        "【已失败/无产出意图（{} 条，不要原样重复，必须换角度或先补前置信息）】：\n",
+        failed.len()
+    );
+    for i in failed.iter().rev().take(limit) {
+        out.push_str(&format!(
+            "- #{} [{}|{}] {}\n",
+            i.intent_id,
+            i.state,
+            crate::context::truncate_bytes(i.stop_reason.trim(), 60),
+            crate::context::truncate_bytes(i.summary.trim(), 110)
+        ));
+    }
+    out
+}
 
 /// 规划一轮意图：优先复用 open/pending；否则调用 Planner（LLM 或启发式）。
 async fn plan_round(
@@ -518,6 +594,8 @@ async fn plan_round(
         goal_text = format!("{goal_text}\n任务描述：\n{}", task.description.trim());
     }
     let use_llm = task.mode == "llm" && has_real_llm_for_task(state, task.task_id);
+    let facts_txt = facts_block(state, task_id, 12, 240);
+    let failed_txt = failed_intents_block(&existing, 12);
     let summaries: Vec<String> = if use_llm {
         let unmet: Vec<String> = gate
             .iter()
@@ -543,13 +621,23 @@ async fn plan_round(
         let req = ModelRequest {
             model: "planner".into(),
             system: format!(
-                "{planner_prompt}\n基于任务图谱索引与未达成目标，输出 1-4 条新的中文探索意图，每行一条，不要编号与多余解释。不要重复已完成的意图。{wildcard_note}\n{PLANNER_EASY_FIRST_RULE}"
+                "{planner_prompt}\n基于任务图谱索引、已登记事实与未达成目标，输出 1-4 条新的中文探索意图，每行一条，不要编号与多余解释。不要重复已完成的意图。{wildcard_note}\n{PLANNER_EASY_FIRST_RULE}\n{PLANNER_QUALITY_RULE}"
             ),
             messages: vec![TranscriptMessage::user(format!(
-                "任务目标：{}\n授权目标：{}\n{}\n未达成目标：{}\n已有意图：{}\n请输出下一轮意图。",
+                "任务目标：{}\n授权目标：{}\n{}\n{}\n{}\n未达成目标：{}\n已有意图：{}\n请输出下一轮意图（每行一条，必须具体到接口/账号/验证方法与成功判据）。",
                 goal_text,
                 task.target,
                 index,
+                if facts_txt.is_empty() {
+                    String::new()
+                } else {
+                    format!("\n{facts_txt}")
+                },
+                if failed_txt.is_empty() {
+                    String::new()
+                } else {
+                    format!("\n{failed_txt}")
+                },
                 if unmet.is_empty() {
                     "无".into()
                 } else {
@@ -557,7 +645,12 @@ async fn plan_round(
                 },
                 existing
                     .iter()
-                    .map(|i| format!("[{}]{}", i.state, i.summary))
+                    .map(|i| format!(
+                        "[{}|{}]{}",
+                        i.state,
+                        crate::context::truncate_bytes(i.stop_reason.trim(), 40),
+                        i.summary
+                    ))
                     .collect::<Vec<_>>()
                     .join(" | ")
             ))],
@@ -799,44 +892,109 @@ fn select_agent_for_intent(
     task: &ruoyi_domain::Task,
     intent: &Intent,
 ) -> (String, String) {
-    let hay = format!(
-        "{} {} {} {}",
-        task.task_name, task.goal, task.target, intent.summary
-    )
-    .to_lowercase();
+    // 只用意图本身作为路由依据；任务名/目标只作极弱信号。历史 bug：把 task.goal 拼进
+    // hay 后，任务目标里的测试账号（手机号/邮箱/用户名）会让所有意图都命中 OSINT 规则
+    // （任务 48 的 17/17 个意图全被路由到 osint_profiler，IDOR 意图也去下载 JS 做画像）。
+    let intent_hay = intent.summary.to_lowercase();
+    let task_hay = format!("{} {}", task.task_name, task.target).to_lowercase();
+    let has_any = |hay: &str, kws: &[&str]| kws.iter().any(|k| hay.contains(k));
+    let web_kws: &[&str] = &[
+        "越权",
+        "idor",
+        "订单",
+        "支付",
+        "流水",
+        "接口",
+        "api",
+        "http",
+        "web",
+        "sql",
+        "注入",
+        "xss",
+        "ssrf",
+        "csrf",
+        "上传",
+        "rce",
+        "命令执行",
+        "文件读取",
+        "路径穿越",
+        "业务逻辑",
+        "短信",
+        "验证码",
+        "密码重置",
+        "支付密码",
+        "会话",
+        "登录",
+        "token",
+        "jwt",
+        "oauth",
+        "未授权",
+        "接口探测",
+        "回调",
+        "退款",
+        "金额",
+        "状态机",
+        "小程序",
+    ];
+    // OSINT 规则收紧：只保留明确的 OSINT / 画像 / 弱口令特征词；不再用「手机号/用户名/邮箱/
+    // 个人信息」这类会出现在业务漏洞意图里的泛词。
+    let osint_kws: &[&str] = &[
+        "osint",
+        "sherlock",
+        "画像",
+        "社工",
+        "社交账号",
+        "社交网络",
+        "社交平台",
+        "昵称",
+        "兴趣爱好",
+        "人脉",
+        "习惯分析",
+        "账号所有者",
+        "邮箱地址",
+        "手机号归属",
+        "弱口令",
+        "口令字典",
+        "口令猜测",
+        "密码喷洒",
+        "credential stuffing",
+        "用户名派生",
+    ];
+    // 1) 明确 Web/业务/接口类特征 → web_operator（优先级最高，避免被 OSINT 抢走）
+    let task_is_web = has_any(&task_hay, &["web", "http", "渗透", "接口", "api"]);
+    if has_any(&intent_hay, web_kws)
+        || (task_is_web && has_any(&intent_hay, &["探测", "验证", "漏洞", "资产", "指纹"]))
+    {
+        if agent_enabled(state, "web_operator") {
+            return (
+                "web_operator".to_string(),
+                "Web/业务/接口漏洞特征".to_string(),
+            );
+        }
+    }
+    // 2) OSINT：意图含明确 OSINT 特征，且不含 Web 业务漏洞特征
+    let business_vuln = has_any(
+        &intent_hay,
+        &[
+            "越权",
+            "idor",
+            "订单",
+            "支付",
+            "流水",
+            "接口",
+            "漏洞验证",
+            "注入",
+        ],
+    );
+    if has_any(&intent_hay, osint_kws) && !business_vuln {
+        if agent_enabled(state, "osint_profiler") {
+            return (
+                "osint_profiler".to_string(),
+                "OSINT 画像/弱口令特征".to_string(),
+            );
+        }
+    }
     let rules: &[(&str, &[&str], &str)] = &[
-        (
-            "osint_profiler",
-            &[
-                "邮箱",
-                "手机号",
-                "手机号码",
-                "社交网络",
-                "社交平台",
-                "社交媒体",
-                "社交账号",
-                "用户画像",
-                "画像",
-                "弱口令",
-                "口令猜测",
-                "口令字典",
-                "用户名",
-                "昵称",
-                "osint",
-                "sherlock",
-                "账号画像",
-                "账号所有者",
-                "习惯分析",
-                "习惯画像",
-                "邮箱地址",
-                "邮箱账号",
-                "个人信息",
-                "兴趣爱好",
-                "社工库",
-                "人脉",
-            ],
-            "OSINT 画像/弱口令特征",
-        ),
         (
             "ad_operator",
             &[
@@ -906,28 +1064,9 @@ fn select_agent_for_intent(
             ],
             "验证复核特征",
         ),
-        (
-            "web_operator",
-            &[
-                "web",
-                "http",
-                "sql",
-                "xss",
-                "ssrf",
-                "csrf",
-                "上传",
-                "越权",
-                "注入",
-                "rce",
-                "接口",
-                "api",
-                "小程序",
-            ],
-            "Web/接口漏洞特征",
-        ),
     ];
     for (key, kws, reason) in rules {
-        if kws.iter().any(|k| hay.contains(k)) && agent_enabled(state, key) {
+        if has_any(&intent_hay, kws) && agent_enabled(state, key) {
             return (key.to_string(), reason.to_string());
         }
     }
@@ -988,6 +1127,22 @@ async fn execute_intent(
     if !task.description.trim().is_empty() {
         goal_text = format!("{goal_text}\n任务描述：\n{}", task.description.trim());
     }
+    // 前序意图登记的事实（record_fact）：让 worker 站在已有结论/接口/账号上继续推进
+    let facts_txt = facts_block(state, task_id, 12, 300);
+    if !facts_txt.is_empty() {
+        goal_text = format!("{goal_text}\n\n{facts_txt}");
+    }
+    // 任务目标里给了测试账号/密码时，显式强调「先登录拿会话再测业务接口」
+    let goal_lower = task.goal.to_lowercase();
+    if goal_lower.contains("账号")
+        || goal_lower.contains("密码")
+        || goal_lower.contains("password")
+        || goal_lower.contains("account")
+    {
+        goal_text = format!(
+            "{goal_text}\n\n【任务提供的测试账号/凭据（必须优先使用）】任务目标原文里已给出测试账号与密码。请先用 session_login（或 http_request 登录接口）为相关账号建立命名会话（session），再带同一 session 调用 http_request 测业务接口（订单/支付/流水/用户/商户等）做越权与业务逻辑验证；不要只做匿名探测或只下载静态资源。"
+        );
+    }
     // 指挥官状态文件 state.md：首次运行自动生成；后续运行/上下文压缩后注入恢复指引
     let state_md_path = workdir.join("state.md");
     if !state_md_path.exists() {
@@ -998,7 +1153,7 @@ async fn execute_intent(
         if !smd.is_empty() {
             goal_text = format!(
                 "{goal_text}\n\n【指挥官状态文件 state.md（任务目录）】\n{}\n（上下文被压缩/截断/重启后的第一动作 = 读取任务目录 state.md 恢复进度，不要从零推导。）",
-                crate::context::truncate_bytes(smd, 2600)
+                crate::context::truncate_bytes(smd, 4200)
             );
         }
     }
@@ -1035,15 +1190,20 @@ async fn execute_intent(
         .and_then(|r| r["max_turns"].as_i64())
         .unwrap_or(0);
     let max_turns = if agent_max_turns > 0 {
-        agent_max_turns.clamp(1, 30) as u32
+        agent_max_turns.clamp(1, 200) as u32
     } else {
-        10
+        // 对齐原版：max_turns=0 表示不限制（由任务墙钟预算 + 无增量收尾 + 收尾回合约束）。
+        // 这里给一个足够大的安全上限，避免单意图无限烧 token；历史实现把 0 当成 10 回合，
+        // 导致 worker 刚摸到入口就被截断且被错误标成 done。
+        80
     };
     let worker_tools = crate::routes::p1::agent_tool_specs(state, &agent_key);
     let use_real = task.mode == "llm" && has_real_llm_for_task(state, task.task_id);
     let mut worker_note = crate::routes::p1::agent_tool_note(state, &agent_key);
     worker_note.push_str("\n");
     worker_note.push_str(STATE_MD_RULE);
+    worker_note.push_str("\n");
+    worker_note.push_str(WORKER_EXEC_RULE);
     if use_real {
         worker_note.push_str("\n");
         worker_note.push_str(STOP_GATE_RULE);
@@ -1186,7 +1346,8 @@ async fn execute_intent(
         .with_extra_tools(worker_tools, worker_note)
         .with_resume(can_resume)
         .with_observer(observer)
-        .with_stop_gate(use_real);
+        .with_stop_gate(use_real)
+        .with_idle_stop(use_real);
     opts.transcript_path = transcript_path.clone();
     let provider: Box<dyn ModelProvider> = if use_real || !state.config.allow_mock_execution {
         Box::new(PoolProvider {
@@ -1286,11 +1447,21 @@ async fn execute_intent(
                         crate::routes::p1::evaluate_triggers(state, task_id, "on_finding", &titles);
                 }
             }
+            // 终态分流（对齐原版）：撞步数上限 / 无增量收尾 ≠ 完成 → exhausted，
+            // 规划者据此知道这个方向没做完、需要换角度；只有模型主动给出最终答复才是 done。
+            let (intent_state, stop_reason) = match rep.status.as_str() {
+                "max_turns" => ("exhausted", "max_turns"),
+                "idle_stop" => ("exhausted", "idle_stop"),
+                _ => ("done", ""),
+            };
             let cur = state.db.get_intent(intent.intent_id).ok().flatten();
-            if cur.map(|i| i.state == "claimed").unwrap_or(false) {
+            if cur
+                .map(|i| matches!(i.state.as_str(), "claimed" | "open" | "pending"))
+                .unwrap_or(false)
+            {
                 let mut done_intent = intent.clone();
-                done_intent.state = "done".into();
-                done_intent.stop_reason = String::new();
+                done_intent.state = intent_state.into();
+                done_intent.stop_reason = stop_reason.into();
                 done_intent.tokens += rep.ledger.actual_tokens as i64;
                 let _ = state.db.update_intent(&done_intent);
             }
@@ -1300,7 +1471,7 @@ async fn execute_intent(
                 intent.intent_id,
                 round,
                 rep.turns as i64,
-                "done",
+                intent_state,
                 &transcript_path,
             );
             sync_graph(state, task_id, &task.task_name);
@@ -1324,14 +1495,28 @@ async fn execute_intent(
                 "UPDATE biz_task SET progress = ? WHERE task_id = ?",
                 &[json!(progress), json!(task_id)],
             );
-            record_activity(
-                state,
-                task_id,
-                "intent_done",
-                &worker,
-                &format!("意图 #{} 完成（{}）", intent.intent_id, intent.summary),
-                json!({ "intentId": intent.intent_id, "done": done, "total": total }),
-            );
+            if intent_state == "done" {
+                record_activity(
+                    state,
+                    task_id,
+                    "intent_done",
+                    &worker,
+                    &format!("意图 #{} 完成（{}）", intent.intent_id, intent.summary),
+                    json!({ "intentId": intent.intent_id, "done": done, "total": total, "state": intent_state }),
+                );
+            } else {
+                record_activity(
+                    state,
+                    task_id,
+                    "intent_exhausted",
+                    &worker,
+                    &format!(
+                        "意图 #{} 未完成（{}，共 {} 回合，交回规划者换角度继续）：{}",
+                        intent.intent_id, stop_reason, rep.turns, intent.summary
+                    ),
+                    json!({ "intentId": intent.intent_id, "done": done, "total": total, "state": intent_state, "stopReason": stop_reason, "turns": rep.turns }),
+                );
+            }
             record_agent_babel(
                 state,
                 task_id,
@@ -1517,8 +1702,10 @@ async fn run_engine(
             "SELECT max_rounds FROM biz_task WHERE task_id = ?",
             &[json!(task_id)],
         )
-        .unwrap_or(4)
-        .clamp(1, 12);
+        .unwrap_or(80)
+        // 对齐原版 auto_finish_max_rounds：默认 80 轮（0=不限在配置层已展开为 80），上限 500。
+        // 历史默认 4 轮会让 17 个意图都失败的探索只跑 4 轮就 goals_unmet 收场。
+        .clamp(1, 500);
     let mut budget_warned = false;
     let mut round: i64 = 0;
     let mut worker_seq = 0usize;

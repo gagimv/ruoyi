@@ -375,7 +375,12 @@ pub fn build_index(state: &AppState, task_id: i64) -> String {
         lines.extend(open.into_iter().map(|s| format!("  {s}")));
     }
     let done = intents.iter().filter(|i| i.state == "done").count();
-    lines.push(format!("意图统计：done={done} / total={}", intents.len()));
+    let exhausted = intents.iter().filter(|i| i.state == "exhausted").count();
+    let blocked = intents.iter().filter(|i| i.state == "blocked").count();
+    lines.push(format!(
+        "意图统计：done={done} / exhausted={exhausted} / blocked={blocked} / total={}",
+        intents.len()
+    ));
     if !assets.is_empty() {
         let list: Vec<String> = assets
             .iter()
@@ -409,6 +414,11 @@ pub fn build_index(state: &AppState, task_id: i64) -> String {
             })
             .collect();
         lines.push(format!("漏洞（{}）：{}", findings.len(), list.join("；")));
+    }
+    let facts = fact_lines(state, task_id, 8, 100);
+    if !facts.is_empty() {
+        lines.push(format!("已登记事实（{}）：", facts.len()));
+        lines.extend(facts.into_iter().map(|s| format!("  - {s}")));
     }
     lines.extend(source_context_lines(state, task_id, false));
     let goal_line = task
@@ -465,13 +475,19 @@ pub fn build_summary(state: &AppState, task_id: i64) -> String {
         lines.push(format!("意图（{}）：", intents.len()));
         for i in intents.iter().take(20) {
             lines.push(format!(
-                "  - #{}[{}] {} tokens={}",
+                "  - #{}[{}|{}] {} tokens={}",
                 i.intent_id,
                 i.state,
+                truncate_bytes(i.stop_reason.trim(), 40),
                 truncate_bytes(&i.summary, 120),
                 i.tokens
             ));
         }
+    }
+    let facts = fact_lines(state, task_id, 12, 220);
+    if !facts.is_empty() {
+        lines.push(format!("已登记事实 facts（{}）：", facts.len()));
+        lines.extend(facts.into_iter().map(|s| format!("  - {s}")));
     }
     if !assets.is_empty() {
         lines.push(format!("资产（{}）：", assets.len()));
@@ -511,6 +527,33 @@ pub fn build_summary(state: &AppState, task_id: i64) -> String {
         .unwrap_or_else(|| format!("任务 #{task_id}"));
     let prefix = format!("[GRAPH SUMMARY task={task_id}]\n{goal_line}\n");
     fit_lines(&prefix, lines, SUMMARY_BUDGET_BYTES)
+}
+
+/// 最近登记的 facts（record_fact 写入 biz_evidence kind='fact'）摘要列表。
+fn fact_lines(state: &AppState, task_id: i64, limit: usize, content_bytes: usize) -> Vec<String> {
+    let sql = format!(
+        "SELECT title, content FROM biz_evidence WHERE task_id = ? AND kind = 'fact' ORDER BY evidence_id DESC LIMIT {}",
+        limit.clamp(1, 30)
+    );
+    state
+        .db
+        .query_json(&sql, &[json!(task_id)])
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| {
+            let title = r["title"].as_str().unwrap_or("").trim().to_string();
+            let content = r["content"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .replace('\n', " ");
+            format!(
+                "{}：{}",
+                truncate_bytes(&title, 100),
+                truncate_bytes(&content, content_bytes)
+            )
+        })
+        .collect()
 }
 
 /// graph_overview 三视图（index / summary / full）。

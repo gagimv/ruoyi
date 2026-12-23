@@ -80,6 +80,33 @@ pub fn write_state_md(
     }
     out.push('\n');
 
+    // ---------- 已登记事实（record_fact 内容，放在前部避免注入截断丢失） ----------
+    let fact_rows = state
+        .db
+        .query_json(
+            "SELECT title, content FROM biz_evidence WHERE task_id = ? AND kind = 'fact' ORDER BY evidence_id DESC LIMIT 15",
+            &[json!(task_id)],
+        )
+        .unwrap_or_default();
+    out.push_str(&format!("## 已登记事实（{}）\n", fact_rows.len()));
+    if fact_rows.is_empty() {
+        out.push_str("- （暂无事实；有结论立即 record_fact）\n");
+    }
+    for f in &fact_rows {
+        let title = f["title"].as_str().unwrap_or("").trim();
+        let content = f["content"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .replace('\n', " ");
+        out.push_str(&format!(
+            "- {}：{}\n",
+            crate::context::truncate_bytes(title, 100),
+            crate::context::truncate_bytes(&content, 240)
+        ));
+    }
+    out.push('\n');
+
     // ---------- 未测角度 / 已放弃 ----------
     let intents = state.db.list_intents(task_id, None).unwrap_or_default();
     let untested: Vec<_> = intents
@@ -140,27 +167,8 @@ pub fn write_state_md(
     }
     out.push('\n');
 
-    // ---------- 当前攻击链（最近事实 + 最近活动） ----------
+    // ---------- 当前攻击链（最近活动） ----------
     out.push_str("## 当前攻击链\n");
-    let facts = state
-        .db
-        .query_json(
-            "SELECT label, props FROM biz_graph_node WHERE task_id = ? AND kind = 'fact' ORDER BY node_id DESC LIMIT 12",
-            &[json!(task_id)],
-        )
-        .unwrap_or_default();
-    if !facts.is_empty() {
-        out.push_str("### 关键事实\n");
-        for f in &facts {
-            let label = f["label"].as_str().unwrap_or("");
-            let props = f["props"].to_string();
-            out.push_str(&format!(
-                "- {} — {}\n",
-                crate::context::truncate_bytes(label, 120),
-                crate::context::truncate_bytes(&props, 160)
-            ));
-        }
-    }
     let acts = state
         .db
         .query_json(
@@ -179,7 +187,7 @@ pub fn write_state_md(
             ));
         }
     }
-    if facts.is_empty() && acts.is_empty() {
+    if acts.is_empty() {
         out.push_str("- （暂无记录）\n");
     }
 
