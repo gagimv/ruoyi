@@ -43,6 +43,9 @@ pub struct RunOptions {
     /// 无增量自动收尾（对齐原版 idleStop）：连续多回合没有写回 fact/finding/证据时
     /// 先提示、再强制收尾，避免模型死磕同一失败动作烧光步数（默认关闭，真实 LLM 任务开启）。
     pub idle_stop: bool,
+    /// idleStop 起跑宽限期（秒，对齐原版 idleStopMinElapsed=300s）：运行未满该时长时
+    /// 只提示不强制收尾，避免开局正常探测阶段就被误杀（0 = 立即生效）。
+    pub idle_min_elapsed_secs: u64,
     /// 单次工具回执字符上限（0=不限）。超大输出会挤爆上下文，默认截断到 12000 字符。
     pub tool_output_limit: usize,
 }
@@ -83,6 +86,7 @@ impl RunOptions {
             engine_hints: true,
             stop_gate: false,
             idle_stop: false,
+            idle_min_elapsed_secs: 300,
             tool_output_limit: 12000,
         }
     }
@@ -99,6 +103,11 @@ impl RunOptions {
     /// 无增量自动收尾开关（连续无写回时提示/强制收尾）。
     pub fn with_idle_stop(mut self, on: bool) -> Self {
         self.idle_stop = on;
+        self
+    }
+    /// idleStop 起跑宽限期（秒）；默认 300s（对齐原版 idleStopMinElapsed）。
+    pub fn with_idle_min_elapsed_secs(mut self, secs: u64) -> Self {
+        self.idle_min_elapsed_secs = secs;
         self
     }
     /// 注入实时进度观察者（模型回合 / 工具调用回调）。
@@ -529,7 +538,10 @@ impl HarnessRuntime {
                             );
                         }
                     }
-                    if idle_rounds >= 5 {
+                    // 起跑宽限期内只提示不强制收尾（对齐原版 idleStopMinElapsed=300s）：
+                    // 开局几回合的登录/探测不写回是正常的，避免刚建立会话就被误杀。
+                    if idle_rounds >= 5 && started.elapsed().as_secs() >= opts.idle_min_elapsed_secs
+                    {
                         idle_stopped = true;
                         transcript.append_user(
                             "【引擎·强制收尾】连续 5 回合没有任何写回，本意图判定为无增量，立即收尾。"
@@ -1041,12 +1053,13 @@ mod tests {
             completion_tokens: 5,
         };
 
-        // 连续 5 回合无写回 → idle_stop（且提示过无增量）
+        // 连续 5 回合无写回 → idle_stop（且提示过无增量；测试关闭起跑宽限期）
         let dir =
             std::env::temp_dir().join(format!("ruoyi-harness-{}", uuid::Uuid::new_v4().simple()));
         let opts = RunOptions::new(7, "idle stop test", &dir)
             .with_max_turns(10)
-            .with_idle_stop(true);
+            .with_idle_stop(true)
+            .with_idle_min_elapsed_secs(0);
         let provider = MockProvider::new((0..5).map(tool_step).collect());
         let executor = MockBashExecutor::new();
         let rep = HarnessRuntime::run(&provider, &executor, &opts)
@@ -1061,6 +1074,22 @@ mod tests {
             "missing idle nudge"
         );
         let _ = std::fs::remove_dir_all(&dir);
+
+        // 起跑宽限期内（默认 300s）即使连续无写回也不强制收尾
+        let dir3 =
+            std::env::temp_dir().join(format!("ruoyi-harness-{}", uuid::Uuid::new_v4().simple()));
+        let opts3 = RunOptions::new(9, "idle grace test", &dir3)
+            .with_max_turns(10)
+            .with_idle_stop(true);
+        let provider3 = MockProvider::new((0..5).map(tool_step).collect());
+        let rep3 = HarnessRuntime::run(&provider3, &executor, &opts3)
+            .await
+            .expect("run ok");
+        assert_ne!(
+            rep3.status, "idle_stop",
+            "grace period should prevent early idle stop"
+        );
+        let _ = std::fs::remove_dir_all(&dir3);
 
         // 步数耗尽 → 收尾回合调用模型总结，但状态仍是 max_turns（不是 completed）
         let dir2 =
