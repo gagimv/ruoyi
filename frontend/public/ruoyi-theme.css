@@ -1,6 +1,6 @@
-/* Pojun 原版控制台风格覆盖（登录后内部界面）：
+/* 原版控制台风格覆盖（登录后内部界面）：
    白/浅灰中性底色 + 黑色主按钮 + 细边框卡片 + 轻阴影，兼容既有 dark 主题。
-   新功能（系统日志、LLM 配置链多选、Pojun 风格导航）样式也集中在本文件。 */
+   新功能（系统日志、LLM 配置链多选、原版风格导航）样式也集中在本文件。 */
 
 :root {
   --bg: #fbfbfb;
@@ -20,7 +20,7 @@
   --radius: 10px;
   --radius-sm: 8px;
   --sidebar-w: 228px;
-  --pojun-blue: #3b82f6;
+  --ruoyi-blue: #3b82f6;
 }
 :root[data-theme="dark"] {
   --bg: #09090b;
@@ -38,7 +38,7 @@
 
 body { font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif; font-size: 13.5px; }
 
-/* ---------- 外壳：侧边栏 + 顶栏（对齐 Pojun console shell） ---------- */
+/* ---------- 外壳：侧边栏 + 顶栏（对齐 console shell） ---------- */
 .sidebar { background: var(--panel-2); border-right: 1px solid var(--border); }
 .brand { padding: 14px 14px 10px; gap: 9px; }
 .brand-logo-img { width: 34px; height: 30px; flex: 0 0 34px; }
@@ -97,17 +97,17 @@ body { font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", "Pin
 input, select, textarea { border-radius: 8px; border-color: var(--border); }
 input:focus, select:focus, textarea:focus { border-color: #a1a1aa; box-shadow: 0 0 0 3px rgba(24, 24, 27, 0.08); }
 a { color: inherit; }
-.link { color: var(--pojun-blue); }
+.link { color: var(--ruoyi-blue); }
 .link:hover { text-decoration: underline; }
 .stat { box-shadow: var(--shadow); }
 .stat-num { font-size: 22px; font-weight: 700; }
 
-/* 页头（Pojun 页面标题 + 副标题） */
+/* 页头（页面标题 + 副标题） */
 .pg-head { margin: 2px 0 12px; }
 .pg-title { font-size: 20px; font-weight: 600; letter-spacing: -0.01em; margin: 0 0 2px; color: var(--text); }
 .pg-sub { margin: 0; font-size: 13px; color: var(--muted); }
 
-/* ---------- 系统日志（对齐 Pojun /system/logs） ---------- */
+/* ---------- 系统日志（对齐 /system/logs） ---------- */
 .log-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 2px 0 12px; }
 .log-filter { height: 32px; width: 260px; max-width: 100%; padding: 0 10px; font-size: 12.5px; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; color: var(--text); }
 .log-levels { display: flex; gap: 4px; }
@@ -133,7 +133,7 @@ a { color: inherit; }
 .log-row.log-error .log-text { color: #dc2626; }
 .log-empty { text-align: center; color: var(--muted); padding: 40px 0; margin: 0; }
 
-/* ---------- LLM 配置链多选组件（对齐 Pojun TaskLLMProfileChain） ---------- */
+/* ---------- LLM 配置链多选组件（对齐 TaskLLMProfileChain） ---------- */
 .llm-chain { display: flex; flex-direction: column; gap: 10px; }
 .llm-chain-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-height: 40px; padding: 5px 8px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); cursor: text; transition: border-color 0.12s ease, box-shadow 0.12s ease; }
 .llm-chain-chips.is-open, .llm-chain-chips:focus-within { border-color: #a1a1aa; box-shadow: 0 0 0 3px rgba(24, 24, 27, 0.08); }
@@ -168,7 +168,7 @@ a { color: inherit; }
 .llm-icon-btn:disabled { opacity: 0.35; cursor: not-allowed; }
 .llm-chain-hint { margin: 0; font-size: 12px; color: var(--muted); }
 
-/* ---------- 关联任务（来源任务）多选组件（对齐 Pojun SourceTaskPicker） ---------- */
+/* ---------- 关联任务（来源任务）多选组件（对齐 SourceTaskPicker） ---------- */
 .src-opt-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; }
 .src-opt-main { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 500; }
 .src-opt-goal { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }

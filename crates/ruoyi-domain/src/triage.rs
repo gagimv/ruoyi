@@ -1,4 +1,4 @@
-//! 证据分级与漏洞上报门槛（迁移自 Pojun 证据纪律）。
+//! 证据分级与漏洞上报门槛（迁移自 证据纪律）。
 //!
 //! - 证据四级：L1 接口有响应、L2 输入影响后端逻辑、L3 真实影响达成、L4 关键影响；
 //! - 只有达到 L3 才允许报 critical / high；L2 最多报 medium；L1 不报漏洞；
@@ -6,7 +6,7 @@
 
 use ruoyi_core::crypto::sha256_hex;
 
-/// 四类流量证据角色（对齐 Pojun 证据链）。
+/// 四类流量证据角色（对齐 证据链）。
 pub const TRAFFIC_ROLES: &[&str] = &["baseline", "proof", "verification", "supporting"];
 
 /// 规范化流量证据角色；未知值回退 supporting。

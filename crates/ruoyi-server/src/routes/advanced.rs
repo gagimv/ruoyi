@@ -1,5 +1,5 @@
 //! P2 平台化收尾：API Token（PAT）管理、配置变更 diff 审计、LLM 成本报表、
-//! 附件文档预览（对齐 Pojun `docpreview`：LibreOffice → PDF → pdftoppm）、资产自动补全触发。
+//! 附件文档预览（对齐 `docpreview`：LibreOffice → PDF → pdftoppm）、资产自动补全触发。
 
 use crate::auth::{CurrentUser, require};
 use crate::state::AppState;

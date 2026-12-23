@@ -28,11 +28,13 @@ pub mod llmguard;
 pub mod mcp;
 pub mod mitm;
 pub mod opsec;
+pub mod report_docx;
 pub mod routes;
 pub mod sandbox;
 pub mod scheduler;
 pub mod secret;
 pub mod state;
+pub mod state_md;
 pub mod storage;
 pub mod telemetry;
 pub mod util;
@@ -592,7 +594,7 @@ pub fn build_router(state: AppState) -> Router {
             "/business/sandbox/reset",
             post(routes::lateral::sandbox_reset),
         )
-        // ---------- LLM 厂商知识层（对齐 Pojun，三步向导数据支撑） ----------
+        // ---------- LLM 厂商知识层（对齐原版，三步向导数据支撑） ----------
         .route(
             "/business/llm/presets",
             get(routes::llm_knowledge::llm_presets),

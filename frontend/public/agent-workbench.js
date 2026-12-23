@@ -1,4 +1,4 @@
-// Agent 工作台 — 1:1 对齐 Pojun 原版：卡片网格 + 多 Tab 抽屉编辑器。
+// Agent 工作台 — 1:1 对齐 原版：卡片网格 + 多 Tab 抽屉编辑器。
 // 复用已有 /business/agents/* 接口，不新增后端能力。
 // @ts-check
 
@@ -268,7 +268,7 @@ export function registerAgentViews(ctx) {
     bindTabs();
   }
 
-  /** 新建 Agent 对话（对齐 Pojun：key 格式实时校验） */
+  /** 新建 Agent 对话（对齐原版：key 格式实时校验） */
   function openCreate(onCreated) {
     openModal("新建自定义 Agent",
       '<div class="form-stack">' +

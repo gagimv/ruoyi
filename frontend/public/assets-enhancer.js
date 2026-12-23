@@ -1,4 +1,4 @@
-// 资产管理页增强（对齐 Pojun）：企业卡片网格 + 抽屉编辑 + 范围抽屉。
+// 资产管理页增强（对齐原版）：企业卡片网格 + 抽屉编辑 + 范围抽屉。
 // 保留原 DSL 搜索与资产表，只增强「企业资产范围」区块。
 // @ts-check
 
@@ -25,7 +25,7 @@ export function enhanceAssets(ctx) {
       return Array.isArray(r.data) ? r.data : [];
     }
 
-    // 抽屉：新增/编辑企业（对齐 Pojun：说明文字 + key 语义引导）
+    // 抽屉：新增/编辑企业（对齐原版：说明文字 + key 语义引导）
     async function openCompanySheet(co) {
       const isEdit = !!co;
       const f = { name: co?.companyName || "", remark: co?.remark || "" };

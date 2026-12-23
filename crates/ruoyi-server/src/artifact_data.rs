@@ -1,4 +1,4 @@
-//! 结构化数据附件在线查看（对齐 Pojun `artifact_data_preview`）：
+//! 结构化数据附件在线查看（对齐 `artifact_data_preview`）：
 //! JSON / JSONL / CSV / TSV / 纯文本 → 结构化预览；`.gz` 自动解包；`.zip` 列出条目清单。
 //! 限额：读入 ≤20MB、表格最多 100 行、文本最多 200 行、单值最多 300 字符，超出标记 truncated，原文仍可下载。
 

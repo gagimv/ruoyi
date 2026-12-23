@@ -1,4 +1,4 @@
-// 新建任务向导（对齐 Pojun TaskTemplateControls + 分步表单）：
+// 新建任务向导（对齐 TaskTemplateControls + 分步表单）：
 // 第 1 步选模板一键填充描述/目标/分类 → 第 2 步确认目标与 Agent 模式 → 第 3 步核对并创建。
 // @ts-check
 import { createSourceTaskPicker } from "./source-task-picker.js";
@@ -36,7 +36,7 @@ export function createTaskWizard({ humanUI, api, apiMultipart, esc, toast, navig
     try { const r = await api("/business/task-template/list"); templates = r.data || []; } catch {}
     // LLM 配置链：创建时即可绑定通道，避免任务创建后因未绑定而卡在通道池路由。
     try { const r = await api("/business/llm/profile/list"); profiles = r.data || []; } catch {}
-    // 关联任务（对齐 Pojun SourceTaskPicker）：可多选已有任务只读继承其黑板/资产/发现
+    // 关联任务（对齐 SourceTaskPicker）：可多选已有任务只读继承其黑板/资产/发现
     try { const r = await api("/business/task/list?pageSize=200"); tasks = r.rows || []; } catch {}
     const f = {
       step: 1,
@@ -118,7 +118,7 @@ export function createTaskWizard({ humanUI, api, apiMultipart, esc, toast, navig
         "</div>" +
         humanUI.field("BabelTele 档位", '<select class="hu-input" id="w-tier">' +
           ["BT-L2", "BT-L1", "BT-L3"].map((x) => '<option value="' + x + '"' + (f.babelTier === x ? " selected" : "") + ">" + x + "</option>").join("") + "</select>") +
-        // LLM 配置链：对齐 Pojun 新建任务弹窗（多选有序链），按列表顺序故障转移；首项为当前配置。
+        // LLM 配置链：对齐 新建任务弹窗（多选有序链），按列表顺序故障转移；首项为当前配置。
         humanUI.field("LLM 配置链", '<div id="w-llm-chain"></div>',
           profiles.length === 0
             ? "尚未配置通道：请先到「LLM 通道池」新增并激活，否则任务无法推进"

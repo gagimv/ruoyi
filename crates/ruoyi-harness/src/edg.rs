@@ -207,7 +207,7 @@ impl ExecutableDecisionGraph {
     }
 }
 
-/// 构建破军（Pojun）渗透测试 Agent Harness 的标准 EDG：
+/// 构建 ruoyi 渗透测试 Agent Harness 的标准 EDG：
 ///
 /// ```text
 /// prompt -> model_decide -> tool_exec -> guard_receipt -> gdr_bank

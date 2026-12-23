@@ -1,4 +1,4 @@
-// LLM 配置链多选组件（对齐 Pojun-main `task-llm-profile-chain.tsx`）：
+// LLM 配置链多选组件（对齐 原版 `task-llm-profile-chain.tsx`）：
 // - 可搜索添加（Combobox chips）：已选配置以 chip 展示，输入框搜索未选配置，点击/回车添加
 // - 已选有序列表：序号、名称、模型、角色徽标（当前 / 备用 N / 已跳过）、上移 / 下移 / 移除
 // - 提示：按列表顺序故障转移，第一项为当前配置，仅在明确额度不足时切换下一项。

@@ -42,7 +42,7 @@ enum Commands {
         #[arg(long)]
         no_captcha: bool,
     },
-    /// 初始化/迁移 PostgreSQL 数据库并写入若依 + 破军种子数据
+    /// 初始化/迁移 PostgreSQL 数据库并写入若依 + ruoyi种子数据
     Migrate {
         /// PostgreSQL 连接串（也可用环境变量 DATABASE_URL / RUOYI_PG_DSN）
         #[arg(long, alias = "database-url")]

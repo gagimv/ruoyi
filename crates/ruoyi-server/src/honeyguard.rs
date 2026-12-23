@@ -1,4 +1,4 @@
-//! 蜜罐反制防线（对齐 Pojun `honeyguard`）：对 Agent 执行的 Bash 命令做高危执行模式静态检测，
+//! 蜜罐反制防线（对齐 `honeyguard`）：对 Agent 执行的 Bash 命令做高危执行模式静态检测，
 //! 提供 git 消毒环境变量与隔离区执行检测；由 `AgentToolExecutor` 在拦截层之后、真正执行前调用。
 //!
 //! 背景：目标侧蜜罐会诱导 Agent 把递回文件下载/解包/执行，从而反向控制 Agent 容器。

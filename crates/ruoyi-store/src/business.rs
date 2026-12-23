@@ -1,4 +1,4 @@
-//! 破军业务表 CRUD：任务/目标/意图/资产/漏洞/证据/范围/拦截/Agent/LLM/会话/Harness/报告/消息/Token。
+//! ruoyi 业务表 CRUD：任务/目标/意图/资产/漏洞/证据/范围/拦截/Agent/LLM/会话/Harness/报告/消息/Token。
 
 use crate::db::{Db, StoreError, decode_model};
 use ruoyi_core::query::PageQuery;

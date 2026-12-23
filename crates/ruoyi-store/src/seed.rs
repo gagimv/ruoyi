@@ -1,4 +1,4 @@
-//! 种子数据：若依标准数据 + 破军业务演示数据（幂等，仅在对应表为空时写入）。
+//! 种子数据：若依标准数据 + ruoyi 业务演示数据（幂等，仅在对应表为空时写入）。
 
 use crate::db::{Db, StoreError};
 use ruoyi_core::crypto::{hash_password, sha256_hex};
@@ -2824,7 +2824,7 @@ fn seed_business(db: &Db) -> Result<(), StoreError> {
             "你是 ruoyi 的验证复核专家（Verifier）。先 load_skill 阅读 pentest-verification 手册；只做最小化复现与证据补齐，不扩大攻击面；对照 get_findings 检查每个漏洞的证据等级、复现步骤、流量/截图证据是否一致，无法复现的标记为待确认并说明原因，不得编造证据。你与其他 Agent 的所有对话必须使用 BabelTele 协议（content_encoding=babeltele/1.0），通过 send_agent_message 发送；漏洞详情与报告撰写保持中文自然语言。",
             "漏洞复核与证据链补齐：最小化复现、证据等级校验、误报剔除。",
         ),
-        // ---------- 原版 Pojun 内置 Agent 补齐（功能只多不少） ----------
+        // ---------- 原版 内置 Agent 补齐（功能只多不少） ----------
         (
             "goals",
             "目标拆解 Goals",
@@ -3138,15 +3138,6 @@ fn seed_business(db: &Db) -> Result<(), StoreError> {
         &[],
     );
     let _ = db.execute("DELETE FROM biz_llm_profile WHERE TRIM(base_url) = '' AND (model ILIKE '%mock%' OR profile_name ILIKE '%mock%')", &[]);
-    // 品牌收敛：历史 Agent 提示词 / 公告中的旧项目名统一改为 ruoyi（幂等）
-    let _ = db.execute(
-        "UPDATE biz_agent SET prompt = REPLACE(REPLACE(prompt, '破军（Pojun）重构版 ruoyi', 'ruoyi 若依'), '破军重构版 ruoyi', 'ruoyi 若依') WHERE prompt LIKE '%破军%'",
-        &[],
-    );
-    let _ = db.execute(
-        "UPDATE sys_notice SET notice_content = REPLACE(notice_content, '已完成对破军（Pojun）的 Rust 重构', '已完成 Rust 重构') WHERE notice_content LIKE '%破军%'",
-        &[],
-    );
 
     // 演示任务
     if db.count("biz_task", "", &[])? > 0 {

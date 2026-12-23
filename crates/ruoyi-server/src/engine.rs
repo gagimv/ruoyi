@@ -221,6 +221,14 @@ async fn start_engine_inner(
             "statusUrl": format!("/business/task/{task_id}/engine")
         }));
     }
+    // 按 host 共享限速池：从系统设置读取每 host 最小间隔（默认 300ms，0=关闭）
+    let host_ms = state
+        .settings
+        .lock()
+        .get("biz.opsec.host_min_interval_ms")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(300);
+    ruoyi_harness::set_host_min_interval_ms(host_ms);
     let handle = state.engine.try_start(task_id).map_err(ApiError::warn)?;
     let _ = state.db.execute(
         "UPDATE biz_task SET started_at = ?, finished_at = '', stop_reason = '', lease_owner = ?, heartbeat_at = ? WHERE task_id = ?",
@@ -439,6 +447,13 @@ pub fn budget_snapshot(state: &AppState, task_id: i64, elapsed_secs: u64) -> Val
     })
 }
 
+/// Planner 代码级铁律：Easy-first 优先于深度优先（DB 提示词被改掉也依然生效）。
+const PLANNER_EASY_FIRST_RULE: &str = "规划铁律（Easy-first，优先于深度优先）：存在多个未覆盖方向时，先派【已确认可达/已识别指纹/有直接 CVE 可套/历史同族已破】的 easy 意图——easy 出结果后其 fact 解锁 hard 意图的前置依赖，且 easy 结论先落袋防「hard 卡死拖垮整体进度」。easy 未清空前不派 hard。深度优先是 easy 清空后的策略，不是开局策略。同族目标：一道破了→通用链路写入 fact→其余同族自动可复用，批量收割。";
+/// Worker 代码级规则：Stop 收工门禁三问自检。
+const STOP_GATE_RULE: &str = "收工门禁（引擎强制）：在给出最终答复（不调用工具）前必须完成三问自检：1) 五视角（信息收集 / 认证授权 / 注入 / 业务逻辑 / 配置与依赖）跑完了吗？2) 每个放弃点是否记录了 3 种尝试姿势？3) 还有哪些角度未测？未完成则继续调用工具补齐，不要提前收工。";
+/// Worker 代码级规则：指挥官状态文件 state.md。
+const STATE_MD_RULE: &str = "指挥官状态文件：任务目录下的 state.md 记录已测目标/已确认漏洞/未测角度/已放弃/当前攻击链，引擎每 40 次工具调用会强制刷新。上下文被压缩、截断或重启后的第一动作 = 读取任务目录 state.md 恢复进度，不要从零推导。";
+
 /// 规划一轮意图：优先复用 open/pending；否则调用 Planner（LLM 或启发式）。
 async fn plan_round(
     state: &AppState,
@@ -528,7 +543,7 @@ async fn plan_round(
         let req = ModelRequest {
             model: "planner".into(),
             system: format!(
-                "{planner_prompt}\n基于任务图谱索引与未达成目标，输出 1-4 条新的中文探索意图，每行一条，不要编号与多余解释。不要重复已完成的意图。{wildcard_note}"
+                "{planner_prompt}\n基于任务图谱索引与未达成目标，输出 1-4 条新的中文探索意图，每行一条，不要编号与多余解释。不要重复已完成的意图。{wildcard_note}\n{PLANNER_EASY_FIRST_RULE}"
             ),
             messages: vec![TranscriptMessage::user(format!(
                 "任务目标：{}\n授权目标：{}\n{}\n未达成目标：{}\n已有意图：{}\n请输出下一轮意图。",
@@ -973,6 +988,20 @@ async fn execute_intent(
     if !task.description.trim().is_empty() {
         goal_text = format!("{goal_text}\n任务描述：\n{}", task.description.trim());
     }
+    // 指挥官状态文件 state.md：首次运行自动生成；后续运行/上下文压缩后注入恢复指引
+    let state_md_path = workdir.join("state.md");
+    if !state_md_path.exists() {
+        crate::state_md::write_state_md(state, task_id, &workdir, 0);
+    }
+    if let Ok(smd) = std::fs::read_to_string(&state_md_path) {
+        let smd = smd.trim();
+        if !smd.is_empty() {
+            goal_text = format!(
+                "{goal_text}\n\n【指挥官状态文件 state.md（任务目录）】\n{}\n（上下文被压缩/截断/重启后的第一动作 = 读取任务目录 state.md 恢复进度，不要从零推导。）",
+                crate::context::truncate_bytes(smd, 2600)
+            );
+        }
+    }
     let mut vars = std::collections::HashMap::new();
     vars.insert("task_name".to_string(), task.task_name.clone());
     vars.insert("task_goal".to_string(), task.goal.clone());
@@ -1011,7 +1040,14 @@ async fn execute_intent(
         10
     };
     let worker_tools = crate::routes::p1::agent_tool_specs(state, &agent_key);
-    let worker_note = crate::routes::p1::agent_tool_note(state, &agent_key);
+    let use_real = task.mode == "llm" && has_real_llm_for_task(state, task.task_id);
+    let mut worker_note = crate::routes::p1::agent_tool_note(state, &agent_key);
+    worker_note.push_str("\n");
+    worker_note.push_str(STATE_MD_RULE);
+    if use_real {
+        worker_note.push_str("\n");
+        worker_note.push_str(STOP_GATE_RULE);
+    }
     crate::routes::p1::record_skill_usage(state, &agent_key, task_id);
     heartbeat(state, task_id);
 
@@ -1048,7 +1084,7 @@ async fn execute_intent(
         );
     }
 
-    // 实时进度观察者：模型每回合 / 每次工具调用都写入活动流水并推进进度（对齐 Pojun 实时 emit）
+    // 实时进度观察者：模型每回合 / 每次工具调用都写入活动流水并推进进度（对齐 实时 emit）
     let obs_state = state.clone();
     let obs_worker = worker.clone();
     let obs_intent = intent.intent_id;
@@ -1108,6 +1144,31 @@ async fn execute_intent(
                     json!({ "intentId": obs_intent, "turn": turn }),
                 );
             }
+            "engine_hint" => {
+                let kind = payload["kind"].as_str().unwrap_or("hint");
+                let fps = payload["fingerprints"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str())
+                            .collect::<Vec<_>>()
+                            .join("、")
+                    })
+                    .unwrap_or_default();
+                let msg = if kind == "fingerprint_search" {
+                    format!("{obs_worker} 引擎注入：工具输出命中组件指纹（{fps}），已要求联网检索最新披露与 PoC")
+                } else {
+                    format!("{obs_worker} 引擎注入：收工门禁三问自检")
+                };
+                record_activity(
+                    &obs_state,
+                    task_id,
+                    "engine_hint",
+                    &obs_worker,
+                    &msg,
+                    payload.clone(),
+                );
+            }
             _ => {}
         }
         heartbeat(&obs_state, task_id);
@@ -1122,9 +1183,9 @@ async fn execute_intent(
         })
         .with_extra_tools(worker_tools, worker_note)
         .with_resume(can_resume)
-        .with_observer(observer);
+        .with_observer(observer)
+        .with_stop_gate(use_real);
     opts.transcript_path = transcript_path.clone();
-    let use_real = task.mode == "llm" && has_real_llm_for_task(state, task.task_id);
     let provider: Box<dyn ModelProvider> = if use_real || !state.config.allow_mock_execution {
         Box::new(PoolProvider {
             state: state.clone(),
@@ -1290,7 +1351,7 @@ async fn execute_intent(
                 }
             }
             // LLM 暂不可用（中转 provider_error / 限流 / 超时 / 熔断）：不把意图判死，
-            // 回退为 open 由下一轮重试（对齐 Pojun model_error 退避重跑）。
+            // 回退为 open 由下一轮重试（对齐 model_error 退避重跑）。
             // 认证/权限硬错误（401/403）不再重试，避免整任务无意义地空转三轮。
             let llm_unavailable = !fatal
                 && (e.contains("LLM 通道池全部失败")

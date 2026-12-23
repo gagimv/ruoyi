@@ -1,4 +1,4 @@
-//! LLM 厂商知识层 HTTP 接口（对齐 Pojun `/api/llm/{presets,model-meta,url-hint,models,check,probe}`）。
+//! LLM 厂商知识层 HTTP 接口（对齐 `/api/llm/{presets,model-meta,url-hint,models,check,probe}`）。
 //! 全部挂载在 /business/llm/* 下，沿用管理面鉴权。
 
 use axum::Json;
@@ -71,7 +71,7 @@ struct FetchReq {
 }
 
 /// 解析请求体（兼容 camelCase / snake_case），并用 profileId 兜底 Key/UA/代理等
-/// （对齐 Pojun decodeModelsReq：表单输入优先，其次取已存配置）。
+/// （对齐 decodeModelsReq：表单输入优先，其次取已存配置）。
 fn parse_fetch_req(state: &AppState, body: &Value) -> FetchReq {
     let mut r = FetchReq {
         format: first_str(body, &["format", "provider"]),
@@ -135,7 +135,7 @@ fn build_client(proxy: &str, timeout_secs: u64) -> Result<reqwest::Client, Strin
         .map_err(|e| format!("构建 HTTP 客户端失败: {e}"))
 }
 
-/// POST /business/llm/models — 在线拉取模型列表，失败回退厂商预置（对齐 Pojun pgListModels / fetchProviderModels）。
+/// POST /business/llm/models — 在线拉取模型列表，失败回退厂商预置（对齐 pgListModels / fetchProviderModels）。
 pub async fn llm_models(
     State(state): State<AppState>,
     Extension(_user): Extension<CurrentUser>,
@@ -184,7 +184,7 @@ pub async fn llm_models(
     ))
 }
 
-/// POST /business/llm/check — 连通分诊（拉模型列表 + 错误分类讲人话，对齐 Pojun llmCheck）。
+/// POST /business/llm/check — 连通分诊（拉模型列表 + 错误分类讲人话，对齐 llmCheck）。
 pub async fn llm_check(
     State(state): State<AppState>,
     Extension(_user): Extension<CurrentUser>,
@@ -229,7 +229,7 @@ pub async fn llm_check(
     json_ok(RuoYi::ok_data(out))
 }
 
-/// 真实发起一次最小 chat 请求（探测专用，对齐 Pojun llmProbeChat）。
+/// 真实发起一次最小 chat 请求（探测专用，对齐 llmProbeChat）。
 async fn probe_chat(
     format: &str,
     base: &str,

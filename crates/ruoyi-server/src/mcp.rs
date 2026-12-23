@@ -1,4 +1,4 @@
-//! MCP 客户端（对齐 Pojun `mcphttp` / `mcp-servers`）：支持 HTTP JSON-RPC 与 stdio 子进程两种传输的
+//! MCP 客户端（对齐 `mcphttp` / `mcp-servers`）：支持 HTTP JSON-RPC 与 stdio 子进程两种传输的
 //! `tools/list` 刷新与 `tools/call` 调用；供 `routes::p1` 的刷新/调用接口与 Agent 的 `mcp_call` 工具复用。
 
 use crate::state::AppState;

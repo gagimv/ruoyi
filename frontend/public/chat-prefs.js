@@ -1,4 +1,4 @@
-// 对话发送方式偏好（纯前端 localStorage，不入库；跨标签页 / 跨页面实时同步，对齐 Pojun chat-send-mode）。
+// 对话发送方式偏好（纯前端 localStorage，不入库；跨标签页 / 跨页面实时同步，对齐 chat-send-mode）。
 // - enter：Enter 发送，Shift+Enter 换行（默认）
 // - ctrl-enter：Ctrl/Cmd+Enter 发送，Enter 换行
 // - 中文等输入法组合输入（isComposing / keyCode 229）期间绝不触发发送，避免回车选词误发。

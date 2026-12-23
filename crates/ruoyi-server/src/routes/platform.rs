@@ -650,7 +650,23 @@ pub async fn report_export(
         .into_response());
     }
     if fmt == "docx" {
-        let bytes = ruoyi_domain::markdown_to_docx(&r.title, &r.content);
+        let shot_cap = q
+            .get("shots")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(crate::report_docx::DEFAULT_SHOT_CAP);
+        let task = state
+            .db
+            .get_task(r.task_id)
+            .map_err(db_err)?
+            .unwrap_or_default();
+        let findings = state.db.list_findings_by_task(r.task_id).map_err(db_err)?;
+        let bytes = crate::report_docx::build_report_docx(
+            &state,
+            &task,
+            &findings,
+            &r.title,
+            shot_cap,
+        );
         return Ok((
             StatusCode::OK,
             [
@@ -781,7 +797,7 @@ pub async fn dashboard_overview(
 }
 
 /// GET /business/dashboard/summary?days=30 — 仪表盘聚合数据（总览 / Token 消耗 / 活动流 / 最近发现）。
-/// 对齐 Pojun 仪表盘：一次请求拿齐首屏数据，避免多接口瀑布；聚合在后端完成，前端只负责渲染。
+/// 对齐 仪表盘：一次请求拿齐首屏数据，避免多接口瀑布；聚合在后端完成，前端只负责渲染。
 pub async fn dashboard_summary(
     State(state): State<AppState>,
     Extension(_user): Extension<CurrentUser>,
@@ -883,7 +899,7 @@ pub async fn dashboard_summary(
             .unwrap_or("")
             .cmp(b["day"].as_str().unwrap_or(""))
     });
-    // 定价表判定免费 / 收费（无定价按免费展示，与 Pojun 一致）
+    // 定价表判定免费 / 收费（无定价按免费展示，与原版一致）
     let prices = state
         .db
         .query_json("SELECT model, input_per_m AS inputPerM, output_per_m AS outputPerM FROM biz_model_price", &[])

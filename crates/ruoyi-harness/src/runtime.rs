@@ -36,6 +36,10 @@ pub struct RunOptions {
     pub resume: bool,
     /// 实时进度观察者（None = 不回调）。
     pub observer: Option<RunObserver>,
+    /// 引擎注入：工具输出命中框架/组件指纹时自动注入「联网搜洞」指令（默认开启）。
+    pub engine_hints: bool,
+    /// Stop 收工门禁：模型给出最终答复前先做三问自检（默认关闭，真实 LLM 任务开启）。
+    pub stop_gate: bool,
 }
 
 impl std::fmt::Debug for RunOptions {
@@ -71,7 +75,19 @@ impl RunOptions {
             extra_note: String::new(),
             resume: false,
             observer: None,
+            engine_hints: true,
+            stop_gate: false,
         }
+    }
+    /// 引擎注入开关（指纹触发联网搜洞指令）。
+    pub fn with_engine_hints(mut self, on: bool) -> Self {
+        self.engine_hints = on;
+        self
+    }
+    /// Stop 收工门禁开关（回合结束前三问自检）。
+    pub fn with_stop_gate(mut self, on: bool) -> Self {
+        self.stop_gate = on;
+        self
     }
     /// 注入实时进度观察者（模型回合 / 工具调用回调）。
     pub fn with_observer(mut self, observer: RunObserver) -> Self {
@@ -168,6 +184,9 @@ impl HarnessRuntime {
             0u32
         };
         let mut final_text = String::new();
+        let mut tool_seq = 0usize;
+        let mut hinted_fps: HashSet<String> = HashSet::new();
+        let mut stop_gate_used = false;
         let started = Instant::now();
         let started_at = now_string();
         let mut system_prompt = render_runtime_prompt(&transcript.path, "{image_part}");
@@ -264,6 +283,15 @@ impl HarnessRuntime {
                         &format!("bypassed {bypassed}; cert={} call={call_id}", cert.schema),
                     );
                     transcript.append_tool(&call_id, &cand.tool, format_receipt(&receipt));
+                    tool_seq += 1;
+                    maybe_inject_fingerprint_hint(
+                        &mut transcript,
+                        &cand.tool,
+                        &receipt,
+                        &mut hinted_fps,
+                        tool_seq,
+                        opts,
+                    );
                     receipts.push(receipt);
                     transcript.turn = turns as u64;
                     transcript.total_tokens = ledger.actual_tokens;
@@ -317,6 +345,27 @@ impl HarnessRuntime {
             transcript.cost_usd = ledger.cost_estimate(&opts.model).total_cost_usd;
 
             if resp.tool_calls.is_empty() {
+                // Stop 收工门禁：真实 LLM 任务在最终答复前强制三问自检（每轮最多一次）
+                if opts.stop_gate && !stop_gate_used && turns < opts.max_turns {
+                    stop_gate_used = true;
+                    transcript.append_assistant(visible.clone(), vec![]);
+                    transcript.append_user(
+                        "【引擎·收工门禁】收工前请先完成三问自检并逐条简要回答：\n1. 五视角（信息收集 / 认证授权 / 注入 / 业务逻辑 / 配置与依赖）跑完了吗？\n2. 每个放弃点是否记录了 3 种尝试姿势？\n3. 还有哪些角度未测？\n若仍有未测角度、未记录放弃姿势或未验证的高价值方向，请继续调用工具补齐后再收工；确认完成后再给出最终答复（不调用工具）。"
+                            .to_string(),
+                    );
+                    if let Some(obs) = &opts.observer {
+                        obs(
+                            "engine_hint",
+                            serde_json::json!({
+                                "kind": "stop_gate",
+                                "turn": turns,
+                                "preview": preview_text(&visible, 100)
+                            }),
+                        );
+                    }
+                    transcript.save().map_err(|e| format!("save transcript failed: {e}"))?;
+                    continue;
+                }
                 final_text = visible.trim().to_string();
                 if let Some(obs) = &opts.observer {
                     obs(
@@ -369,6 +418,15 @@ impl HarnessRuntime {
                 }
                 ledger.record_tool(&tc.name, &format!("call {call_id}"));
                 transcript.append_tool(&call_id, &tc.name, format_receipt(&receipt));
+                tool_seq += 1;
+                maybe_inject_fingerprint_hint(
+                    &mut transcript,
+                    &tc.name,
+                    &receipt,
+                    &mut hinted_fps,
+                    tool_seq,
+                    opts,
+                );
                 receipts.push(receipt);
             }
             transcript
@@ -397,6 +455,171 @@ impl HarnessRuntime {
             started_at,
             finished_at: now_string(),
         })
+    }
+}
+
+// ==================== 引擎注入：指纹触发联网搜洞 ====================
+
+/// 常见框架/组件/中间件指纹（小写子串匹配）。工具输出出现这些信号时，
+/// 引擎自动注入联网搜洞指令（最新披露 + 漏洞总量 + PoC 取用），避免漏掉 EOL 平台的新洞。
+const FINGERPRINT_SIGNALS: &[(&str, &str)] = &[
+    ("microsoft-iis", "Microsoft IIS"),
+    ("iis/", "Microsoft IIS"),
+    ("tomcat", "Apache Tomcat"),
+    ("serv-u", "Serv-U FTP"),
+    ("weblogic", "Oracle WebLogic"),
+    ("jboss", "JBoss"),
+    ("wildfly", "WildFly"),
+    ("websphere", "IBM WebSphere"),
+    ("tongweb", "TongWeb"),
+    ("apache/", "Apache HTTPD"),
+    ("apache httpd", "Apache HTTPD"),
+    ("nginx/", "Nginx"),
+    ("openresty", "OpenResty"),
+    ("lighttpd", "Lighttpd"),
+    ("jetty", "Jetty"),
+    ("undertow", "Undertow"),
+    ("php/", "PHP"),
+    ("asp.net", "ASP.NET"),
+    ("x-powered-by", "X-Powered-By"),
+    ("thinkphp", "ThinkPHP"),
+    ("spring boot", "Spring Boot"),
+    ("springboot", "Spring Boot"),
+    ("shiro", "Apache Shiro"),
+    ("fastjson", "Fastjson"),
+    ("log4j", "Log4j"),
+    ("struts", "Struts2"),
+    ("宝塔", "宝塔面板"),
+    ("baota", "宝塔面板"),
+    ("phpstudy", "phpStudy"),
+    ("discuz", "Discuz!"),
+    ("dedecms", "DedeCMS"),
+    ("ecshop", "ECShop"),
+    ("seacms", "SeaCMS"),
+    ("wordpress", "WordPress"),
+    ("drupal", "Drupal"),
+    ("joomla", "Joomla"),
+    ("jenkins", "Jenkins"),
+    ("gitlab", "GitLab"),
+    ("confluence", "Confluence"),
+    ("jira", "Jira"),
+    ("zabbix", "Zabbix"),
+    ("grafana", "Grafana"),
+    ("kibana", "Kibana"),
+    ("elasticsearch", "Elasticsearch"),
+    ("solr", "Apache Solr"),
+    ("hadoop", "Hadoop"),
+    ("couchdb", "CouchDB"),
+    ("rabbitmq", "RabbitMQ"),
+    ("redis", "Redis"),
+    ("mysql", "MySQL"),
+    ("mariadb", "MariaDB"),
+    ("postgresql", "PostgreSQL"),
+    ("mongodb", "MongoDB"),
+    ("microsoft sql server", "MSSQL"),
+    ("exchange", "Microsoft Exchange"),
+    ("sharepoint", "SharePoint"),
+    ("citrix", "Citrix"),
+    ("fortinet", "Fortinet"),
+    ("fortigate", "FortiGate"),
+    ("hikvision", "Hikvision"),
+    ("dahua", "Dahua"),
+    ("ruijie", "Ruijie"),
+    ("d-link", "D-Link"),
+    ("tp-link", "TP-Link"),
+    ("vmware", "VMware"),
+    ("esxi", "VMware ESXi"),
+    ("openssh", "OpenSSH"),
+    ("vsftpd", "vsftpd"),
+    ("proftpd", "ProFTPD"),
+    ("pure-ftpd", "Pure-FTPd"),
+    ("filezilla", "FileZilla"),
+    ("bind9", "BIND"),
+    ("dnsmasq", "dnsmasq"),
+    ("docker", "Docker"),
+    ("kubernetes", "Kubernetes"),
+    ("minio", "MinIO"),
+    ("nexus", "Nexus"),
+    ("harbor", "Harbor"),
+    ("sonarqube", "SonarQube"),
+    ("nextcloud", "Nextcloud"),
+    ("owncloud", "ownCloud"),
+    ("roundcube", "Roundcube"),
+    ("coremail", "Coremail"),
+    ("seeyon", "致远 OA"),
+    ("weaver", "泛微 OA"),
+    ("landray", "蓝凌 OA"),
+    ("kingdee", "金蝶"),
+    ("yonyou", "用友"),
+    ("traefik", "Traefik"),
+    ("haproxy", "HAProxy"),
+    ("caddy", "Caddy"),
+    ("f5 big-ip", "F5 BIG-IP"),
+    ("netscaler", "Citrix NetScaler"),
+    ("sangfor", "深信服"),
+    ("h3c", "H3C"),
+];
+
+/// 从工具输出中识别框架/组件指纹（最多返回 4 个，按匹配顺序去重）。
+pub fn detect_fingerprints(text: &str) -> Vec<String> {
+    let lower = text.to_lowercase();
+    let mut out: Vec<String> = Vec::new();
+    for (pat, label) in FINGERPRINT_SIGNALS {
+        if lower.contains(pat) && !out.iter().any(|x| x == label) {
+            out.push((*label).to_string());
+            if out.len() >= 4 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// 工具输出命中指纹且尚未提示过 → 注入「联网搜洞」指令（同指纹只提示一次，且至少间隔 4 次工具调用）。
+fn maybe_inject_fingerprint_hint(
+    transcript: &mut Transcript,
+    tool: &str,
+    receipt: &Receipt,
+    seen: &mut HashSet<String>,
+    tool_seq: usize,
+    opts: &RunOptions,
+) {
+    if !opts.engine_hints {
+        return;
+    }
+    if matches!(tool, "web_search" | "search_vulns" | "get_poc" | "vision_analyze") {
+        return;
+    }
+    let text = format!("{}\n{}", receipt.stdout, receipt.stderr);
+    if text.len() < 12 {
+        return;
+    }
+    let fps: Vec<String> = detect_fingerprints(&text)
+        .into_iter()
+        .filter(|f| !seen.contains(f))
+        .collect();
+    if fps.is_empty() {
+        return;
+    }
+    // 同一 run 内同指纹只注入一次
+    for f in &fps {
+        seen.insert(f.clone());
+    }
+    let hint = format!(
+        "【引擎注入·联网搜洞】工具输出出现框架/组件指纹：{}。EOL 平台 ≠ 无新洞：请立即调用 web_search（或 search_vulns / get_poc）检索上述组件及版本的最新披露、漏洞总量与 PoC 取用方式，再决定后续利用路径；不要仅凭历史经验下结论。",
+        fps.join("、")
+    );
+    transcript.append_user(hint);
+    if let Some(obs) = &opts.observer {
+        obs(
+            "engine_hint",
+            serde_json::json!({
+                "kind": "fingerprint_search",
+                "turn": tool_seq,
+                "fingerprints": fps,
+                "tool": tool
+            }),
+        );
     }
 }
 

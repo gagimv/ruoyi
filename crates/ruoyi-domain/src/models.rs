@@ -217,7 +217,7 @@ pub struct LlmProfile {
     pub status: String,
     pub remark: String,
     pub create_time: String,
-    /// 协议族：openai / anthropic / openai-responses（对齐 Pojun）
+    /// 协议族：openai / anthropic / openai-responses（对齐原版）
     pub format: String,
     /// 厂商预设 ID（llmpresets.id）
     pub preset_id: String,

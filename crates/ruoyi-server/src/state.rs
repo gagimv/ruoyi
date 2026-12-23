@@ -27,7 +27,7 @@ pub struct AppState {
     pub engine: Arc<EngineRegistry>,
     /// LLM 多通道池运行态（轮询 / 熔断冷却）
     pub llm_pool: Arc<LlmPoolState>,
-    /// LLM 出站并发闸门（对齐 Pojun 共享限速：避免并发请求打爆中转/上游返回 provider_error）
+    /// LLM 出站并发闸门（对齐 共享限速：避免并发请求打爆中转/上游返回 provider_error）
     pub llm_sem: Arc<tokio::sync::Semaphore>,
     /// MFA 二次验证挑战票据（短时有效）
     pub mfa: Arc<MfaChallenges>,
@@ -191,7 +191,7 @@ pub struct Counters {
     pub task_runs: AtomicU64,
 }
 
-/// 实时日志环形缓冲（最多 3000 条，对齐 Pojun logSink）：
+/// 实时日志环形缓冲（最多 3000 条，对齐 logSink）：
 /// 保留最近日志供 SSE 回放与 `/business/logs/recent`，并通过 `pending` 队列异步落库
 /// 到 `biz_app_log`；重启时从库中恢复最近 100 条作为历史上下文。
 #[derive(Default)]

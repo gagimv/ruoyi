@@ -1,6 +1,6 @@
 //! 宿主工具安装执行器：按 `assets/hostenv_recipes.json` 的固定配方安装缺失工具。
 //!
-//! 配方来自上游 `pojun-hostd` 的工具目录（apt / pip / GitHub Release / 安装脚本），
+//! 配方来自上游 `ruoyi-hostd` 的工具目录（apt / pip / GitHub Release / 安装脚本），
 //! 本模块只接受目录里登记的固定 argv/脚本，不接受自由命令输入。
 //! 供 CLI（`ruoyi hostenv-install --all`）、部署工作流后台预装与 Web 端「一键安装」共用。
 

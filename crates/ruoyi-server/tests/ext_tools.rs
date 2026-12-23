@@ -1,4 +1,4 @@
-//! 扩展 Agent 工具（对齐 Pojun 114 工具目录新增的 88 个工具）真实实现验证：
+//! 扩展 Agent 工具（对齐 114 工具目录新增的 88 个工具）真实实现验证：
 //! 每个工具都通过 `AgentToolExecutor::execute` 真实执行，校验数据库/文件系统/运行时状态副作用。
 
 use axum::routing::{get, post};
@@ -944,7 +944,7 @@ async fn ext_tools_all_real_implementations() {
     .await;
     assert_eq!(v["updated"], true, "{v}");
 
-    // ---------- 工具目录完整性：覆盖原版 Pojun 全部 114 个工具 ----------
+    // ---------- 工具目录完整性：覆盖原版 全部 114 个工具 ----------
     let specs = domain_tool_specs();
     let names: std::collections::HashSet<String> = specs
         .iter()

@@ -1650,7 +1650,7 @@ pub async fn c2_beacon(
 
 pub(crate) fn builtin_payload_templates() -> Vec<Value> {
     vec![
-        // 以下 7 个模板对齐 Pojun payload 包（webshell / loader 参数化模板，仅授权测试）
+        // 以下 7 个模板对齐 payload 包（webshell / loader 参数化模板，仅授权测试）
         json!({
             "id": "php-eval",
             "name": "PHP 命令执行",
@@ -1808,7 +1808,7 @@ pub async fn payload_build(
         if h.is_empty() { "127.0.0.1".into() } else { h }
     };
     let lport = body_i64(&body, "lport");
-    // 模板参数（对齐 Pojun params）：param / url，可从 params 对象或顶层字段传入
+    // 模板参数（对齐 params）：param / url，可从 params 对象或顶层字段传入
     let param_val = body
         .get("params")
         .and_then(|p| p.get("param"))

@@ -335,7 +335,7 @@ pub fn auto_retention(state: &AppState) -> bool {
     deleted > 0
 }
 
-/// 资产自动补全（对齐 Pojun `enrich`）：对缺少 IP 的域名资产做 DNS 解析并写回。
+/// 资产自动补全（对齐 `enrich`）：对缺少 IP 的域名资产做 DNS 解析并写回。
 pub async fn enrich_assets(state: &AppState, limit: i64) {
     let en = state
         .settings

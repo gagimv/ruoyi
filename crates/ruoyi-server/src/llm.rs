@@ -1,4 +1,4 @@
-//! LLM 多通道池（对齐 Pojun `llmpool` / `llmquota` / `llmrec` / 角色路由 / 成本治理）：
+//! LLM 多通道池（对齐 `llmpool` / `llmquota` / `llmrec` / 角色路由 / 成本治理）：
 //! 角色路由 + 优先级轮询 + 失败重试 + 熔断冷却 + 配额 + 成本定价 + 原始请求/响应记录；Mock 通道离线可用。
 
 use crate::state::AppState;
@@ -140,7 +140,7 @@ pub fn is_transient_llm_error(msg: &str) -> bool {
     .any(|k| m.contains(k))
 }
 
-/// 明确额度不足类错误：触发任务 LLM 配置链故障转移到下一项（对齐 Pojun：仅额度错误推进任务链）。
+/// 明确额度不足类错误：触发任务 LLM 配置链故障转移到下一项（对齐原版：仅额度错误推进任务链）。
 pub fn is_quota_llm_error(msg: &str) -> bool {
     let m = msg.to_lowercase();
     [
@@ -766,7 +766,7 @@ pub async fn complete_with_pool(
                     }
                     continue;
                 }
-                // 非额度错误（认证/权限/网络等）：不推进任务配置链，直接返回错误（对齐 Pojun 语义）
+                // 非额度错误（认证/权限/网络等）：不推进任务配置链，直接返回错误（对齐 语义）
                 return Err(ApiError::error(format!(
                     "LLM 通道调用失败（未推进任务配置链）：{last_err}"
                 )));

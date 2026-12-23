@@ -234,7 +234,7 @@ pub async fn skill_match(
 
 // ==================== MCP ====================
 
-/// 13 个内置 MCP 预设（对齐 Pojun 内置资产清单）
+/// 13 个内置 MCP 预设（对齐 内置资产清单）
 pub fn mcp_presets() -> Vec<Value> {
     let mk = |name: &str, transport: &str, command: &str, url: &str, desc: &str| json!({ "name": name, "transport": transport, "command": command, "url": url, "description": desc });
     vec![
@@ -1095,7 +1095,7 @@ pub(crate) async fn send_notify(
     }
 }
 
-/// 通知推送全局设置（对齐 Pojun notify：总开关 / 回链地址 / 汇总周期）。
+/// 通知推送全局设置（对齐 notify：总开关 / 回链地址 / 汇总周期）。
 pub(crate) fn notify_settings_value(state: &AppState) -> Value {
     let g = |k: &str| state.settings.lock().get(k).cloned().unwrap_or_default();
     let enabled = g("biz.notify.enabled");

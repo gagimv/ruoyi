@@ -352,6 +352,161 @@ pub fn markdown_to_docx(title: &str, markdown: &str) -> Vec<u8> {
     ])
 }
 
+/// 富文档块：用于带 Burp 风格截图的渗透报告 Word 生成。
+pub enum DocxBlock {
+    H1(String),
+    H2(String),
+    H3(String),
+    P(String),
+    Code(String),
+    /// PNG 图片字节（嵌入 word/media/）
+    Image(Vec<u8>),
+}
+
+fn png_dimensions(png: &[u8]) -> Option<(u32, u32)> {
+    if png.len() < 24 || &png[..8] != b"\x89PNG\r\n\x1a\n" {
+        return None;
+    }
+    let w = u32::from_be_bytes(png[16..20].try_into().ok()?);
+    let h = u32::from_be_bytes(png[20..24].try_into().ok()?);
+    if w == 0 || h == 0 {
+        None
+    } else {
+        Some((w, h))
+    }
+}
+
+/// 将结构化块（标题/段落/代码块/图片）生成 `.docx` 字节流（支持嵌入 PNG 截图）。
+pub fn blocks_to_docx(title: &str, blocks: &[DocxBlock]) -> Vec<u8> {
+    let mut body = String::new();
+    let mut media: Vec<Vec<u8>> = Vec::new();
+    let mut img_rels = String::new();
+    let mut img_idx = 0usize;
+    for b in blocks {
+        match b {
+            DocxBlock::H1(t) => body.push_str(&para_xml(
+                &clean_inline(t),
+                true,
+                36,
+                "17335C",
+                false,
+                "center",
+                "",
+                false,
+            )),
+            DocxBlock::H2(t) => body.push_str(&para_xml(
+                &clean_inline(t),
+                true,
+                28,
+                "17335C",
+                false,
+                "",
+                "",
+                false,
+            )),
+            DocxBlock::H3(t) => body.push_str(&para_xml(
+                &clean_inline(t),
+                true,
+                24,
+                "1F2D3D",
+                false,
+                "",
+                "",
+                false,
+            )),
+            DocxBlock::P(t) => body.push_str(&para_xml(
+                &clean_inline(t),
+                false,
+                21,
+                "1F2D3D",
+                false,
+                "",
+                "",
+                true,
+            )),
+            DocxBlock::Code(t) => {
+                // 代码块按行拆分为段落，避免单段超长导致 Word 排版溢出
+                let mut n = 0usize;
+                for line in t.lines().take(240) {
+                    body.push_str(&para_xml(
+                        line, false, 17, "1F2D3D", true, "", "F4F6FA", false,
+                    ));
+                    n += 1;
+                }
+                if n == 0 {
+                    body.push_str(&para_xml(
+                        "", false, 17, "1F2D3D", true, "", "F4F6FA", false,
+                    ));
+                }
+            }
+            DocxBlock::Image(png) => {
+                let Some((w, h)) = png_dimensions(png) else {
+                    continue;
+                };
+                img_idx += 1;
+                let rid = format!("rIdImg{img_idx}");
+                let fname = format!("image{img_idx}.png");
+                media.push(png.clone());
+                img_rels.push_str(&format!(
+                    "<Relationship Id=\"{rid}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"media/{fname}\"/>"
+                ));
+                let max_w_emu: u64 = 5_760_000; // 6.0 英寸
+                let mut cx = (w as u64) * 9525;
+                let mut cy = (h as u64) * 9525;
+                if cx > max_w_emu {
+                    cy = cy * max_w_emu / cx;
+                    cx = max_w_emu;
+                }
+                let drawing = format!(
+                    "<w:drawing><wp:inline distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\"><wp:extent cx=\"{cx}\" cy=\"{cy}\"/><wp:docPr id=\"{id}\" name=\"Picture{id}\"/><a:graphic xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\"><pic:pic xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\"><pic:nvPicPr><pic:cNvPr id=\"{id}\" name=\"Picture{id}\"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed=\"{rid}\"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{cx}\" cy=\"{cy}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing>",
+                    id = img_idx
+                );
+                body.push_str(&format!(
+                    "<w:p><w:pPr><w:jc w:val=\"center\"/></w:pPr><w:r>{drawing}</w:r></w:p>"
+                ));
+            }
+        }
+    }
+    let content_types = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/><Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/><Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/></Types>"#;
+    let rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.xml"/></Relationships>"#;
+    let doc_rels = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>{img_rels}</Relationships>"
+    );
+    let styles = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Microsoft YaHei" w:hAnsi="Microsoft YaHei" w:eastAsia="Microsoft YaHei"/><w:sz w:val="21"/><w:lang w:val="en-US" w:eastAsia="zh-CN"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:line="320" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults></w:styles>"#;
+    let core = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>{}</dc:title><dc:creator>ruoyi</dc:creator></cp:coreProperties>"#,
+        xml_escape(title)
+    );
+    let app = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"><Application>ruoyi（若依）</Application></Properties>"#;
+    let body_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"><w:body>{}<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1300" w:bottom="1440" w:left="1300" w:header="851" w:footer="992"/></w:sectPr></w:body></w:document>"#,
+        body
+    );
+    let mut files: Vec<(String, Vec<u8>)> = vec![
+        ("[Content_Types].xml".to_string(), content_types.as_bytes().to_vec()),
+        ("_rels/.rels".to_string(), rels.as_bytes().to_vec()),
+        ("docProps/core.xml".to_string(), core.into_bytes()),
+        ("docProps/app.xml".to_string(), app.as_bytes().to_vec()),
+        ("word/_rels/document.xml.rels".to_string(), doc_rels.into_bytes()),
+        ("word/styles.xml".to_string(), styles.as_bytes().to_vec()),
+        ("word/document.xml".to_string(), body_xml.into_bytes()),
+    ];
+    for (i, png) in media.iter().enumerate() {
+        files.push((format!("word/media/image{}.png", i + 1), png.clone()));
+    }
+    let refs: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(n, b)| (n.as_str(), b.as_slice()))
+        .collect();
+    build_stored_zip(&refs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

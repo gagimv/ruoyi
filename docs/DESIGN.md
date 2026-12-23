@@ -143,14 +143,14 @@ ruoyi-core  (响应/分页/加密/JWT/配置)
 
 ## 8.3 环境能力探测与补全（`hostenv` + `capabilities`）
 
-- **`hostenv.rs`**：92 项工具目录（`ToolDef{name,bin,category,kind,apt,pip,detect,repo,purpose}`，12 个分类按攻击面排序）与 Pojun `hosttools` 对齐；`tool_available` 支持 PATH 查找（Windows 兼容 PATHEXT/.exe）、`path:`/`dir:` 路径探测、`python:module` 探测（60s 缓存）；`inventory(state, refresh)` 用 `JoinSet` 并发探测并缓存 30s，输出 `{total,available,missing,summary,categories,tools,hostd,capabilities}`；`hostd_info` 探测 `ruoyi-hostd` 二进制/socket 并给出横幅文案。
+- **`hostenv.rs`**：92 项工具目录（`ToolDef{name,bin,category,kind,apt,pip,detect,repo,purpose}`，12 个分类按攻击面排序）与 `hosttools` 对齐；`tool_available` 支持 PATH 查找（Windows 兼容 PATHEXT/.exe）、`path:`/`dir:` 路径探测、`python:module` 探测（60s 缓存）；`inventory(state, refresh)` 用 `JoinSet` 并发探测并缓存 30s，输出 `{total,available,missing,summary,categories,tools,hostd,capabilities}`；`hostd_info` 探测 `ruoyi-hostd` 二进制/socket 并给出横幅文案。
 - **`capabilities.rs`**：
   - `web_search`：`search_config` 依次读取系统配置/环境变量并自动选择 DeepSeek（`/v1/tools/search`，可回退官方 LLM 通道）/Tavily/Serper/Brave/通用网关；结果归一化为 `{title,url,snippet}`；未配置返回 `configured:false` + hints。
   - `vision_analyze`：`vision_config` 从环境变量、`biz.llm.vision.profile_id`、`role=vision` 通道或视觉模型名特征解析；`resolve_image` 校验任务目录边界（canonicalize）、magic bytes（png/jpeg/gif/webp）、大小限制；按 OpenAI `image_url` 多模态消息调用并写入 `biz_llm_call(role=vision)` 与成本。
-  - `miniapp_unpack`：内嵌 Pojun 三个脚本（`assets/miniapp/`），运行时落到 `data/scripts/miniapp` 并调用 bash+python3 完成安全解包/V1MMWX 解密/质量门禁；无 python3 时回退 `extract_plain_wxapkg`（纯 Rust 解析索引、兼容 14/18 字节头与绝对/相对 offset、严格路径清洗）；解包后扫描审计并把 AppID/接口域名写入 `biz_asset(source=miniapp-unpack)`。
+  - `miniapp_unpack`：内嵌三个脚本（`assets/miniapp/`），运行时落到 `data/scripts/miniapp` 并调用 bash+python3 完成安全解包/V1MMWX 解密/质量门禁；无 python3 时回退 `extract_plain_wxapkg`（纯 Rust 解析索引、兼容 14/18 字节头与绝对/相对 offset、严格路径清洗）；解包后扫描审计并把 AppID/接口域名写入 `biz_asset(source=miniapp-unpack)`。
   - SSH 隧道：`tunnel_start/tunnel_stop/tunnel_list` 基于 `hostenv::which_bin("ssh")` 与 `sshpass` 探测；密钥认证写临时 key 文件（0600），密码认证使用 `sshpass -e`；`socks5` 模式自动登记 `biz_proxy(source=ssh-egress)`；子进程存放于 `AppState.tunnels`。
   - `capabilities()` 汇总四项能力的 `{key,name,available,provider,detail,hint}`，同时进入 `/business/hostenv/catalog`、`/business/capabilities/status` 与 Agent 工具集（`web_search`/`vision_analyze`/`miniapp_unpack`）。
-- **前端**：「宿主环境」页改为 Pojun 风格：hostd 横幅、可用/缺失统计、能力卡片、12 类工具表（工具/用途/状态/安装方式与提示），支持重新检测与缺失工具修复作业。
+- **前端**：「宿主环境」页改为 原版风格：hostd 横幅、可用/缺失统计、能力卡片、12 类工具表（工具/用途/状态/安装方式与提示），支持重新检测与缺失工具修复作业。
 
 ## 8.4 P0 WebUI 重构与工作台
 
@@ -191,7 +191,7 @@ ruoyi-core  (响应/分页/加密/JWT/配置)
 - **前端**：`views-admin.js` ES Module 拆分系统管理视图；登录页企业认证入口与 `oidc_token` 启动消费；LLM 流式测试、知识检索、报告 HTML/PDF/diff、自动复测、任务优先级、工作空间终端、审计/持久化日志/预算/告警阈值配置。
 - **测试**：`hardening.rs`、`p1_enterprise.rs`、`p2_hardening.rs` 与单元测试；全量 90 项通过。
 
-## 8.8 附件能力与 WebUI 交互补全（对齐 Pojun 对比表）
+## 8.8 附件能力与 WebUI 交互补全（对齐 对比表）
 
 - **配额可配置**：`tools.rs::artifact_quota` 读取 `biz.artifact.max_count` / `biz.artifact.max_bytes`（0=不限制），上传校验与列表 quota 统一走该函数；设置白名单新增 `biz.artifact.max_count`、`biz.artifact.max_bytes`、`biz.docpreview.max_pages`（1-10）并带校验。
 - **多页文档预览**：`advanced.rs` 重构预览为 `ensure_doc_preview`（缓存目录 `data_dir/previews/artifact-{id}`，meta.json 记录 pages/maxPages/sourceSize/sourceMtime/generatedAt；LibreOffice `-env:UserInstallation` 隔离 profile + HOME 临时目录；`pdftoppm -png -f 1 -l max_pages` 多页渲染），新增 `/preview/meta`、`/preview/page/{page}`、`POST /preview/regenerate`，保留 `/preview` 兼容（图片直出、文档默认第 1 页、`?page=N` 指定页）。

@@ -1,6 +1,6 @@
-// Pojun 原版信息架构补齐：发现 / LLM 录制 / 通知推送 / 系统配置（版本更新）/ Agent 全链路。
+// 原版信息架构补齐：发现 / LLM 录制 / 通知推送 / 系统配置（版本更新）/ Agent 全链路。
 // 仅覆盖对应视图的渲染层，后端接口全部为真实实现。
-export function registerPojunViews(ctx) {
+export function registerRuoyiViews(ctx) {
   const { $, api, badge, dataTable, downloadWithAuth, esc, fmtTime, navigate, openFindingDetail, openModal, sevBadge, state, toast, views } = ctx;
 
   const pgHead = (title, sub) => '<div class="pg-head"><h1 class="pg-title">' + esc(title) + '</h1><p class="pg-sub">' + esc(sub) + "</p></div>";
@@ -8,7 +8,7 @@ export function registerPojunViews(ctx) {
     '<div class="stat"><div class="stat-label">' + esc(label) + '</div><div class="stat-num' + (cls ? " " + cls : "") + '">' + num + "</div>" + (sub ? '<div class="stat-sub">' + sub + "</div>" : "") + "</div>";
   const opt = (v, cur, label) => '<option value="' + esc(v) + '"' + (String(cur || "") === String(v) ? " selected" : "") + ">" + esc(label) + "</option>";
 
-  // ==================== 发现（对齐 Pojun：统计卡 + 全部/按任务/按资产 + 检索/筛选/排序/导出） ====================
+  // ==================== 发现（对齐原版：统计卡 + 全部/按任务/按资产 + 检索/筛选/排序/导出） ====================
   const F_STATUS = { draft: "待处理", confirmed: "已确认", retested: "已复测", false_positive: "误报" };
   const F_SEV_RANK = { critical: 0, high: 1, medium: 2, low: 3, info: 4 };
   const fStatusBadge = (s) => badge(F_STATUS[s] || s || "-", s === "false_positive" ? "st-failed" : s === "confirmed" || s === "retested" ? "st-completed" : "st-paused");
@@ -212,7 +212,7 @@ export function registerPojunViews(ctx) {
     await load();
   };
 
-  // ==================== LLM 录制（对齐 Pojun：Session/Model 搜索、删除任务对话、分页、自动刷新） ====================
+  // ==================== LLM 录制（对齐原版：Session/Model 搜索、删除任务对话、分页、自动刷新） ====================
   views.llmrecords = async (el) => {
     const ui = state.llmRecUi || (state.llmRecUi = { taskId: "", kw: "", model: "", mode: "all", pageSize: 50, page: 1, auto: false });
     if (state.llmRecTimer) { clearInterval(state.llmRecTimer); state.llmRecTimer = null; }
@@ -313,7 +313,7 @@ export function registerPojunViews(ctx) {
     await load();
   };
 
-  // ==================== 通知推送（对齐 Pojun：总开关 + 5 统计卡 + 渠道/投递记录 Tab + 添加渠道卡片） ====================
+  // ==================== 通知推送（对齐原版：总开关 + 5 统计卡 + 渠道/投递记录 Tab + 添加渠道卡片） ====================
   views.notify = async (el) => {
     const ui = state.notifyUi || (state.notifyUi = { tab: "channels" });
     const load = async () => {

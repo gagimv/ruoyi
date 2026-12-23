@@ -738,7 +738,7 @@ async fn listener_c2_payload_oast() {
         None,
     )
     .await;
-    // 12 个内置模板：Pojun 7 个 webshell/loader 模板 + ruoyi 5 个回连探测模板
+    // 12 个内置模板：7 个 webshell/loader 模板 + ruoyi 5 个回连探测模板
     assert_eq!(tpls["data"].as_array().unwrap().len(), 12);
     for want in [
         "php-eval",

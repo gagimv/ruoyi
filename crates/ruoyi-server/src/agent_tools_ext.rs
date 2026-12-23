@@ -1,4 +1,4 @@
-//! 扩展 Agent 工具集（对齐原版 Pojun 工具目录）：任务/目标/意图/提示/约束、事实与漏洞
+//! 扩展 Agent 工具集（对齐原版 工具目录）：任务/目标/意图/提示/约束、事实与漏洞
 //! 工作流、图谱节点/摘要、证据附件、公司范围、以及其余分组（见 `agent_tools_ext2.rs`）。
 //!
 //! 所有实现都直接读写真实数据库/文件系统/运行时状态，不使用占位桩。
@@ -834,7 +834,7 @@ impl AgentToolExecutor {
                 ("create_time", json!(now_string())),
             ],
         );
-        // 关联任务（对齐 Pojun spawn_task source_task_ids）：新任务只读继承直接来源任务
+        // 关联任务（对齐 spawn_task source_task_ids）：新任务只读继承直接来源任务
         let mut source_ids: Vec<i64> = Vec::new();
         if let Some(arr) = args.get("source_task_ids").and_then(|v| v.as_array()) {
             for v in arr {

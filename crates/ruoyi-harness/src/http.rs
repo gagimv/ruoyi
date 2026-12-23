@@ -1,10 +1,101 @@
-//! 原生 HTTP 执行器（对齐 Pojun `tools_http.go` 的核心能力）：
+//! 原生 HTTP 执行器（对齐 `tools_http.go` 的核心能力）：
 //! 在 Rust 内直接发请求（走统一出口/代理配置）、结构化回执、任务级 cookie 会话（可跨请求复用，持久化由服务端负责）。
 
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use ruoyi_core::crypto::sha256_hex;
 use serde::{Deserialize, Serialize};
-use std::time::Instant;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+// ==================== 按 host 共享限速池 ====================
+//
+// 进程内所有原生 HTTP 请求（agent 工具 / 手工请求）打同一 host 时共享最小间隔，
+// 无论多少 worker / 工具并发都自动限速，防止并发打爆目标触发 WAF 封禁。
+// 默认每 host 最小间隔 300ms（≈3.3 req/s），可用环境变量 RUOYI_HOST_MIN_INTERVAL_MS
+// 或 set_host_min_interval_ms 调整（0 = 关闭）。
+
+static HOST_MIN_INTERVAL_MS: AtomicU64 = AtomicU64::new(300);
+static HOST_RATE_INIT: OnceLock<()> = OnceLock::new();
+static HOST_RATE_LAST: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+
+fn host_rate_map() -> &'static Mutex<HashMap<String, Instant>> {
+    HOST_RATE_LAST.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn init_host_interval_from_env() {
+    HOST_RATE_INIT.get_or_init(|| {
+        if let Ok(v) = std::env::var("RUOYI_HOST_MIN_INTERVAL_MS") {
+            if let Ok(ms) = v.trim().parse::<u64>() {
+                HOST_MIN_INTERVAL_MS.store(ms, Ordering::Relaxed);
+            }
+        }
+    });
+}
+
+/// 调整全局每 host 最小间隔（毫秒）；0 表示关闭限速。
+pub fn set_host_min_interval_ms(ms: u64) {
+    HOST_MIN_INTERVAL_MS.store(ms, Ordering::Relaxed);
+}
+
+pub fn host_min_interval_ms() -> u64 {
+    init_host_interval_from_env();
+    HOST_MIN_INTERVAL_MS.load(Ordering::Relaxed)
+}
+
+/// 从 URL 提取归一化 host（小写、去端口；IPv6 字面量保留方括号内地址）。
+pub fn host_of_url(url: &str) -> String {
+    let rest = match url.find("://") {
+        Some(i) => &url[i + 3..],
+        None => url,
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let h = if host_port.starts_with('[') {
+        match host_port.find(']') {
+            Some(end) => &host_port[..=end],
+            None => host_port,
+        }
+    } else {
+        host_port.split(':').next().unwrap_or(host_port)
+    };
+    h.trim().to_lowercase()
+}
+
+/// 阻塞直到该 host 距上一次请求预约时间 ≥ 最小间隔（并发安全：预约未来槽位）。
+pub async fn host_wait_url(url: &str) {
+    let interval_ms = host_min_interval_ms();
+    if interval_ms == 0 {
+        return;
+    }
+    let host = host_of_url(url);
+    if host.is_empty() {
+        return;
+    }
+    let interval = Duration::from_millis(interval_ms);
+    let wait = {
+        let mut map = match host_rate_map().lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        // 简单清理：映射过大时移除已过期的条目
+        if map.len() > 4096 {
+            let now = Instant::now();
+            map.retain(|_, t| *t + interval > now);
+        }
+        let now = Instant::now();
+        let next = match map.get(&host) {
+            Some(last) => (*last + interval).max(now),
+            None => now,
+        };
+        map.insert(host, next);
+        next.saturating_duration_since(now)
+    };
+    if !wait.is_zero() {
+        tokio::time::sleep(wait).await;
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -57,6 +148,8 @@ pub async fn send_http(
 ) -> Result<HttpReceipt, String> {
     let method = reqwest::Method::from_bytes(spec.method.trim().to_uppercase().as_bytes())
         .map_err(|e| format!("非法 HTTP 方法 {}: {e}", spec.method))?;
+    // 按 host 共享限速池：多 worker 并发同目标自动限速（默认 300ms/host）
+    host_wait_url(&spec.url).await;
     let timeout = std::time::Duration::from_secs(spec.timeout_s.clamp(1, 120));
     let mut builder = reqwest::Client::builder()
         .timeout(timeout)

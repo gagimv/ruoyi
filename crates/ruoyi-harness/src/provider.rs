@@ -223,7 +223,7 @@ impl ModelProvider for MockProvider {
     }
 }
 
-/// 通道级请求选项（对齐 Pojun `agent.Config`：协议 / 代理 / UA / 输出上限 / 思考参数）。
+/// 通道级请求选项（对齐 `agent.Config`：协议 / 代理 / UA / 输出上限 / 思考参数）。
 #[derive(Debug, Clone, Default)]
 pub struct ProviderConfig {
     /// openai（默认）| anthropic

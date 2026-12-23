@@ -447,7 +447,7 @@ views.reports = async (el) => {
     '<div class="card-body form-grid"><input id="r-task" value="1" placeholder="任务 ID" /><button class="btn btn-primary" id="r-gen">生成报告</button></div></div>' +
     '<div class="card"><div class="card-head"><b>报告列表</b></div><div class="card-body">' +
     dataTable(["ID", "标题", "风险等级", "漏洞数", "状态", "版本", "撰写人", "时间", "操作"], rows, (r) =>
-      "<tr><td>" + r.reportId + "</td><td><b>" + esc(r.title) + "</b></td><td>" + badge(r.riskLevel, r.riskLevel === "高危" || r.riskLevel === "严重" ? "sev-high" : "badge") + "</td><td>" + r.findingCount + "</td><td>" + esc(r.status) + '</td><td>v' + (r.version ?? 1) + '</td><td>' + esc(r.createBy) + '</td><td class="mono">' + esc(r.createTime) + '</td><td class="ops"><button class="btn btn-sm btn-primary" data-view="' + r.reportId + '">查看</button><button class="btn btn-sm" data-edit="' + r.reportId + '">在线编辑</button><button class="btn btn-sm" data-vers="' + r.reportId + '">版本</button><button class="btn btn-sm" data-export="' + r.reportId + '">Markdown</button><button class="btn btn-sm" data-docx="' + r.reportId + '">Word</button><button class="btn btn-sm" data-rhtml="' + r.reportId + '">HTML</button><button class="btn btn-sm" data-rpdf="' + r.reportId + '">PDF</button></td></tr>',
+      "<tr><td>" + r.reportId + "</td><td><b>" + esc(r.title) + "</b></td><td>" + badge(r.riskLevel, r.riskLevel === "高危" || r.riskLevel === "严重" ? "sev-high" : "badge") + "</td><td>" + r.findingCount + "</td><td>" + esc(r.status) + '</td><td>v' + (r.version ?? 1) + '</td><td>' + esc(r.createBy) + '</td><td class="mono">' + esc(r.createTime) + '</td><td class="ops"><button class="btn btn-sm btn-primary" data-view="' + r.reportId + '">查看</button><button class="btn btn-sm" data-edit="' + r.reportId + '">在线编辑</button><button class="btn btn-sm" data-vers="' + r.reportId + '">版本</button><button class="btn btn-sm" data-export="' + r.reportId + '">Markdown</button><button class="btn btn-sm" data-docx="' + r.reportId + '" title="导出 Word 报告（每步含 HTTP 数据包与 Burp 风格截图）">Word 报告</button><button class="btn btn-sm" data-rhtml="' + r.reportId + '">HTML</button><button class="btn btn-sm" data-rpdf="' + r.reportId + '">PDF</button></td></tr>',
     ) +
     "</div></div>";
   $("#r-gen").onclick = async () => {
@@ -529,7 +529,7 @@ views.reports = async (el) => {
         toast("报告已导出");
       } else if (btn.dataset.docx) {
         await downloadWithAuth("/business/report/export/" + btn.dataset.docx + "?format=docx", "ruoyi-report-" + btn.dataset.docx + ".docx");
-        toast("报告已导出 Word (.docx)");
+        toast("已导出 Word 报告（含数据包与 Burp 风格截图）");
       } else if (btn.dataset.rhtml) {
         await downloadWithAuth("/business/report/export/" + btn.dataset.rhtml + "?format=html", "ruoyi-report-" + btn.dataset.rhtml + ".html");
         toast("报告已导出 HTML");

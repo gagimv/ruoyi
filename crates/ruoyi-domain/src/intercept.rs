@@ -157,7 +157,7 @@ pub fn check_tool_name(
 }
 
 /// 不可信工具输出隔离：把目标响应/扫描器输出包裹在专用标签内并转义分隔符，
-/// 命中提示注入特征时追加警示（对齐 Pojun 的反注入边界）。
+/// 命中提示注入特征时追加警示（反注入边界）。
 pub fn wrap_untrusted(tool: &str, content: &str) -> String {
     let safe_tool: String = tool
         .chars()

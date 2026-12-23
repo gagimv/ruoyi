@@ -2,7 +2,7 @@
 //!
 //! 分两部分：
 //! 1. 若依系统表 `sys_*`（用户/角色/菜单/部门/岗位/字典/参数/公告/日志/任务/代码生成）
-//! 2. 破军业务表 `biz_*`（任务/目标/意图/资产/漏洞/证据/范围/拦截/Agent/会话/Harness/报告/消息/Token）
+//! 2. ruoyi 业务表 `biz_*`（任务/目标/意图/资产/漏洞/证据/范围/拦截/Agent/会话/Harness/报告/消息/Token）
 //!
 //! 说明：布尔语义列统一使用 BIGINT 0/1（与领域层 JSON 布尔解码逻辑保持一致）；
 //! 所有整数列统一 BIGINT，与 Rust i64 参数类型严格匹配；浮点列使用 DOUBLE PRECISION。
@@ -253,7 +253,7 @@ CREATE TABLE IF NOT EXISTS sys_gen_table (
   update_time TEXT NOT NULL DEFAULT ''
 );
 
--- ============ 破军业务表 ============
+-- ============ ruoyi 业务表 ============
 CREATE TABLE IF NOT EXISTS biz_task (
   task_id BIGSERIAL PRIMARY KEY,
   task_name TEXT NOT NULL DEFAULT '',
@@ -1119,7 +1119,7 @@ ALTER TABLE biz_program_profile ADD COLUMN IF NOT EXISTS bug_bounty TEXT NOT NUL
 ALTER TABLE biz_program_profile ADD COLUMN IF NOT EXISTS recheck_redirect BIGINT NOT NULL DEFAULT 1;
 ALTER TABLE biz_llm_profile ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT '';
 ALTER TABLE biz_llm_profile ADD COLUMN IF NOT EXISTS context_window BIGINT NOT NULL DEFAULT 0;
--- 对齐 Pojun 的厂商知识层字段（三步向导预置 / 差异化参数 / 视觉能力）
+-- 厂商知识层字段（三步向导预置 / 差异化参数 / 视觉能力）
 ALTER TABLE biz_llm_profile ADD COLUMN IF NOT EXISTS format TEXT NOT NULL DEFAULT 'openai';
 ALTER TABLE biz_llm_profile ADD COLUMN IF NOT EXISTS preset_id TEXT NOT NULL DEFAULT '';
 ALTER TABLE biz_llm_profile ADD COLUMN IF NOT EXISTS proxy TEXT NOT NULL DEFAULT '';

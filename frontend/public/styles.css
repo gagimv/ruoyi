@@ -433,7 +433,7 @@ pre.code, .code {
 @media (min-width: 1600px) { .content { max-width: 1440px; margin: 0 auto; } }
 
 /* ============================================================
-   人性化交互组件（对齐 Pojun）：抽屉 / 向导 / 卡片 / 筛选 / 徽章
+   人性化交互组件（对齐原版）：抽屉 / 向导 / 卡片 / 筛选 / 徽章
    ============================================================ */
 #human-sheet-root { position: relative; z-index: 120; }
 .hu-sheet-mask { position: fixed; inset: 0; z-index: 120; background: rgba(15,23,42,.45); display: flex; justify-content: flex-end; }
@@ -540,7 +540,7 @@ pre.code, .code {
 .hu-tl-time { flex: 0 0 48px; font-family: var(--mono); font-size: 12px; color: var(--primary); padding-top: 2px; }
 .hu-tl-body { flex: 1; border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 12.5px; }
 
-/* ============ 仪表盘总览 / Token 消耗（对齐 Pojun 仪表盘） ============ */
+/* ============ 仪表盘总览 / Token 消耗（对齐 仪表盘） ============ */
 .dash-hero { padding: 0; overflow: hidden; }
 .dash-hero-head { display: flex; align-items: flex-start; justify-content: space-between; padding: 16px 18px 6px; }
 .dash-hero-head h2 { font-size: 17px; margin: 0 0 3px; }

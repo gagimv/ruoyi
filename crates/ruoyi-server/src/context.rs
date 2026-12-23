@@ -1,6 +1,6 @@
 //! 双图持久化、上下文经济（Index/Summary/Raw）与 BM25 工具检索。
 //!
-//! 对齐 Pojun 的双图架构与上下文预算：
+//! 双图架构与上下文预算：
 //! - 探索图节点（goal/intent/fact/finding/asset）与边（spawns/derived_from/yields/proves/covers）；
 //! - 锚点：节点通过 `anchor_asset_id` 指向全局资产真值库（biz_asset）；
 //! - Index ≤ 3000 字节 / Summary ≤ 12000 字节，纪律字段（约束、hint）永不折叠。
@@ -157,7 +157,7 @@ fn fit_lines(prefix: &str, priority: Vec<String>, budget: usize) -> String {
     }
 }
 
-/// 新建任务时最多可关联的直接来源任务数（对齐 Pojun `MaxTaskSourceCount`）。
+/// 新建任务时最多可关联的直接来源任务数（对齐 `MaxTaskSourceCount`）。
 pub const MAX_SOURCE_TASKS: usize = 8;
 
 /// 直接关联的来源任务（最多 8 个，仅一层，不递归展开）。
@@ -187,7 +187,7 @@ pub fn list_source_tasks(state: &AppState, task_id: i64) -> Vec<Value> {
     out
 }
 
-/// 来源任务的只读继承上下文（对齐 Pojun relatedTaskOverviews / DirectSourceStores）：
+/// 来源任务的只读继承上下文（对齐 relatedTaskOverviews / DirectSourceStores）：
 /// 仅读取直接来源任务自身的数据，不展开来源的来源；新任务写入独立图谱。
 fn source_context_lines(state: &AppState, task_id: i64, detailed: bool) -> Vec<String> {
     let sources = list_source_tasks(state, task_id);

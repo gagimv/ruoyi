@@ -1,4 +1,4 @@
-//! LLM 厂商知识层（1:1 对齐 Pojun `llmpresets` / `server/llm_presets_api.go`）：
+//! LLM 厂商知识层（1:1 对齐 `llmpresets` / `server/llm_presets_api.go`）：
 //! - 32 个厂商预设（官方 / 聚合 / 本地 / 中转），内嵌静态资源
 //! - 模型元数据推断（上下文窗口 / 输出上限 / 推理 / 视觉 / 字段名）
 //! - Base URL 确定性归一（能确定就改、不确定只建议），协议建议需用户确认
@@ -354,7 +354,7 @@ pub fn protocol_hint(format: &str, base_url: &str, model: &str) -> (String, Stri
     (String::new(), String::new())
 }
 
-/// 按协议补全默认 Base URL（与 Pojun fetchProviderModels / defaultModelBase 一致）。
+/// 按协议补全默认 Base URL（与 fetchProviderModels / defaultModelBase 一致）。
 pub fn default_base_url(format: &str, base: &str) -> String {
     let b = base.trim();
     if !b.is_empty() {
@@ -520,7 +520,7 @@ async fn fetch_candidates(
     }
 }
 
-/// 在线拉取模型列表：按协议尝试候选端点，返回首个非空列表（对齐 Pojun fetchProviderModels）。
+/// 在线拉取模型列表：按协议尝试候选端点，返回首个非空列表（对齐 fetchProviderModels）。
 pub async fn fetch_models(
     format: &str,
     base_url: &str,

@@ -1,4 +1,4 @@
-// LLM 通道工作台 — 1:1 对齐 Pojun 原版交互：卡片网格 + 三步向导 + 连通探测 + 健康徽章。
+// LLM 通道工作台 — 1:1 对齐 原版交互：卡片网格 + 三步向导 + 连通探测 + 健康徽章。
 // 纯原生 ES Module，依赖注入，复用 human-ui 组件。
 // @ts-check
 
@@ -106,7 +106,7 @@ export function registerLlmViews(ctx) {
       f.sessionHeaderKey = p.session_header_key || "";
       f.stripHistoryThinking = !!p.strip_history_thinking;
       if (p.context_window_k) f.contextWindow = String(p.context_window_k);
-      // 与 Pojun 一致：换厂商后清空旧列表，由「拉取模型」在线拉取 / 失败回退预置
+      // 与原版一致：换厂商后清空旧列表，由「拉取模型」在线拉取 / 失败回退预置
       f.models = [];
       f.modelsSource = "";
       f.modelError = "";

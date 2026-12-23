@@ -23,7 +23,7 @@ import { registerTrafficViews } from "./views-traffic.js";
 import { registerAgentsViews } from "./views-agents.js";
 import { registerIntelViews } from "./views-intel.js";
 import { registerFindingsViews } from "./views-findings.js";
-import { registerPojunViews } from "./views-pojun.js";
+import { registerRuoyiViews } from "./views-ruoyi.js";
 import { registerGatewayViews } from "./views-gateway.js";
 import { registerAdminViews } from "./views-admin.js";
 import { CHAT_SEND_MODE_OPTIONS, chatSendModeHint, getChatSendMode, setChatSendMode, shouldSubmitOnKey, subscribeChatSendMode } from "./chat-prefs.js";
@@ -1179,7 +1179,7 @@ function progressBar(pct) {
   return '<div class="progress"><div class="progress-bar" style="width:' + p + '%"></div></div>';
 }
 
-let openTaskQuickCreate; // 由 task-wizard.js 注入（模板引导三步向导，对齐 Pojun）
+let openTaskQuickCreate; // 由 task-wizard.js 注入（模板引导三步向导，对齐原版）
 
 async function openTaskBatchCreate() {
   openModal(
@@ -1419,7 +1419,7 @@ views.tasks = async (el, params = {}) => {
     };
   };
   render();
-  // 自动刷新：列表页每 5 秒拉一次（对齐 Pojun POLL_MS），运行中任务的状态 / 进度 / Token 实时可见；
+  // 自动刷新：列表页每 5 秒拉一次（对齐 POLL_MS），运行中任务的状态 / 进度 / Token 实时可见；
   // 正在输入搜索/下拉时不打断用户操作。
   const pollTasks = async () => {
     if (state.page !== "tasks") return;
@@ -1952,7 +1952,7 @@ views.workbench = async (el, params = {}) => {
     box.innerHTML =
       '<div class="card"><div class="card-head"><b>报告（' + (d.reports || []).length + '）</b><button class="btn btn-sm btn-primary" id="wbrp-gen">生成中文报告</button></div><div class="card-body">' +
       dataTable(["ID", "标题", "风险", "漏洞数", "状态", "时间", "操作"], d.reports || [], (r) =>
-        "<tr><td>#" + r.reportId + "</td><td><b>" + esc(r.title) + "</b></td><td>" + badge(r.riskLevel, r.riskLevel === "高危" || r.riskLevel === "严重" ? "sev-high" : "tier") + "</td><td>" + r.findingCount + "</td><td>" + esc(r.status) + '</td><td class="mono">' + esc(fmtTime(r.createTime)) + '</td><td class="ops"><button class="btn btn-sm btn-primary" data-rpview="' + r.reportId + '">查看</button><button class="btn btn-sm" data-rpmd="' + r.reportId + '">Markdown</button><button class="btn btn-sm" data-rpdocx="' + r.reportId + '">Word</button><button class="btn btn-sm" data-rpzip="' + r.reportId + '">一漏洞一 docx</button><button class="btn btn-sm" data-rpver="' + r.reportId + '">版本</button></td></tr>') +
+        "<tr><td>#" + r.reportId + "</td><td><b>" + esc(r.title) + "</b></td><td>" + badge(r.riskLevel, r.riskLevel === "高危" || r.riskLevel === "严重" ? "sev-high" : "tier") + "</td><td>" + r.findingCount + "</td><td>" + esc(r.status) + '</td><td class="mono">' + esc(fmtTime(r.createTime)) + '</td><td class="ops"><button class="btn btn-sm btn-primary" data-rpview="' + r.reportId + '">查看</button><button class="btn btn-sm" data-rpmd="' + r.reportId + '">Markdown</button><button class="btn btn-sm" data-rpdocx="' + r.reportId + '" title="导出 Word 报告（每步含 HTTP 数据包与 Burp 风格截图）">Word 报告</button><button class="btn btn-sm" data-rpzip="' + r.reportId + '">一漏洞一 docx</button><button class="btn btn-sm" data-rpver="' + r.reportId + '">版本</button></td></tr>') +
       "</div></div>";
     $("#wbrp-gen").onclick = async () => {
       try {
@@ -1974,7 +1974,7 @@ views.workbench = async (el, params = {}) => {
           toast("已导出 Markdown");
         } else if (d2.rpdocx) {
           await downloadWithAuth("/business/report/export/" + d2.rpdocx + "?format=docx", "ruoyi-report-" + d2.rpdocx + ".docx");
-          toast("已导出 Word");
+          toast("已导出 Word 报告（含数据包与 Burp 风格截图）");
         } else if (d2.rpzip) {
           await downloadWithAuth("/business/report/" + d2.rpzip + "/docx-zip", "ruoyi-report-" + d2.rpzip + "-docx.zip");
           toast("已导出 zip");
@@ -2331,7 +2331,7 @@ views.commands = async (el) => {
 };
 
 views.logs = async (el) => {
-  // 系统日志（对齐 Pojun /system/logs）：后端实时日志流 + 过滤/级别/暂停/清空/加载更早日志；
+  // 系统日志（对齐 /system/logs）：后端实时日志流 + 过滤/级别/暂停/清空/加载更早日志；
   // 额外保留「任务活动」SSE 视图（原 ruoyi 新增能力）。
   const levelLabel = { info: "info", warn: "warn", error: "error" };
   const S = {
@@ -3586,30 +3586,30 @@ registerAdminViews({ views, api, esc, dataTable, badge, toast, openModal, closeM
   openArtifactPreviewModal = artifactMod.openArtifactPreviewModal;
   openArtifactDataModal = artifactMod.openArtifactDataModal;
   const humanUI = createHumanUI({ $, esc, toast });
-  // 新建任务改为模板引导 + 三步向导（对齐 Pojun）
+  // 新建任务改为模板引导 + 三步向导（对齐原版）
   const taskWizard = createTaskWizard({ humanUI, api, apiMultipart, esc, toast, navigate, openWorkbench, llmChain });
   openTaskQuickCreate = taskWizard.openTaskQuickCreate;
   const ctx = { humanUI, formatMessage, tf, shouldSubmitOnKey, $$, $, CHANNEL_LABEL, CHAT_SEND_MODE_OPTIONS, LOCALES, NAV, SEV_LABEL, STATUS_LABEL, api, apiMultipart, apiStream, applyTheme, badge, bindExchangeActions, chatSendModeHint, classifyArtifact, clearSession, closeModal, coverageGraphSvg, dataTable, downloadWithAuth, enterApp, esc, exchangeHtml, fmtSizeBytes, fmtTime, getChatSendMode, hasPerm, headersTable, loadCaptcha, lookup, mdLite, navigate, normalizeLang, openArtifactDataModal, openArtifactPreviewModal, openChangePasswordModal, openFindingDetail, openMfaModal, openModal, openProfileModal, openRevokeModal, openSearchModal, openTaskBatchCreate, openTaskQuickCreate, openTrafficExchangeModal, openWorkbench, parseHash, prettyBody, progressBar, registerAgentsViews, registerArtifactViewer, registerChatViews, registerFindingsViews, registerInfraViews, registerIntelViews, registerMonitorViews, registerSettingsViews, registerTrafficViews, renderShell, setChatSendMode, sevBadge, showLogin, state, statusBadge, subscribeChatSendMode, t, toast, tr, uiKey, views };
   registerAdminViews(ctx);
   registerSettingsViews(ctx);
-  enhanceSettings(ctx); // 系统设置页分区导航 + 高级开关（对齐 Pojun）
+  enhanceSettings(ctx); // 系统设置页分区导航 + 高级开关（对齐原版）
   registerMonitorViews(ctx);
   registerInfraViews(ctx);
   registerLateralViews(ctx); // 横向移动工作台（低可见横向 OPSEC：策略/计划/真实执行记录）
   registerTrafficViews(ctx);
-  enhanceManage(ctx); // 技能/MCP/凭据/模板页预设引导 + 抽屉（对齐 Pojun）
+  enhanceManage(ctx); // 技能/MCP/凭据/模板页预设引导 + 抽屉（对齐原版）
   registerAgentsViews(ctx); // Harness 图谱 / BabelTele 通信（views.agents 已由 agent-workbench 提供）
-  registerAgentViews(ctx); // views.agents：卡片网格 + 多 Tab 抽屉（对齐 Pojun）
+  registerAgentViews(ctx); // views.agents：卡片网格 + 多 Tab 抽屉（对齐原版）
   registerIntelViews(ctx);
-  enhanceIntel(ctx); // 知识库编辑改抽屉（对齐 Pojun）
-  registerLlmViews(ctx); // views.llm：卡片网格 + 三步向导（对齐 Pojun）
+  enhanceIntel(ctx); // 知识库编辑改抽屉（对齐原版）
+  registerLlmViews(ctx); // views.llm：卡片网格 + 三步向导（对齐原版）
   registerFindingsViews(ctx);
-  enhanceAssets(ctx); // 资产页企业卡片网格 + 抽屉（对齐 Pojun）
+  enhanceAssets(ctx); // 资产页企业卡片网格 + 抽屉（对齐原版）
   enhanceScopes(ctx); // 范围页卡片网格 + 新增抽屉
   const chatMod = registerChatViews(ctx);
   mountChatPanel = chatMod.mountChatPanel;
 
-  // ---------- Pojun 原版导航补齐：LLM 录制 / 通知推送 / MCP 独立页 + 分区定位别名 ----------
+  // ---------- 原版导航补齐：LLM 录制 / 通知推送 / MCP 独立页 + 分区定位别名 ----------
   const pgHead = (title, sub) => '<div class="pg-head"><h1 class="pg-title">' + esc(title) + '</h1><p class="pg-sub">' + esc(sub) + "</p></div>";
 
   views.llmrecords = async (el) => {
@@ -3799,8 +3799,8 @@ registerAdminViews({ views, api, esc, dataTable, badge, toast, openModal, closeM
   views.payload = aliasView("redteam", "#payload-section");
   views["asset-intercept"] = aliasView("intercept", "#asset-intercept-section");
 
-  // 原版 Pojun 页面补齐：发现 / LLM 录制 / 通知推送 / 系统配置版本更新 / Agent 全链路
-  registerPojunViews(ctx);
+  // 原版页面补齐：发现 / LLM 录制 / 通知推送 / 系统配置版本更新 / Agent 全链路
+  registerRuoyiViews(ctx);
   registerGatewayViews(ctx);
 }
 

@@ -113,7 +113,7 @@ pub async fn execute_task_pipeline(
     model: &str,
 ) -> Result<Value, ApiError> {
     let task_id = task.task_id;
-    // 优先使用任务 LLM 配置链当前游标指向的通道（对齐 Pojun 任务级配置链），未指定时回退全局激活通道。
+    // 优先使用任务 LLM 配置链当前游标指向的通道（对齐 任务级配置链），未指定时回退全局激活通道。
     let (chain_pid, _chain_ids, _chain_active) =
         crate::routes::workbench::task_llm_chain(state, task_id);
     let task_llm = if chain_pid > 0 {

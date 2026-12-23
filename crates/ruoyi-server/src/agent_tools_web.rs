@@ -892,6 +892,8 @@ impl AgentToolExecutor {
             let sep = if url.contains('?') { '&' } else { '?' };
             let probe_url = format!("{url}{sep}{param}=1%27%20OR%20%271%27%3D%271--");
             for (label, u) in [("normal", url.clone()), ("attack", probe_url)] {
+                // 按 host 共享限速池（多 worker 并发同目标自动限速）
+                ruoyi_harness::host_wait_url(&u).await;
                 let started = Instant::now();
                 match client.get(&u).send().await {
                     Ok(resp) => {

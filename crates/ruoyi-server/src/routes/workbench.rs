@@ -250,7 +250,7 @@ pub async fn task_workbench(
     let bound_pid = extra["llmProfileId"].as_i64().unwrap_or(0);
     let (_cpid, chain_ids, chain_active) = task_llm_chain(&state, task_id);
     let llm = task_llm_value(&state, task_id, bound_pid, &chain_ids, chain_active);
-    // 关联任务（只读继承）：直接来源任务 + 其确认发现（对齐 Pojun findings-tab inherited 分组）
+    // 关联任务（只读继承）：直接来源任务 + 其确认发现（对齐 findings-tab inherited 分组）
     let source_tasks = crate::context::list_source_tasks(&state, task_id);
     let source_task_ids: Vec<i64> = source_tasks
         .iter()

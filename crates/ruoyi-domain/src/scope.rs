@@ -1,4 +1,4 @@
-//! 范围控制（迁移自 Pojun S 系列不变量）。
+//! 范围控制（迁移自 S 系列不变量）。
 //!
 //! - **授权谓词**：`state == "approved" && source != "auto"`
 //! - **覆盖谓词**：`state == "approved" || state == "coverage"`

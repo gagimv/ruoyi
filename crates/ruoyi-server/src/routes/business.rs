@@ -121,7 +121,7 @@ pub fn ensure_task_visible(
     Ok(())
 }
 
-/// 解析新建任务表单里的「关联任务」（对齐 Pojun `source_task_ids`）：
+/// 解析新建任务表单里的「关联任务」（对齐 `source_task_ids`）：
 /// 最多 8 个，id 必须存在且不重复；支持数组（数字或字符串）与逗号分隔字符串。
 pub(crate) fn parse_source_task_ids(
     state: &AppState,
@@ -310,14 +310,14 @@ pub async fn task_get(
 /// 应用新建任务表单里的高级配置：LLM 配置链（首个 profile 绑定任务）、
 /// 任务超时、预算、最大轮次以及「直接下发首个意图」。
 ///
-/// 对齐 Pojun 新建任务弹窗：这些字段在创建时一次性落库，之后仍可在工作台调整。
+/// 对齐 新建任务弹窗：这些字段在创建时一次性落库，之后仍可在工作台调整。
 pub(crate) fn apply_task_advanced_options(
     state: &AppState,
     task_id: i64,
     body: &Value,
     task: &Task,
 ) -> Result<(), ApiError> {
-    // LLM 配置链（对齐 Pojun `llm_profile_ids` 有序数组）：首项为初始生效配置，
+    // LLM 配置链（对齐 `llm_profile_ids` 有序数组）：首项为初始生效配置，
     // 后续项仅在当前配置明确额度不足时按顺序故障转移；兼容旧的单值 `llmProfileId`。
     let mut raw_chain: Vec<i64> = Vec::new();
     if let Some(arr) = body.get("llmProfileIds").and_then(|v| v.as_array()) {
@@ -1568,7 +1568,22 @@ pub async fn finding_export_one(
         .map(|s| s.eq_ignore_ascii_case("docx"))
         .unwrap_or(false)
     {
-        let bytes = ruoyi_domain::markdown_to_docx(&f.title, &md);
+        let shot_cap = q
+            .get("shots")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(crate::report_docx::DEFAULT_SHOT_CAP);
+        let task = state
+            .db
+            .get_task(f.task_id)
+            .map_err(db_err)?
+            .unwrap_or_default();
+        let bytes = crate::report_docx::build_report_docx(
+            &state,
+            &task,
+            std::slice::from_ref(&f),
+            &f.title,
+            shot_cap,
+        );
         return Ok((
             StatusCode::OK,
             [
