@@ -410,8 +410,30 @@ pub fn ensure_llm_budget(state: &AppState) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// 是否允许故障转移到下一通道：除请求本身错误（400/413/422/上下文超长/取消）外都切换。
-/// 认证/权限/额度/404/限流/5xx/网络错误均可切换（对齐原版 llmpool shouldFailover）。
+/// 从错误文本中提取 HTTP 状态码（支持 `HTTP 403` / `status 429` / `status code: 522` 等写法）。
+fn http_status_of(msg: &str) -> Option<u16> {
+    let m = msg.to_lowercase();
+    for key in ["status code", "status_code", "status", "http"] {
+        let mut from = 0usize;
+        while let Some(rel) = m[from..].find(key) {
+            let pos = from + rel + key.len();
+            let rest = m[pos..].trim_start_matches([' ', ':', '=']);
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if digits.len() == 3 {
+                if let Ok(code) = digits.parse::<u16>() {
+                    if (100..=599).contains(&code) {
+                        return Some(code);
+                    }
+                }
+            }
+            from = pos;
+        }
+    }
+    None
+}
+
+/// 是否允许故障转移到下一通道：对齐原版 llmpool shouldFailover。
+/// 401/402/403/404/408/429 与 5xx、传输层错误（无状态码）均切换；400/413/422 与上下文超长不切换。
 pub fn should_failover_llm(msg: &str) -> bool {
     let m = msg.to_lowercase();
     if m.contains("cancelled")
@@ -422,41 +444,24 @@ pub fn should_failover_llm(msg: &str) -> bool {
     {
         return false;
     }
-    for code in [
-        "http 400",
-        "status 400",
-        "http 413",
-        "status 413",
-        "http 422",
-        "status 422",
-    ] {
-        if m.contains(code) {
-            return false;
-        }
+    if let Some(code) = http_status_of(msg) {
+        return matches!(code, 401..=404 | 408 | 429) || code >= 500;
     }
-    is_fatal_llm_error(msg)
-        || is_quota_llm_error(msg)
-        || is_transient_llm_error(msg)
-        || m.contains("http 402")
-        || m.contains("status 402")
-        || m.contains("http 404")
-        || m.contains("status 404")
-        || m.contains("http 408")
-        || m.contains("status 408")
-        || m.contains("sending request")
-        || m.contains("connect")
-        || m.contains("network")
+    // 无状态码：传输层/协议层错误一律视为可转移
+    true
 }
 
 /// 确定性硬错误（认证/权限/额度/模型不存在）：首次失败即熔断，无需等待连续 3 次。
 pub fn is_hard_llm_failure(msg: &str) -> bool {
-    let m = msg.to_lowercase();
-    is_fatal_llm_error(msg)
-        || is_quota_llm_error(msg)
-        || m.contains("http 402")
-        || m.contains("status 402")
-        || m.contains("http 404")
-        || m.contains("status 404")
+    if let Some(code) = http_status_of(msg) {
+        if matches!(code, 401..=404) {
+            return true;
+        }
+        if matches!(code, 400 | 408 | 413 | 422 | 429) || code >= 500 {
+            return false;
+        }
+    }
+    is_fatal_llm_error(msg) || is_quota_llm_error(msg)
 }
 
 /// 多通道耗尽后的错误是否属于确定性致命错误：仅当所有尝试过的通道都因
