@@ -2218,8 +2218,13 @@ async fn redact_path_middleware(
         return axum::response::Response::from_parts(parts, body);
     }
     const MAX: usize = 64 * 1024 * 1024;
-    if let Some(n) = body.size_hint().exact() {
-        if n as usize > MAX {
+    if let Some(n) = parts
+        .headers
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        if n > MAX {
             return axum::response::Response::from_parts(parts, body);
         }
     } else if !ct.contains("json") {
