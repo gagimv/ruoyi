@@ -1382,7 +1382,8 @@ async fn terminal_session(mut socket: axum::extract::ws::WebSocket, state: AppSt
                     Some(Ok(Message::Text(t))) => {
                         let line = t.trim_end_matches(['\r', '\n']);
                         if line == "__CLOSE__" { break; }
-                        let _ = stdin.write_all(format!("{line}\r\n").as_bytes()).await;
+                        let eol = if cfg!(windows) { "\r\n" } else { "\n" };
+                        let _ = stdin.write_all(format!("{line}{eol}").as_bytes()).await;
                         let _ = stdin.flush().await;
                     }
                     Some(Ok(Message::Binary(_))) => {}
