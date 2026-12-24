@@ -106,6 +106,24 @@ pub fn admit_bank(bank: &DecisionBank) -> BankAdmission {
     }
 }
 
+/// 把决策库的 `root` 绑定到指定回执（通常是模型给出计划时的最新一次工具结果），
+/// 返回重新计算 sha256 的新决策库。真实模型在任意回合都可能给出计划，若仍固定指向
+/// 本轮运行的第一个回执，守卫几乎必然判否，GDR/CCS 永远不会命中。
+pub fn rebind_root(bank: &DecisionBank, root_call_id: &str) -> DecisionBank {
+    let candidates: Vec<Candidate> = bank
+        .candidates
+        .iter()
+        .map(|c| {
+            let mut c = c.clone();
+            if c.after == "root" || c.after.is_empty() {
+                c.after = root_call_id.to_string();
+            }
+            c
+        })
+        .collect();
+    DecisionBank::new(root_call_id, candidates)
+}
+
 /// 找到候选的前置回执：`root` 取 receipts[0]；否则从后往前匹配 call_id 或其 `_label` 后缀。
 pub fn receipt_for_predecessor<'a>(
     candidate: &Candidate,

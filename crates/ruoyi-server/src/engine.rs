@@ -1413,6 +1413,22 @@ async fn execute_intent(
                     json!({ "intentId": obs_intent, "turn": turn }),
                 );
             }
+            "fast_substitution" => {
+                let label = payload["label"].as_str().unwrap_or("?");
+                let tool = payload["tool"].as_str().unwrap_or("tool");
+                let saved = payload["savedTokens"].as_u64().unwrap_or(0);
+                let preview = payload["preview"].as_str().unwrap_or("");
+                record_activity(
+                    &obs_state,
+                    task_id,
+                    "ccs_substitution",
+                    &obs_worker,
+                    &format!(
+                        "{obs_worker} GDR/CCS 快速路径：复用决策 {label}（{tool}：{preview}），跳过慢模型调用，节省 {saved} tokens"
+                    ),
+                    json!({ "intentId": obs_intent, "label": label, "tool": tool, "savedTokens": saved }),
+                );
+            }
             "engine_hint" => {
                 let kind = payload["kind"].as_str().unwrap_or("hint");
                 let fps = payload["fingerprints"]

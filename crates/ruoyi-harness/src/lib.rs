@@ -31,7 +31,7 @@ pub use freehand::{
     FreehandConfig, RUNTIME_PROMPT, TOOL_NAMES, Transcript, TranscriptMessage, bash_tool_spec,
     render_runtime_prompt,
 };
-pub use gdr::{Candidate, DecisionBank, admit_bank, evaluate_bank};
+pub use gdr::{Candidate, DecisionBank, admit_bank, evaluate_bank, rebind_root};
 pub use guard::{Guard, GuardResult, JsonEquals, Receipt, local_guard};
 pub use http::{
     HttpReceipt, HttpRequestSpec, build_login_body, cookie_header, host_min_interval_ms,

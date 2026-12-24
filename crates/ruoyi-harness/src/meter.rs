@@ -53,6 +53,12 @@ pub struct TokenLedger {
     pub baseline_tokens: u64,
     /// 实际消耗（慢调用 + 快速路径选择器）token
     pub actual_tokens: u64,
+    /// 最近一次慢路径调用的 token 数（CCS 替换节省估算基准，避免按累计值重复计费）
+    #[serde(default)]
+    pub last_slow_tokens: u64,
+    /// 上下文瘦身节省的 token（工具回执截断，本会进入下一回合上下文）
+    #[serde(default)]
+    pub context_saved_tokens: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,6 +109,7 @@ impl TokenLedger {
     pub fn record_slow_call(&mut self, label: &str, usage: Usage, detail: &str) {
         self.slow_model_calls += 1;
         self.slow_tokens += usage.total_tokens;
+        self.last_slow_tokens = usage.total_tokens;
         self.prompt_tokens += usage.prompt_tokens;
         self.completion_tokens += usage.completion_tokens;
         self.actual_tokens += usage.total_tokens;
@@ -117,6 +124,17 @@ impl TokenLedger {
         self.saved_tokens += saved_tokens;
         self.baseline_tokens += saved_tokens;
         self.push("fast_substitution", label, 0, saved_tokens, detail);
+    }
+
+    /// 记录一次上下文瘦身（工具回执截断）：被截掉的文本本会进入下一回合上下文。
+    pub fn record_context_trim(&mut self, label: &str, saved_tokens: u64, detail: &str) {
+        if saved_tokens == 0 {
+            return;
+        }
+        self.context_saved_tokens += saved_tokens;
+        self.saved_tokens += saved_tokens;
+        self.baseline_tokens += saved_tokens;
+        self.push("context_trim", label, 0, saved_tokens, detail);
     }
 
     /// 记录一次 GDR 准入命中。
@@ -162,6 +180,8 @@ impl TokenLedger {
             "gdr_hits": self.gdr_hits,
             "tool_calls": self.tool_calls,
             "saved_tokens": self.saved_tokens,
+            "last_slow_tokens": self.last_slow_tokens,
+            "context_saved_tokens": self.context_saved_tokens,
             "prompt_tokens": self.prompt_tokens,
             "completion_tokens": self.completion_tokens,
             "baseline_tokens": self.baseline_tokens,
@@ -190,5 +210,19 @@ mod tests {
         let cost = l.cost_estimate("deepseek-chat");
         assert!(cost.total_cost_usd > 0.0);
         assert_eq!(l.cost_estimate("mock-model").total_cost_usd, 0.0);
+    }
+
+    #[test]
+    fn context_trim_counts_toward_saved_tokens() {
+        let mut l = TokenLedger::new();
+        l.record_slow_call("turn-1", Usage::new(1000, 200), "slow");
+        assert_eq!(l.last_slow_tokens, 1200);
+        l.record_context_trim("http_request", 800, "call-1");
+        assert_eq!(l.context_saved_tokens, 800);
+        assert_eq!(l.saved_tokens, 800);
+        assert_eq!(l.baseline_tokens, 2000);
+        // 0 节省不产生账本噪音
+        l.record_context_trim("bash", 0, "call-2");
+        assert_eq!(l.entries.len(), 2);
     }
 }

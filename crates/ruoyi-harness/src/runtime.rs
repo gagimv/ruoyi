@@ -4,11 +4,12 @@ use crate::ccs::{SubstitutionCertificate, SubstitutionLedger};
 use crate::edg::{ExecutableDecisionGraph, build_pentest_harness_graph};
 use crate::executor::ToolExecutor;
 use crate::freehand::{Transcript, TranscriptMessage, bash_tool_spec, render_runtime_prompt};
-use crate::gdr::{BankAdmission, Candidate, DecisionBank, admit_bank, evaluate_bank};
+use crate::gdr::{BankAdmission, Candidate, DecisionBank, admit_bank, evaluate_bank, rebind_root};
 use crate::guard::Receipt;
 use crate::meter::TokenLedger;
 use crate::provider::{ModelProvider, ModelRequest, ToolCall};
 use ruoyi_babeltele::compiler::Tier;
+use ruoyi_babeltele::fidelity::est_tokens;
 use ruoyi_core::time::now_string;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -17,6 +18,10 @@ use std::time::Instant;
 
 /// 运行过程观察者：模型每回合、每次工具调用都会回调一次（供宿主落活动流水 / 推进进度）。
 pub type RunObserver = std::sync::Arc<dyn Fn(&str, serde_json::Value) + Send + Sync>;
+
+/// GDR/CCS 快路径提示（追加到运行时系统提示）：真实模型只有在被明确告知格式时才会
+/// 输出 `<CHISEL_PLAN>` 决策库；没有这段提示时 185 次真实运行 0 次替换、节省恒为 0。
+pub const GDR_HINT: &str = "\n\n【GDR/CCS 省 Token 快路径（可选）】当你本轮工具调用返回后能预判结果，并且能确定接下来连续 3 个工具调用（例如：登录成功后立即带会话请求某接口、再 record_fact 登记事实、再 report_finding 登记漏洞），请在回复正文末尾追加一个决策库块：\n<CHISEL_PLAN>{\"root_id\":\"root\",\"candidates\":[{\"label\":\"A\",\"after\":\"root\",\"guard\":{\"return_code\":0,\"stdout_contains\":\"响应中必然出现的片段\"},\"tool\":\"工具名\",\"arguments\":{}},{\"label\":\"B\",\"after\":\"A\",\"guard\":{\"return_code\":0,\"stdout_contains\":\"片段\"},\"tool\":\"工具名\",\"arguments\":{}},{\"label\":\"C\",\"after\":\"B\",\"guard\":{\"return_code\":0,\"stdout_contains\":\"片段\"},\"tool\":\"工具名\",\"arguments\":{}}]}</CHISEL_PLAN>\n规则：root 指你本轮最新一次工具调用结果；after 填 root 或上一个候选标签；guard 只用 return_code 与 stdout_contains（写确定会出现的字面量，不要写猜测内容）；tool/arguments 必须与工具 schema 完全一致；整块 JSON 不超过 8KB。命中后这些调用由快速路径直接执行、跳过对应模型回合以节省 token；不确定就不要写（写错只会退回正常模型调用）。";
 
 /// 一次 Harness 运行的选项。
 #[derive(Clone)]
@@ -237,6 +242,9 @@ impl HarnessRuntime {
                 system_prompt.push_str(&opts.extra_note);
             }
         }
+        if opts.engine_hints {
+            system_prompt.push_str(GDR_HINT);
+        }
         let mut tools = vec![bash_tool_spec("root")];
         tools.extend(opts.extra_tools.iter().cloned());
 
@@ -246,7 +254,14 @@ impl HarnessRuntime {
             let _ = transcript.reload_if_changed();
 
             // ---------- GDR + CCS 快速路径 ----------
-            if let Some(ref b) = bank {
+            if let Some(ref mut b) = bank {
+                // 真实模型在任意回合给出的计划都以「本轮最新工具结果」为 root：
+                // 若仍指向运行中的第一个回执，守卫基本判否，GDR/CCS 永远不会触发。
+                if !receipts.is_empty() && b.candidates.iter().any(|c| c.after == "root") {
+                    if let Some(last) = receipts.last() {
+                        *b = rebind_root(b, &last.call_id);
+                    }
+                }
                 let done: HashSet<String> = receipts.iter().map(|r| r.call_id.clone()).collect();
                 let decision = evaluate_bank(b, &receipts, ledger.slow_tokens, &done);
                 if let Some(cand) = decision.eligible.first().cloned() {
@@ -274,12 +289,7 @@ impl HarnessRuntime {
                         &bypassed,
                     )
                     .map_err(|e| e)?;
-                    let cmd_preview = cand
-                        .arguments
-                        .get("command")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
+                    let cmd_preview = preview_from_args(&cand.arguments);
                     transcript.append_assistant(
                         format!("[CCS {}] 复用已授权决策：{}", cand.label, cmd_preview),
                         vec![ToolCall {
@@ -307,12 +317,35 @@ impl HarnessRuntime {
                     }
                     let cert =
                         subs.observe_tool(&call_id, &cand.tool, &cand.arguments, &receipt)?;
+                    // 按最近一次慢调用的 token 计节省（此前用累计值会重复放大节省量）
+                    let saved = ledger.last_slow_tokens;
                     ledger.record_substitution(
                         &cand.label,
-                        ledger.slow_tokens,
+                        saved,
                         &format!("bypassed {bypassed}; cert={} call={call_id}", cert.schema),
                     );
-                    transcript.append_tool(&call_id, &cand.tool, format_receipt(&receipt));
+                    if let Some(obs) = &opts.observer {
+                        obs(
+                            "fast_substitution",
+                            serde_json::json!({
+                                "turn": turns,
+                                "label": cand.label,
+                                "tool": cand.tool,
+                                "savedTokens": saved,
+                                "preview": preview_text(&cmd_preview, 100)
+                            }),
+                        );
+                    }
+                    let (tool_text, trimmed) =
+                        format_receipt_limited_saved(&receipt, opts.tool_output_limit);
+                    if trimmed > 0 {
+                        ledger.record_context_trim(
+                            &cand.tool,
+                            trimmed,
+                            &format!("fast-path call {call_id}"),
+                        );
+                    }
+                    transcript.append_tool(&call_id, &cand.tool, tool_text);
                     tool_seq += 1;
                     maybe_inject_fingerprint_hint(
                         &mut transcript,
@@ -448,11 +481,16 @@ impl HarnessRuntime {
                     );
                 }
                 ledger.record_tool(&tc.name, &format!("call {call_id}"));
-                transcript.append_tool(
-                    &call_id,
-                    &tc.name,
-                    format_receipt_limited(&receipt, opts.tool_output_limit),
-                );
+                let (tool_text, trimmed) =
+                    format_receipt_limited_saved(&receipt, opts.tool_output_limit);
+                if trimmed > 0 {
+                    ledger.record_context_trim(
+                        &tc.name,
+                        trimmed,
+                        &format!("call {call_id} 超大回执截断"),
+                    );
+                }
+                transcript.append_tool(&call_id, &tc.name, tool_text);
                 tool_seq += 1;
                 maybe_inject_fingerprint_hint(
                     &mut transcript,
@@ -883,6 +921,20 @@ fn format_receipt_limited(r: &Receipt, limit: usize) -> String {
     )
 }
 
+/// 截断回执并返回 (文本, 节省 token 估算)：被截掉的部分本会进入下一回合上下文。
+fn format_receipt_limited_saved(r: &Receipt, limit: usize) -> (String, u64) {
+    let raw = format_receipt(r);
+    if limit == 0 {
+        return (raw, 0);
+    }
+    if raw.chars().count() <= limit {
+        return (raw, 0);
+    }
+    let out = format_receipt_limited(r, limit);
+    let saved = est_tokens(&raw).saturating_sub(est_tokens(&out)) as u64;
+    (out, saved)
+}
+
 /// 重复失败判定的动作指纹：工具名 + 关键参数（命令/URL/URL 列表）摘要。
 fn tool_call_key(tool: &str, args: &serde_json::Value) -> String {
     let raw = args
@@ -932,8 +984,12 @@ fn preview_from_args(args: &serde_json::Value) -> String {
 pub fn parse_bank_from_content(content: &str) -> Option<DecisionBank> {
     let start = content.find("<CHISEL_PLAN>")? + "<CHISEL_PLAN>".len();
     let end_rel = content[start..].find("</CHISEL_PLAN>")?;
-    let json_str = &content[start..start + end_rel];
-    let v: serde_json::Value = serde_json::from_str(json_str.trim()).ok()?;
+    let raw = content[start..start + end_rel].trim();
+    // 容忍模型把 JSON 包在 ```json ... ``` 代码块里
+    let raw = raw.strip_prefix("```json").unwrap_or(raw);
+    let raw = raw.strip_prefix("```").unwrap_or(raw);
+    let raw = raw.strip_suffix("```").unwrap_or(raw).trim();
+    let v: serde_json::Value = serde_json::from_str(raw).ok()?;
     let root_id = v
         .get("root_id")
         .and_then(|x| x.as_str())
@@ -1104,5 +1160,63 @@ mod tests {
         assert!(!rep2.final_text.is_empty());
         assert!(rep2.messages.iter().any(|m| m.content.contains("步数收尾")));
         let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    /// 真实模型场景：计划在后续回合才给出、root 指向「最新工具结果」、JSON 包在代码块里。
+    /// 修复前 root 固定指向 receipts[0] 导致守卫判否，GDR/CCS 永不命中、节省恒为 0。
+    #[tokio::test]
+    async fn plan_emitted_later_rebinds_root_to_latest_receipt() {
+        use crate::provider::{MockProvider, MockStep, ToolCall};
+        let bash = |cmd: &str| {
+            vec![ToolCall {
+                id: String::new(),
+                name: "bash".into(),
+                arguments: serde_json::json!({ "command": cmd }),
+            }]
+        };
+        let plan = r#"```json
+{"root_id":"root","candidates":[
+{"label":"A","after":"root","guard":{"return_code":0,"stdout_contains":"step2 done"},"tool":"bash","arguments":{"command":"echo A-executed"}},
+{"label":"B","after":"A","guard":{"return_code":0,"stdout_contains":"A-executed"},"tool":"bash","arguments":{"command":"echo B-executed"}},
+{"label":"C","after":"B","guard":{"return_code":0,"stdout_contains":"B-executed"},"tool":"bash","arguments":{"command":"echo C-executed"}}
+]}
+```"#;
+        let steps = vec![
+            MockStep::Tool {
+                content: "先做登录".into(),
+                calls: bash("echo login ok"),
+                prompt_tokens: 1000,
+                completion_tokens: 100,
+            },
+            MockStep::Tool {
+                content: format!("接着验证并预判后续动作\n<CHISEL_PLAN>{plan}</CHISEL_PLAN>"),
+                calls: bash("echo step2 done"),
+                prompt_tokens: 5000,
+                completion_tokens: 500,
+            },
+            MockStep::Final {
+                content: "已完成".into(),
+                prompt_tokens: 800,
+                completion_tokens: 100,
+            },
+        ];
+        let dir =
+            std::env::temp_dir().join(format!("ruoyi-harness-{}", uuid::Uuid::new_v4().simple()));
+        let opts = RunOptions::new(43, "真实计划回合测试", &dir).with_max_turns(12);
+        let provider = MockProvider::new(steps);
+        let executor = MockBashExecutor::new();
+        let report = HarnessRuntime::run(&provider, &executor, &opts)
+            .await
+            .expect("run ok");
+        assert_eq!(report.status, "completed");
+        assert_eq!(
+            report.ledger.fast_substitutions, 3,
+            "A/B/C should run on fast path"
+        );
+        assert_eq!(report.certificates.len(), 3);
+        // 每次替换按最近一次慢调用（5500 tokens）计节省，不再用累计值放大
+        assert_eq!(report.ledger.saved_tokens, 5500 * 3);
+        assert!(report.bank_admission.as_ref().expect("admission").admitted);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
