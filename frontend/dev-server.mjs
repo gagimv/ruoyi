@@ -3,6 +3,7 @@
 // 用法：BACKEND_ORIGIN=http://127.0.0.1:8080 node dev-server.mjs [port]
 
 import http from "node:http";
+import net from "node:net";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -112,4 +113,39 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, "127.0.0.1", () => {
   console.log(`ruoyi-console dev server: http://127.0.0.1:${PORT}  (backend: ${BACKEND_ORIGIN})`);
+});
+
+// WebSocket 升级代理（任务终端 /business/task/{id}/terminal/ws 等）：
+// fetch 无法转发 Upgrade 握手，这里用裸 TCP 把请求头原样透传给后端并双向 pipe。
+server.on("upgrade", (req, socket, head) => {
+  const url = new URL(req.url, `http://127.0.0.1:${PORT}`);
+  if (!url.pathname.startsWith("/api/")) {
+    socket.destroy();
+    return;
+  }
+  const targetPath = url.pathname.replace(/^\/api/, "") || "/";
+  let backend;
+  try {
+    backend = new URL(BACKEND_ORIGIN);
+  } catch {
+    socket.destroy();
+    return;
+  }
+  const port = Number(backend.port) || (backend.protocol === "https:" ? 443 : 80);
+  const upstream = net.connect(port, backend.hostname, () => {
+    let reqHead = `${req.method} ${targetPath}${url.search} HTTP/1.1\r\n`;
+    for (let i = 0; i < req.rawHeaders.length; i += 2) {
+      const k = req.rawHeaders[i];
+      const v = req.rawHeaders[i + 1];
+      if (k.toLowerCase() === "host") continue;
+      reqHead += `${k}: ${v}\r\n`;
+    }
+    reqHead += `Host: ${backend.host}\r\n\r\n`;
+    upstream.write(reqHead);
+    if (head && head.length) upstream.write(head);
+    upstream.pipe(socket);
+    socket.pipe(upstream);
+  });
+  upstream.on("error", () => socket.destroy());
+  socket.on("error", () => upstream.destroy());
 });

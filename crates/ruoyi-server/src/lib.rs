@@ -915,6 +915,17 @@ pub fn build_router(state: AppState) -> Router {
             delete(routes::tools::workspace_delete),
         )
         .route(
+            "/business/workspace/download",
+            get(routes::tools::workspace_download),
+        )
+        .route(
+            "/business/workspace/upload",
+            post(
+                routes::tools::workspace_upload
+                    .layer(axum::extract::DefaultBodyLimit::disable()),
+            ),
+        )
+        .route(
             "/business/hostenv/status",
             get(routes::tools::hostenv_status),
         )

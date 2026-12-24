@@ -4,7 +4,7 @@
 use crate::auth::{CurrentUser, require};
 use crate::state::AppState;
 use crate::util::{ApiResp, body_i64, body_str, db_err, json_ok};
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
 use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
 use axum::http::{HeaderMap, StatusCode};
@@ -2630,28 +2630,111 @@ pub async fn intercept_history(
     json_ok(RuoYi::ok_data(Value::Array(rows)))
 }
 
-// ==================== 工作区文件 ====================
+// ==================== 工作区文件（对齐 Pojun workspace.go） ====================
 
+/// 在线读取/编辑上限：超过后只返回 too_large 标记，引导下载查看（与 Pojun maxWorkspaceRead 一致）。
+const WS_MAX_READ: u64 = 2 * 1024 * 1024;
+/// 单次上传上限。
+const WS_MAX_UPLOAD: usize = 128 * 1024 * 1024;
+
+/// 工作空间根目录 = 任务隔离工作目录（data_dir/tasks/{task_id}），与终端、Agent 产物同根。
 fn ws_root(state: &AppState, task_id: i64) -> Result<PathBuf, ApiError> {
+    if task_id <= 0 {
+        return Err(ApiError::bad_request("缺少任务 ID"));
+    }
+    if state.db.get_task(task_id).map_err(db_err)?.is_none() {
+        return Err(ApiError::not_found("任务不存在"));
+    }
     let root = state
         .config
         .data_dir
-        .join("workspace")
+        .join("tasks")
         .join(task_id.to_string());
     std::fs::create_dir_all(&root).map_err(|e| ApiError::error(format!("创建工作区失败: {e}")))?;
     Ok(root)
 }
 
-fn ws_path(state: &AppState, task_id: i64, rel: &str) -> Result<(PathBuf, PathBuf), ApiError> {
+/// 把用户提供的相对路径解析到任务工作目录内，返回 (根真实路径, 绝对路径, 规范化相对路径)。
+/// 词法校验（拒绝 `..`、盘符、NUL）+ 符号链接真实路径校验，防止通过软链越出工作目录。
+fn ws_resolve(
+    state: &AppState,
+    task_id: i64,
+    rel: &str,
+) -> Result<(PathBuf, PathBuf, String), ApiError> {
     let root = ws_root(state, task_id)?;
-    let rel = rel.trim().trim_start_matches('/').replace('\\', "/");
-    if rel.split('/').any(|seg| seg == "..") || rel.contains(':') {
+    let root_real = root.canonicalize().unwrap_or_else(|_| root.clone());
+    let raw = rel.trim().replace('\\', "/");
+    let raw = raw.trim_start_matches('/');
+    if raw.contains('\0') || raw.contains(':') {
         return Err(ApiError::bad_request("非法路径"));
     }
-    let root_canon = root.canonicalize().unwrap_or(root.clone());
-    Ok((root, root_canon.join(rel)))
+    let segs: Vec<&str> = raw
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    if segs.iter().any(|s| *s == "..") {
+        return Err(ApiError::bad_request("非法路径"));
+    }
+    let clean_rel = segs.join("/");
+    let abs = if clean_rel.is_empty() {
+        root.clone()
+    } else {
+        root.join(&clean_rel)
+    };
+    if !abs.starts_with(&root) {
+        return Err(ApiError::bad_request("非法路径"));
+    }
+    // 已存在目标按真实路径校验；新目标校验最近存在的父目录（软链父目录会解析到根外）。
+    let anchor = if abs.exists() {
+        abs.canonicalize().ok()
+    } else {
+        let mut cur = abs.parent().map(|p| p.to_path_buf());
+        let mut found = None;
+        while let Some(p) = cur {
+            if p.exists() {
+                found = p.canonicalize().ok();
+                break;
+            }
+            cur = p.parent().map(|x| x.to_path_buf());
+        }
+        found
+    };
+    match anchor {
+        Some(real) if real.starts_with(&root_real) => {}
+        _ => return Err(ApiError::bad_request("非法路径")),
+    }
+    Ok((root_real, abs, clean_rel))
 }
 
+/// 绝对路径转回工作空间相对路径（正斜杠）。
+fn ws_rel(root_real: &FsPath, abs: &FsPath) -> String {
+    abs.strip_prefix(root_real)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default()
+}
+
+/// 目录项 JSON：兼容原版 dir/mtime 字段，同时保留旧前端使用的 isDir。
+fn ws_entry_json(root_real: &FsPath, path: &FsPath) -> Option<Value> {
+    let meta = std::fs::metadata(path).ok()?;
+    let name = path.file_name()?.to_string_lossy().to_string();
+    let dir = meta.is_dir();
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    Some(json!({
+        "name": name,
+        "path": ws_rel(root_real, path),
+        "dir": dir,
+        "isDir": dir,
+        "size": if dir { 0 } else { meta.len() },
+        "mtime": mtime
+    }))
+}
+
+/// GET /business/workspace/list?taskId=&path=
 pub async fn workspace_list(
     State(state): State<AppState>,
     Extension(user): Extension<CurrentUser>,
@@ -2663,33 +2746,45 @@ pub async fn workspace_list(
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(0);
     let rel = q.get("path").cloned().unwrap_or_default();
-    let (_, path) = ws_path(&state, task_id, &rel)?;
+    let (root_real, path, clean_rel) = ws_resolve(&state, task_id, &rel)?;
     if !path.exists() {
-        return json_ok(RuoYi::ok_data(json!({ "path": rel, "entries": [] })));
+        return Err(ApiError::not_found("路径不存在"));
+    }
+    if !path.is_dir() {
+        return Err(ApiError::bad_request("不是目录"));
     }
     let mut entries = Vec::new();
     for entry in
         std::fs::read_dir(&path).map_err(|e| ApiError::error(format!("读取目录失败: {e}")))?
     {
-        if let Ok(e) = entry {
-            let meta = e.metadata().ok();
-            let name = e.file_name().to_string_lossy().to_string();
-            let child_rel = if rel.is_empty() {
-                name.clone()
-            } else {
-                format!("{}/{}", rel.trim_end_matches('/'), name)
-            };
-            entries.push(json!({
-                "name": name,
-                "path": child_rel,
-                "isDir": meta.as_ref().map(|m| m.is_dir()).unwrap_or(false),
-                "size": meta.as_ref().map(|m| m.len()).unwrap_or(0)
-            }));
+        let Ok(e) = entry else { continue };
+        let p = e.path();
+        // 指向工作目录之外的软链不列出
+        if let Ok(real) = p.canonicalize() {
+            if !real.starts_with(&root_real) {
+                continue;
+            }
+        }
+        if let Some(v) = ws_entry_json(&root_real, &p) {
+            entries.push(v);
         }
     }
-    json_ok(RuoYi::ok_data(json!({ "path": rel, "entries": entries })))
+    // 目录在前，各自按名称（忽略大小写）排序
+    entries.sort_by(|a, b| {
+        let ad = a["dir"].as_bool().unwrap_or(false);
+        let bd = b["dir"].as_bool().unwrap_or(false);
+        bd.cmp(&ad).then_with(|| {
+            let an = a["name"].as_str().unwrap_or("").to_lowercase();
+            let bn = b["name"].as_str().unwrap_or("").to_lowercase();
+            an.cmp(&bn)
+        })
+    });
+    json_ok(RuoYi::ok_data(
+        json!({ "path": clean_rel, "entries": entries }),
+    ))
 }
 
+/// GET /business/workspace/read?taskId=&path= — 文本内联查看/编辑；二进制或超大返回标记。
 pub async fn workspace_read(
     State(state): State<AppState>,
     Extension(user): Extension<CurrentUser>,
@@ -2700,22 +2795,33 @@ pub async fn workspace_read(
         .get("taskId")
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(0);
-    let (_, path) = ws_path(
-        &state,
-        task_id,
-        q.get("path").map(|s| s.as_str()).unwrap_or(""),
-    )?;
-    let meta = std::fs::metadata(&path).map_err(|_| ApiError::not_found("文件不存在"))?;
-    if meta.len() > 1024 * 1024 {
-        return Err(ApiError::warn("文件超过 1MB，请下载查看"));
+    let rel = q.get("path").cloned().unwrap_or_default();
+    let (_, path, clean_rel) = ws_resolve(&state, task_id, &rel)?;
+    if clean_rel.is_empty() {
+        return Err(ApiError::bad_request("是目录，不能作为文件读取"));
     }
-    let content =
-        std::fs::read_to_string(&path).map_err(|e| ApiError::error(format!("读取失败: {e}")))?;
-    json_ok(RuoYi::ok_data(
-        json!({ "path": q.get("path"), "content": content, "size": meta.len() }),
-    ))
+    let meta = std::fs::metadata(&path).map_err(|_| ApiError::not_found("文件不存在"))?;
+    if meta.is_dir() {
+        return Err(ApiError::bad_request("是目录，不能作为文件读取"));
+    }
+    if meta.len() > WS_MAX_READ {
+        return json_ok(RuoYi::ok_data(json!({
+            "path": clean_rel, "size": meta.len(), "binary": true, "too_large": true
+        })));
+    }
+    let data = std::fs::read(&path).map_err(|e| ApiError::error(format!("读取失败: {e}")))?;
+    if data.contains(&0) || std::str::from_utf8(&data).is_err() {
+        return json_ok(RuoYi::ok_data(json!({
+            "path": clean_rel, "size": meta.len(), "binary": true
+        })));
+    }
+    let content = String::from_utf8_lossy(&data).to_string();
+    json_ok(RuoYi::ok_data(json!({
+        "path": clean_rel, "size": meta.len(), "binary": false, "content": content
+    })))
 }
 
+/// POST /business/workspace/write {taskId, path, content} — 新建/覆盖文本文件。
 pub async fn workspace_write(
     State(state): State<AppState>,
     Extension(user): Extension<CurrentUser>,
@@ -2723,15 +2829,27 @@ pub async fn workspace_write(
 ) -> ApiResp {
     require(&user, "business:task:edit")?;
     let task_id = body_i64(&body, "taskId");
-    let (_, path) = ws_path(&state, task_id, &body_str(&body, "path"))?;
+    let rel = body_str(&body, "path");
+    let (_, path, clean_rel) = ws_resolve(&state, task_id, &rel)?;
+    if clean_rel.is_empty() {
+        return Err(ApiError::bad_request("非法路径"));
+    }
+    if path.is_dir() {
+        return Err(ApiError::bad_request("目标是目录"));
+    }
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent)
+            .map_err(|e| ApiError::error(format!("创建目录失败: {e}")))?;
     }
     std::fs::write(&path, body_str(&body, "content").as_bytes())
         .map_err(|e| ApiError::error(format!("写入失败: {e}")))?;
-    json_ok(RuoYi::ok_msg("写入成功"))
+    json_ok(RuoYi::ok_msg_data(
+        "写入成功",
+        json!({ "path": clean_rel }),
+    ))
 }
 
+/// POST /business/workspace/mkdir {taskId, path}
 pub async fn workspace_mkdir(
     State(state): State<AppState>,
     Extension(user): Extension<CurrentUser>,
@@ -2739,11 +2857,19 @@ pub async fn workspace_mkdir(
 ) -> ApiResp {
     require(&user, "business:task:edit")?;
     let task_id = body_i64(&body, "taskId");
-    let (_, path) = ws_path(&state, task_id, &body_str(&body, "path"))?;
+    let rel = body_str(&body, "path");
+    let (_, path, clean_rel) = ws_resolve(&state, task_id, &rel)?;
+    if clean_rel.is_empty() {
+        return Err(ApiError::bad_request("非法路径"));
+    }
     std::fs::create_dir_all(&path).map_err(|e| ApiError::error(format!("创建目录失败: {e}")))?;
-    json_ok(RuoYi::ok_msg("创建成功"))
+    json_ok(RuoYi::ok_msg_data(
+        "创建成功",
+        json!({ "path": clean_rel }),
+    ))
 }
 
+/// DELETE /business/workspace/delete?taskId=&path= — 删除文件或目录树（根目录不可删）。
 pub async fn workspace_delete(
     State(state): State<AppState>,
     Extension(user): Extension<CurrentUser>,
@@ -2755,16 +2881,160 @@ pub async fn workspace_delete(
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(0);
     let rel = q.get("path").cloned().unwrap_or_default();
-    if rel.trim().is_empty() {
+    let (_, path, clean_rel) = ws_resolve(&state, task_id, &rel)?;
+    if clean_rel.is_empty() {
         return Err(ApiError::bad_request("不允许删除工作区根目录"));
     }
-    let (_, path) = ws_path(&state, task_id, &rel)?;
+    if !path.exists() {
+        return Err(ApiError::not_found("路径不存在"));
+    }
     if path.is_dir() {
         std::fs::remove_dir_all(&path).map_err(|e| ApiError::error(format!("删除失败: {e}")))?;
-    } else if path.exists() {
+    } else {
         std::fs::remove_file(&path).map_err(|e| ApiError::error(format!("删除失败: {e}")))?;
     }
     json_ok(RuoYi::ok_msg("删除成功"))
+}
+
+fn ws_ascii_filename(name: &str) -> String {
+    let s: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii() && !matches!(c, '"' | '\\' | '\r' | '\n' | ';') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if s.trim().is_empty() {
+        "download.bin".into()
+    } else {
+        s
+    }
+}
+
+fn ws_percent_encode(name: &str) -> String {
+    let mut out = String::new();
+    for b in name.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'.' | b'_' | b'~') {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// GET /business/workspace/download?taskId=&path= — 以附件形式下载文件。
+pub async fn workspace_download(
+    State(state): State<AppState>,
+    Extension(user): Extension<CurrentUser>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    require(&user, "business:task:query")?;
+    let task_id = q
+        .get("taskId")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+    let rel = q.get("path").cloned().unwrap_or_default();
+    let (_, path, clean_rel) = ws_resolve(&state, task_id, &rel)?;
+    if clean_rel.is_empty() {
+        return Err(ApiError::bad_request("是目录，不能下载"));
+    }
+    let meta = std::fs::metadata(&path).map_err(|_| ApiError::not_found("文件不存在"))?;
+    if meta.is_dir() {
+        return Err(ApiError::bad_request("是目录，不能下载"));
+    }
+    let data = std::fs::read(&path).map_err(|e| ApiError::error(format!("读取失败: {e}")))?;
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "download.bin".into());
+    let cd = format!(
+        "attachment; filename=\"{}\"; filename*=UTF-8''{}",
+        ws_ascii_filename(&name),
+        ws_percent_encode(&name)
+    );
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "application/octet-stream")
+        .header(CONTENT_DISPOSITION, cd)
+        .header(
+            axum::http::header::CONTENT_LENGTH,
+            data.len().to_string(),
+        )
+        .body(Body::from(data))
+        .map_err(|e| ApiError::error(e.to_string()))
+}
+
+/// POST /business/workspace/upload?taskId=&path=<dir> — multipart 表单字段 file（可多个）。
+pub async fn workspace_upload(
+    State(state): State<AppState>,
+    Extension(user): Extension<CurrentUser>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResp {
+    require(&user, "business:task:edit")?;
+    let task_id = q
+        .get("taskId")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+    let dir_rel = q.get("path").cloned().unwrap_or_default();
+    let (_, dir_abs, clean_dir) = ws_resolve(&state, task_id, &dir_rel)?;
+    if !dir_abs.is_dir() {
+        return Err(ApiError::bad_request("目标目录不存在"));
+    }
+    if body.len() > WS_MAX_UPLOAD {
+        return Err(ApiError::bad_request(format!(
+            "上传超出大小限制（{} MB）",
+            WS_MAX_UPLOAD / 1024 / 1024
+        )));
+    }
+    let ct = headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let parts = crate::routes::common::parse_multipart(&ct, &body)?;
+    let mut saved: Vec<String> = Vec::new();
+    for p in parts.iter().filter(|p| p.filename.is_some()) {
+        let fname = p.filename.clone().unwrap_or_default().replace('\\', "/");
+        let name = fname.rsplit('/').next().unwrap_or("").trim().to_string();
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains(':')
+            || name.contains('\0')
+        {
+            continue;
+        }
+        let target_rel = if clean_dir.is_empty() {
+            name.clone()
+        } else {
+            format!("{clean_dir}/{name}")
+        };
+        let (_, dest, rel_norm) = ws_resolve(&state, task_id, &target_rel)?;
+        if dest.is_dir() {
+            return Err(ApiError::bad_request(format!("存在同名目录：{name}")));
+        }
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| ApiError::error(format!("创建目录失败: {e}")))?;
+        }
+        std::fs::write(&dest, &p.data)
+            .map_err(|e| ApiError::error(format!("保存失败 {name}: {e}")))?;
+        saved.push(rel_norm);
+    }
+    if saved.is_empty() {
+        return Err(ApiError::bad_request("缺少上传文件(表单字段 file)"));
+    }
+    let n = saved.len();
+    json_ok(RuoYi::ok_msg_data(
+        "上传成功",
+        json!({ "uploaded": n, "files": saved }),
+    ))
 }
 
 // ==================== 宿主环境体检 ====================

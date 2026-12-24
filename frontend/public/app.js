@@ -298,8 +298,14 @@ async function downloadWithAuth(path, fallbackName) {
   }
   const blob = await resp.blob();
   const cd = resp.headers.get("content-disposition") || "";
-  const m = /filename="?([^";]+)"?/.exec(cd);
-  const name = m ? m[1] : fallbackName;
+  let name = fallbackName;
+  const mStar = /filename\*=UTF-8''([^;]+)/i.exec(cd);
+  const m = /filename="?([^";]+)"?/i.exec(cd);
+  if (mStar) {
+    try { name = decodeURIComponent(mStar[1]); } catch (e) { if (m) name = m[1]; }
+  } else if (m) {
+    name = m[1];
+  }
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
   a.download = name;
@@ -2578,36 +2584,241 @@ views.logs = async (el) => {
 
 // ---------------- 系统设置（可编辑：安全加固 / 搜索与视觉 / 范围与流量 / 峰谷 / LLM / 能力 / 诊断） ----------------
 views.workspace = async (el) => {
-  const tid = state.wsTask || 1;
-  state.wsTask = tid;
-  const r = await api("/business/workspace/list?taskId=" + tid + "&path=");
-  const entries = r.data.entries || [];
+  let taskId = Number(state.wsTask) || 1;
+  state.wsTask = taskId;
+  let curPath = "";
+  let edit = null;
+  let termWs = null;
+
+  const fmtWsTime = (ms) => {
+    const n = Number(ms) || 0;
+    if (!n) return "-";
+    const d = new Date(n);
+    const p = (x) => String(x).padStart(2, "0");
+    return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes());
+  };
+  const joinPath = (dir, name) => (dir ? dir + "/" + name : name);
+
   el.innerHTML =
-    '<div class="card"><div class="card-head"><b>任务工作空间（隔离根目录）</b><span class="hint">与任务工作目录/证据附件同根；可上传/下载/在线编辑/新建目录</span></div><div class="card-body">' +
-    '<div class="form-grid" style="margin-bottom:8px"><input id="ws-task" value="' + tid + '" placeholder="任务 ID" style="width:100px"/><input id="ws-path" placeholder="相对路径，如 notes.md"/><button class="btn btn-sm" id="ws-open">打开任务</button><button class="btn btn-sm" id="ws-mkdir">新建目录</button></div>' +
-    dataTable(["名称", "类型", "大小", "操作"], entries, (e) =>
-      '<tr><td class="mono">' + esc(e.path) + "</td><td>" + (e.isDir ? "目录" : "文件") + '</td><td class="mono">' + (e.size ?? 0) + '</td><td class="ops">' + (e.isDir ? '<button class="btn btn-sm" data-ws-dir="' + esc(e.path) + '">进入</button>' : '<button class="btn btn-sm" data-ws-read="' + esc(e.path) + '">编辑</button>') + '<button class="btn btn-sm btn-danger" data-ws-del="' + esc(e.path) + '">删除</button></td></tr>') +
-    '<div class="form-grid" style="margin:10px 0"><input id="ws-file" placeholder="保存为路径（相对任务目录）"/><button class="btn btn-primary" id="ws-save">保存文件</button></div>' +
-    '<textarea id="ws-content" rows="12" placeholder="文件内容…"></textarea></div></div>' +
+    '<div class="card"><div class="card-head"><b>工作空间</b><span class="hint">任务隔离工作目录（与终端、Agent 产物同根）：浏览 / 在线编辑 / 上传 / 下载 / 新建文件夹 / 删除</span></div><div class="card-body">' +
+    '<div class="toolbar" style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:8px">' +
+    '<span>任务 <input id="ws-task" type="number" min="1" value="' + taskId + '" style="width:90px"/></span>' +
+    '<button class="btn btn-sm" id="ws-open">切换</button>' +
+    '<span id="ws-crumbs" style="display:flex;flex-wrap:wrap;align-items:center;gap:4px"></span>' +
+    '<span style="flex:1"></span>' +
+    '<button class="btn btn-sm" id="ws-mkdir">新建文件夹</button>' +
+    '<button class="btn btn-sm btn-primary" id="ws-upload">上传</button>' +
+    '<button class="btn btn-sm" id="ws-refresh">刷新</button>' +
+    '<input type="file" id="ws-file-input" multiple style="display:none"/>' +
+    "</div>" +
+    '<div id="ws-list"><div class="empty">加载中…</div></div>' +
+    "</div></div>" +
+    '<div class="card" id="ws-editor" style="display:none"><div class="card-head"><b id="ws-editor-title">编辑文件</b><span class="hint" id="ws-editor-meta"></span><div class="toolbar"><button class="btn btn-sm" id="ws-editor-dl">下载</button><button class="btn btn-sm btn-primary" id="ws-editor-save">保存</button><button class="btn btn-sm" id="ws-editor-close">关闭</button></div></div><div class="card-body">' +
+    '<textarea id="ws-content" rows="18" spellcheck="false" style="width:100%;font-family:monospace" placeholder="文件内容…"></textarea>' +
+    '<div id="ws-editor-note" class="hint" style="margin-top:6px"></div>' +
+    "</div></div>" +
     '<div class="card"><div class="card-head"><b>任务终端（WebSocket 行模式）</b><span class="hint">在任务隔离目录内执行 shell 命令；非 PTY，不支持全屏交互程序</span><div class="toolbar"><button class="btn btn-sm btn-primary" id="ws-term-conn">连接</button><button class="btn btn-sm" id="ws-term-close">断开</button></div></div><div class="card-body">' +
     '<pre id="ws-term-out" class="code" style="height:220px;overflow:auto;white-space:pre-wrap"></pre>' +
-    '<div class="form-row"><input id="ws-term-in" placeholder="输入命令后回车，例如 whoami / ls / dir" style="flex:1"/><button class="btn btn-sm" id="ws-term-send">发送</button></div></div></div>';
-  $("#ws-open").onclick = () => { state.wsTask = Number($("#ws-task").value) || 1; navigate("workspace"); };
-  $("#ws-mkdir").onclick = async () => {
-    try {
-      await api("/business/workspace/mkdir", { method: "POST", body: { taskId: state.wsTask, path: $("#ws-path").value.trim() } });
-      toast("目录已创建");
-      navigate("workspace");
-    } catch (e) { toast(e.message, "err"); }
+    '<div class="form-row"><input id="ws-term-in" placeholder="输入命令后回车，例如 whoami / ls / dir" style="flex:1"/><button class="btn btn-sm" id="ws-term-send">发送</button></div>' +
+    "</div></div>";
+
+  const renderCrumbs = () => {
+    const parts = curPath ? curPath.split("/") : [];
+    let html = '<button class="btn btn-sm" data-ws-crumb="">工作空间</button>';
+    let acc = "";
+    for (const part of parts) {
+      acc = joinPath(acc, part);
+      html += '<span>/</span><button class="btn btn-sm" data-ws-crumb="' + esc(acc) + '">' + esc(part) + "</button>";
+    }
+    const box = $("#ws-crumbs");
+    if (box) box.innerHTML = html;
   };
-  $("#ws-save").onclick = async () => {
+
+  const renderList = (entries) => {
+    const box = $("#ws-list");
+    if (!box) return;
+    if (!entries || !entries.length) {
+      box.innerHTML = '<div class="empty">空目录</div>';
+      return;
+    }
+    const rows = entries.map((e) => {
+      const isDir = !!(e.dir ?? e.isDir);
+      const kind = isDir ? '<span class="badge tier">目录</span>' : '<span class="badge">文件</span>';
+      const openAttr = isDir
+        ? 'data-ws-dir="' + esc(e.path) + '"'
+        : 'data-ws-file="' + esc(e.path) + '"';
+      return (
+        "<tr><td>" +
+        '<button ' + openAttr + ' style="background:none;border:none;color:inherit;cursor:pointer;padding:0;text-align:left;display:inline-flex;align-items:center;gap:8px">' +
+        kind + '<span class="mono">' + esc(e.name) + "</span></button></td>" +
+        '<td class="mono" style="text-align:right">' + (isDir ? "—" : esc(fmtSizeBytes(e.size))) + "</td>" +
+        '<td class="mono">' + esc(fmtWsTime(e.mtime)) + "</td>" +
+        '<td class="ops">' +
+        (!isDir ? '<button class="btn btn-sm" data-ws-dl="' + esc(e.path) + '" data-ws-name="' + esc(e.name) + '">下载</button>' : "") +
+        '<button class="btn btn-sm btn-danger" data-ws-del="' + esc(e.path) + '" data-ws-dirflag="' + (isDir ? "1" : "0") + '">删除</button>' +
+        "</td></tr>"
+      );
+    }).join("");
+    box.innerHTML =
+      '<div class="table-wrap"><table class="data"><thead><tr><th>名称</th><th style="width:110px;text-align:right">大小</th><th style="width:160px">修改时间</th><th style="width:170px;text-align:right">操作</th></tr></thead><tbody>' +
+      rows + "</tbody></table></div>";
+  };
+
+  const closeEditor = () => {
+    edit = null;
+    const card = $("#ws-editor");
+    if (card) card.style.display = "none";
+  };
+
+  const showEditor = () => {
+    if (!edit) return;
+    const card = $("#ws-editor");
+    const ta = $("#ws-content");
+    const saveBtn = $("#ws-editor-save");
+    const note = $("#ws-editor-note");
+    card.style.display = "";
+    $("#ws-editor-title").textContent = edit.path;
+    $("#ws-editor-meta").textContent = fmtSizeBytes(edit.size);
+    if (edit.binary || edit.tooLarge) {
+      ta.style.display = "none";
+      saveBtn.style.display = "none";
+      note.textContent = edit.tooLarge
+        ? "文件过大（超过 2 MB），不支持在线预览/编辑，请下载查看。"
+        : "二进制文件，不支持在线预览/编辑，请下载查看。";
+    } else {
+      ta.style.display = "";
+      saveBtn.style.display = "";
+      ta.value = edit.content;
+      ta.disabled = false;
+      note.textContent = "未修改";
+    }
+    try { card.scrollIntoView({ behavior: "smooth", block: "nearest" }); } catch (e) {}
+  };
+
+  const load = async (p) => {
     try {
-      await api("/business/workspace/write", { method: "POST", body: { taskId: state.wsTask, path: $("#ws-file").value.trim() || $("#ws-path").value.trim(), content: $("#ws-content").value } });
+      const r = await api("/business/workspace/list?taskId=" + taskId + "&path=" + encodeURIComponent(p || ""));
+      curPath = (r.data && r.data.path) || "";
+      renderCrumbs();
+      renderList((r.data && r.data.entries) || []);
+    } catch (e) {
+      const box = $("#ws-list");
+      if (box) box.innerHTML = '<div class="banner banner-warn">' + esc(e.message) + "</div>";
+    }
+  };
+
+  const openFile = async (p) => {
+    try {
+      const r = await api("/business/workspace/read?taskId=" + taskId + "&path=" + encodeURIComponent(p));
+      const f = r.data || {};
+      edit = {
+        path: f.path || p,
+        content: f.content || "",
+        dirty: false,
+        binary: !!f.binary,
+        tooLarge: !!f.too_large,
+        size: f.size || 0,
+        saving: false,
+      };
+      showEditor();
+    } catch (e) {
+      toast(e.message, "err");
+    }
+  };
+
+  const saveEdit = async () => {
+    if (!edit || edit.binary || edit.tooLarge || edit.saving) return;
+    edit.saving = true;
+    try {
+      const content = $("#ws-content").value;
+      await api("/business/workspace/write", { method: "POST", body: { taskId, path: edit.path, content } });
+      edit.content = content;
+      edit.dirty = false;
       toast("已保存");
-      navigate("workspace");
-    } catch (e) { toast(e.message, "err"); }
+      const note = $("#ws-editor-note");
+      if (note) note.textContent = "已保存";
+      load(curPath);
+    } catch (e) {
+      toast(e.message, "err");
+    }
+    edit.saving = false;
   };
-  let termWs = null;
+
+  const downloadFile = async (p, name) => {
+    try {
+      await downloadWithAuth(
+        "/business/workspace/download?taskId=" + taskId + "&path=" + encodeURIComponent(p),
+        name || p.split("/").pop() || "download"
+      );
+    } catch (e) {
+      toast(e.message, "err");
+    }
+  };
+
+  $("#ws-open").onclick = () => {
+    taskId = Number($("#ws-task").value) || 1;
+    state.wsTask = taskId;
+    curPath = "";
+    closeEditor();
+    load("");
+  };
+  $("#ws-refresh").onclick = () => load(curPath);
+
+  $("#ws-mkdir").onclick = () => {
+    openModal(
+      "新建文件夹",
+      '<div class="form-stack"><input id="ws-new-dir" placeholder="文件夹名称"/><div class="form-row" style="justify-content:flex-end;gap:8px;margin-top:8px"><button class="btn btn-sm" id="ws-new-dir-cancel">取消</button><button class="btn btn-sm btn-primary" id="ws-new-dir-ok">创建</button></div></div>'
+    );
+    const inp = $("#ws-new-dir");
+    const doMk = async () => {
+      const name = inp.value.trim();
+      if (!name) { toast("请输入文件夹名称", "err"); return; }
+      try {
+        await api("/business/workspace/mkdir", { method: "POST", body: { taskId, path: joinPath(curPath, name) } });
+        closeModal();
+        toast("已创建文件夹");
+        load(curPath);
+      } catch (e) { toast(e.message, "err"); }
+    };
+    $("#ws-new-dir-cancel").onclick = () => closeModal();
+    $("#ws-new-dir-ok").onclick = doMk;
+    inp.onkeydown = (ev) => { if (ev.key === "Enter") doMk(); };
+  };
+
+  const fi = $("#ws-file-input");
+  $("#ws-upload").onclick = () => fi.click();
+  fi.onchange = async () => {
+    const files = Array.from(fi.files || []);
+    if (!files.length) return;
+    try {
+      const fd = new FormData();
+      for (const f of files) fd.append("file", f, f.name);
+      toast("上传中：" + files.length + " 个文件…");
+      const r = await apiMultipart("/business/workspace/upload?taskId=" + taskId + "&path=" + encodeURIComponent(curPath), fd);
+      toast("已上传 " + ((r.data && r.data.uploaded) || files.length) + " 个文件");
+      load(curPath);
+    } catch (e) {
+      toast(e.message, "err");
+    }
+    fi.value = "";
+  };
+
+  $("#ws-editor-close").onclick = closeEditor;
+  $("#ws-editor-save").onclick = saveEdit;
+  $("#ws-editor-dl").onclick = () => { if (edit) downloadFile(edit.path, edit.path.split("/").pop()); };
+  $("#ws-content").oninput = () => {
+    if (!edit) return;
+    edit.dirty = true;
+    const note = $("#ws-editor-note");
+    if (note) note.textContent = "未保存的修改";
+  };
+  $("#ws-content").onkeydown = (ev) => {
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "s") {
+      ev.preventDefault();
+      saveEdit();
+    }
+  };
+
   const termOut = $("#ws-term-out");
   const termSend = () => {
     const inp = $("#ws-term-in");
@@ -2625,7 +2836,7 @@ views.workspace = async (el) => {
       ? API_BASE.replace(/^http/, "ws")
       : proto + "//" + location.host + API_BASE;
     termOut.textContent = "";
-    termWs = new WebSocket(wsBase + "/business/task/" + state.wsTask + "/terminal/ws?token=" + encodeURIComponent(state.token));
+    termWs = new WebSocket(wsBase + "/business/task/" + taskId + "/terminal/ws?token=" + encodeURIComponent(state.token));
     termWs.onopen = () => { termOut.textContent += "[connected]\n"; };
     termWs.onmessage = (e) => { termOut.textContent += e.data; termOut.scrollTop = termOut.scrollHeight; };
     termWs.onclose = () => { termOut.textContent += "\n[closed]\n"; };
@@ -2634,25 +2845,36 @@ views.workspace = async (el) => {
   $("#ws-term-send").onclick = termSend;
   $("#ws-term-in").onkeydown = (ev) => { if (ev.key === "Enter") termSend(); };
   $("#ws-term-close").onclick = () => { if (termWs) { termWs.close(); termWs = null; } };
+
   el.onclick = async (ev) => {
     const btn = ev.target.closest("button");
     if (!btn) return;
+    const d = btn.dataset;
     try {
-      if (btn.dataset.wsDir) {
-        const r2 = await api("/business/workspace/list?taskId=" + state.wsTask + "&path=" + encodeURIComponent(btn.dataset.wsDir));
-        openModal("目录 " + btn.dataset.wsDir, dataTable(["名称", "路径", "大小"], r2.data.entries || [], (e) => "<tr><td>" + esc(e.name) + '</td><td class="mono">' + esc(e.path) + "</td><td>" + e.size + "</td></tr>"));
-      } else if (btn.dataset.wsRead) {
-        const r2 = await api("/business/workspace/read?taskId=" + state.wsTask + "&path=" + encodeURIComponent(btn.dataset.wsRead));
-        $("#ws-file").value = btn.dataset.wsRead;
-        $("#ws-content").value = r2.data.content || "";
-      } else if (btn.dataset.wsDel) {
-        if (!confirm("确认删除 " + btn.dataset.wsDel + "？")) return;
-        await api("/business/workspace/delete?taskId=" + state.wsTask + "&path=" + encodeURIComponent(btn.dataset.wsDel), { method: "DELETE" });
+      if (d.wsCrumb !== undefined) {
+        await load(d.wsCrumb);
+      } else if (d.wsDir) {
+        await load(d.wsDir);
+      } else if (d.wsFile) {
+        await openFile(d.wsFile);
+      } else if (d.wsDl) {
+        await downloadFile(d.wsDl, d.wsName);
+      } else if (d.wsDel) {
+        const isDir = d.wsDirflag === "1";
+        const msg = "确认删除" + (isDir ? "目录" : "文件") + " " + d.wsDel + "？" + (isDir ? "\n目录下的所有内容会一并删除，无法恢复。" : "\n删除后无法恢复。");
+        if (!confirm(msg)) return;
+        await api("/business/workspace/delete?taskId=" + taskId + "&path=" + encodeURIComponent(d.wsDel), { method: "DELETE" });
         toast("已删除");
-        navigate("workspace");
+        if (edit && (edit.path === d.wsDel || edit.path.startsWith(d.wsDel + "/"))) closeEditor();
+        load(curPath);
       }
-    } catch (e) { toast(e.message, "err"); }
+    } catch (e) {
+      toast(e.message, "err");
+    }
   };
+
+  renderCrumbs();
+  await load("");
 };
 
 views.webshells = async (el) => {
