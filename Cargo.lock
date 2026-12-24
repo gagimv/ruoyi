@@ -1991,6 +1991,7 @@ dependencies = [
  "http-body-util",
  "ldap3",
  "lettre",
+ "libc",
  "mime_guess",
  "once_cell",
  "parking_lot",
