@@ -2702,7 +2702,7 @@ fn ws_resolve(
         .split('/')
         .filter(|s| !s.is_empty() && *s != ".")
         .collect();
-    if segs.iter().any(|s| *s == "..") {
+    if segs.contains(&"..") {
         return Err(ApiError::bad_request("非法路径"));
     }
     let clean_rel = segs.join("/");
