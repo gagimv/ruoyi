@@ -920,10 +920,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/business/workspace/upload",
-            post(
-                routes::tools::workspace_upload
-                    .layer(axum::extract::DefaultBodyLimit::disable()),
-            ),
+            post(routes::tools::workspace_upload.layer(axum::extract::DefaultBodyLimit::disable())),
         )
         .route(
             "/business/hostenv/status",
