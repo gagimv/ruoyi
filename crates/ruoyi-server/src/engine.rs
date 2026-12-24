@@ -23,13 +23,13 @@ use ruoyi_babeltele::compiler::Tier;
 use ruoyi_core::response::ApiError;
 use ruoyi_core::time::now_string;
 use ruoyi_domain::{
-    GoalGateResult, HarnessRun, Intent, TokenUsageRecord, evaluate_goal_gate, heuristic_plan,
+    evaluate_goal_gate, heuristic_plan, GoalGateResult, HarnessRun, Intent, TokenUsageRecord,
 };
 use ruoyi_harness::{
     HarnessRuntime, ModelProvider, ModelRequest, ModelResponse, RunOptions, ToolExecutor,
     TranscriptMessage,
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
@@ -484,13 +484,65 @@ const PLANNER_QUALITY_RULE: &str = "意图质量铁律（优先于其它规划�
 
 /// 7 类必测攻击面定义：(显示名, 关键词, 兜底意图模板)。代码级硬约束，不受 DB 提示词影响。
 const COVERAGE_CATS: [(&str, &[&str], &str); 7] = [
-    ("注入(SQLi/NoSQL/SSTI)", &["sql注入", "sqli", "nosql", "注入", "盲注", "ssti"], "注入验证（参数级）：对真实契约中的查询/排序/路径参数（如 keyword、order、product_no）逐个注入 'or'1'like'1、SLEEP(3)、UNION 载荷并对比响应；成功判据：报错/延时/返回异常数据。"),
-    ("越权/IDOR", &["越权", "idor", "user_hash", "越权访问", "水平越权", "垂直越权"], "越权/IDOR 验证（参数级）：登录用户后对流水/订单/资料类接口传入他人标识（user_hash=他人用户名md5、order_no、merchant_id 等）读取他人数据；成功判据：返回他人记录。"),
-    ("交易/业务篡改", &["篡改", "order_time", "use_points", "probabilities", "refund_amount", "积分", "退款", "抽奖"], "交易篡改验证（参数级）：下单/抽奖/退款接口传入越界参数（order_time、use_points、probabilities、refund_amount），比对金额与余额变化；成功判据：金额异常/超额到账/必中奖。"),
-    ("验证码/认证绕过", &["验证码", "captcha", "sms_code", "绕过验证", "暴力破解", "密码重置", "auth_token"], "验证码/认证绕过验证（参数级）：注册/重置/登录接口传空/错误/复用 captcha 与 sms_code，或并发消费同一验证码；成功判据：绕过校验建立会话或重置成功。"),
-    ("文件上传/路径穿越", &["上传", "路径穿越", "目录遍历", "traversal", "filename"], "上传与路径穿越验证（参数级）：上传接口 filename 传 ../ 穿越与 .jsp.png 双扩展名，验证落盘位置与回显；成功判据：文件写到预期外目录或脚本可访问。"),
-    ("XSS", &["xss", "跨站"], "存储型 XSS 验证（参数级）：向真实写入接口（商品名/店铺名/审核描述/评价）提交绕过黑名单的标签载荷，再从渲染页面/接口确认原样回显；成功判据：响应或渲染页含未转义脚本。"),
-    ("开放重定向/SSRF", &["重定向", "跳转", "redirect", "ssrf", "image_url"], "开放重定向/SSRF 验证（参数级）：向真实跳转/预览接口传 redirect=http://evil.example、image_url=http://127.0.0.1，检查 Location 或服务端回连；成功判据：跳转到外域或内网回显。"),
+    (
+        "注入(SQLi/NoSQL/SSTI)",
+        &["sql注入", "sqli", "nosql", "注入", "盲注", "ssti"],
+        "注入验证（参数级）：对真实契约中的查询/排序/路径参数（如 keyword、order、product_no）逐个注入 'or'1'like'1、SLEEP(3)、UNION 载荷并对比响应；成功判据：报错/延时/返回异常数据。",
+    ),
+    (
+        "越权/IDOR",
+        &[
+            "越权",
+            "idor",
+            "user_hash",
+            "越权访问",
+            "水平越权",
+            "垂直越权",
+        ],
+        "越权/IDOR 验证（参数级）：登录用户后对流水/订单/资料类接口传入他人标识（user_hash=他人用户名md5、order_no、merchant_id 等）读取他人数据；成功判据：返回他人记录。",
+    ),
+    (
+        "交易/业务篡改",
+        &[
+            "篡改",
+            "order_time",
+            "use_points",
+            "probabilities",
+            "refund_amount",
+            "积分",
+            "退款",
+            "抽奖",
+        ],
+        "交易篡改验证（参数级）：下单/抽奖/退款接口传入越界参数（order_time、use_points、probabilities、refund_amount），比对金额与余额变化；成功判据：金额异常/超额到账/必中奖。",
+    ),
+    (
+        "验证码/认证绕过",
+        &[
+            "验证码",
+            "captcha",
+            "sms_code",
+            "绕过验证",
+            "暴力破解",
+            "密码重置",
+            "auth_token",
+        ],
+        "验证码/认证绕过验证（参数级）：注册/重置/登录接口传空/错误/复用 captcha 与 sms_code，或并发消费同一验证码；成功判据：绕过校验建立会话或重置成功。",
+    ),
+    (
+        "文件上传/路径穿越",
+        &["上传", "路径穿越", "目录遍历", "traversal", "filename"],
+        "上传与路径穿越验证（参数级）：上传接口 filename 传 ../ 穿越与 .jsp.png 双扩展名，验证落盘位置与回显；成功判据：文件写到预期外目录或脚本可访问。",
+    ),
+    (
+        "XSS",
+        &["xss", "跨站"],
+        "存储型 XSS 验证（参数级）：向真实写入接口（商品名/店铺名/审核描述/评价）提交绕过黑名单的标签载荷，再从渲染页面/接口确认原样回显；成功判据：响应或渲染页含未转义脚本。",
+    ),
+    (
+        "开放重定向/SSRF",
+        &["重定向", "跳转", "redirect", "ssrf", "image_url"],
+        "开放重定向/SSRF 验证（参数级）：向真实跳转/预览接口传 redirect=http://evil.example、image_url=http://127.0.0.1，检查 Location 或服务端回连；成功判据：跳转到外域或内网回显。",
+    ),
 ];
 
 /// 返回尚无任何意图覆盖的类别（关键词匹配意图摘要）。

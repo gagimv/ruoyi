@@ -19,15 +19,15 @@ use ruoyi_core::time::{now_millis, now_string};
 use ruoyi_domain::scope::{extract_host, normalize_host};
 use ruoyi_domain::triage::normalize_traffic_role;
 use ruoyi_domain::{
-    Asset, Evidence, Finding, Intent, ScopeEntry, check_asset, evaluate_goal_gate, fingerprint,
-    validate_finding, validate_scope_entry, version_in_range, wrap_untrusted,
+    check_asset, evaluate_goal_gate, fingerprint, validate_finding, validate_scope_entry,
+    version_in_range, wrap_untrusted, Asset, Evidence, Finding, Intent, ScopeEntry,
 };
 use ruoyi_harness::http::{
-    HttpReceipt, HttpRequestSpec, build_login_body, cookie_header, merge_set_cookies,
-    send_http_resilient,
+    build_login_body, cookie_header, merge_set_cookies, send_http_resilient, HttpReceipt,
+    HttpRequestSpec,
 };
 use ruoyi_harness::{BashExecutor, MockBashExecutor, Receipt, ToolExecutor};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -39,7 +39,11 @@ use std::time::Instant;
 pub(crate) fn diagnose_http_response(method: &str, status: i64, body: &str) -> String {
     let b = body.trim();
     let low = b.to_lowercase();
-    let is_html = low.starts_with("<!doctype") || low.starts_with("<html") || low.starts_with("<h1") || low.starts_with("<head") || low.starts_with("<body");
+    let is_html = low.starts_with("<!doctype")
+        || low.starts_with("<html")
+        || low.starts_with("<h1")
+        || low.starts_with("<head")
+        || low.starts_with("<body");
     match status {
         415 => return "HTTP 415 不支持的媒体类型：写请求缺 Content-Type 或不是 application/json。已自动补 application/json 时仍报 415，请显式传 headers.{\"Content-Type\":\"application/json\"} 并确认 body 是合法 JSON；本次不能作为负结果。".into(),
         405 => return format!("HTTP 405 方法不允许：{method} 用错了。按前端 chunk 里的真实调用换方法（GET/POST/PUT/PATCH/DELETE）后重测，本次不能作为负结果。"),
@@ -55,8 +59,11 @@ pub(crate) fn diagnose_http_response(method: &str, status: i64, body: &str) -> S
         }
         _ => {}
     }
-    if (200..300).contains(&status) && (low.contains("\"success\":false") || low.contains("\"success\": false")) {
-        if low.contains("操作失败") || low.contains("系统异常") || low.contains("\"error\"") {
+    if (200..300).contains(&status)
+        && (low.contains("\"success\":false") || low.contains("\"success\": false"))
+    {
+        if low.contains("操作失败") || low.contains("系统异常") || low.contains("\"error\"")
+        {
             return "目标返回统一兜底失败（HTTP 200 + success:false + 操作失败）：真实原因通常是缺 Content-Type(415) / 缺必填参数(400) / 方法或路径不对(404/405) / 服务端异常(500)。禁止据此判定“漏洞不存在”：先核对契约（参数名、方法、请求头）并补齐后重测；确认契约正确仍失败再写 fact。".into();
         }
     }
@@ -1134,7 +1141,11 @@ impl AgentToolExecutor {
         }
         let port = {
             let p = a_i64(args, "port");
-            if p <= 0 { 443 } else { p.clamp(1, 65535) }
+            if p <= 0 {
+                443
+            } else {
+                p.clamp(1, 65535)
+            }
         };
         let host = target
             .trim()
@@ -1179,7 +1190,11 @@ impl AgentToolExecutor {
         }
         let port = {
             let p = a_i64(args, "port");
-            if p <= 0 { 22 } else { p.clamp(1, 65535) }
+            if p <= 0 {
+                22
+            } else {
+                p.clamp(1, 65535)
+            }
         };
         let password = a_str(args, "password");
         let command = a_str(args, "command");
@@ -1840,7 +1855,9 @@ impl AgentToolExecutor {
         let mut auto_content_type: Option<String> = None;
         if has_body
             && matches!(method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE")
-            && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            && !headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
         {
             let trimmed = req_body.trim_start();
             let ct = if trimmed.starts_with('{') || trimmed.starts_with('[') {
@@ -1946,7 +1963,10 @@ impl AgentToolExecutor {
                 self.task_id,
                 "http_diagnosis",
                 &self.actor,
-                &format!("{method} {url} → HTTP {}：{}", receipt.status_code, diagnosis),
+                &format!(
+                    "{method} {url} → HTTP {}：{}",
+                    receipt.status_code, diagnosis
+                ),
                 json!({ "trafficId": traffic_id, "statusCode": receipt.status_code, "diagnosis": diagnosis }),
             );
         }
@@ -2025,7 +2045,11 @@ impl AgentToolExecutor {
         }
         let session = {
             let s = a_str(args, "session");
-            if s.is_empty() { "default".into() } else { s }
+            if s.is_empty() {
+                "default".into()
+            } else {
+                s
+            }
         };
         // 登录尝试序列：先按调用方要求试一次；失败后自动回退「JSON + SHA-256 密码」。
         // 许多前后端分离靶场在浏览器端对密码做 SHA-256 后提交且只接受 JSON，
@@ -2424,7 +2448,11 @@ impl AgentToolExecutor {
         let fp = fingerprint(&asset, &title, &cwe);
         let status = {
             let s = a_str(args, "status");
-            if s.is_empty() { "confirmed".into() } else { s }
+            if s.is_empty() {
+                "confirmed".into()
+            } else {
+                s
+            }
         };
         let summary = a_str(args, "summary");
         let detail = a_str(args, "detail");
@@ -2746,7 +2774,11 @@ impl AgentToolExecutor {
         }
         let timeout_s = {
             let t = a_i64(args, "timeout_s");
-            if t <= 0 { 6 } else { t.clamp(1, 30) as u64 }
+            if t <= 0 {
+                6
+            } else {
+                t.clamp(1, 30) as u64
+            }
         };
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(timeout_s))
@@ -2785,7 +2817,11 @@ impl AgentToolExecutor {
         let url = a_str(args, "url");
         let param = {
             let p = a_str(args, "param");
-            if p.is_empty() { "id".into() } else { p }
+            if p.is_empty() {
+                "id".into()
+            } else {
+                p
+            }
         };
         let u = if url.contains('?') {
             format!("{url}&{param}=")
@@ -2908,7 +2944,11 @@ impl AgentToolExecutor {
         }
         let kind = {
             let k = a_str(args, "kind");
-            if k.is_empty() { "http".into() } else { k }
+            if k.is_empty() {
+                "http".into()
+            } else {
+                k
+            }
         };
         let finding_id = a_i64(args, "finding_id");
         let id = self
@@ -3247,7 +3287,11 @@ impl AgentToolExecutor {
         }
         let timeout_s = {
             let t = a_i64(args, "timeout_s");
-            if t <= 0 { 60 } else { t.clamp(1, 300) as u64 }
+            if t <= 0 {
+                60
+            } else {
+                t.clamp(1, 300) as u64
+            }
         };
         let receipt = self
             .run_bash(
@@ -3268,7 +3312,11 @@ impl AgentToolExecutor {
         let target = a_str(args, "target");
         let scope_type = {
             let t = a_str(args, "scope_type");
-            if t.is_empty() { "domain".into() } else { t }
+            if t.is_empty() {
+                "domain".into()
+            } else {
+                t
+            }
         };
         let normalized =
             validate_scope_entry(&target, &scope_type).map_err(|e| format!("范围校验失败：{e}"))?;
@@ -3299,7 +3347,11 @@ impl AgentToolExecutor {
                         .unwrap_or_default()
                         .iter()
                         .any(|a| a.host.eq_ignore_ascii_case(&normalized));
-                if covered { "approved" } else { "pending" }
+                if covered {
+                    "approved"
+                } else {
+                    "pending"
+                }
             }
             _ => "pending",
         };
