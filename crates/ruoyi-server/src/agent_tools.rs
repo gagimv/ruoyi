@@ -32,6 +32,40 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
+/// 兜底错误诊断（引擎硬约束）：把"看似失败但其实是请求构造/中间层问题"的响应翻译成可执行提示，
+/// 防止把 415 / 缺必填参数 / 路径方法错 / 网关错误误判成"漏洞不存在"。
+/// 历史教训：目标用统一兜底 `HTTP 200 + success:false + 操作失败` 掩盖了 415/400/404/500，
+/// worker 据此把 order_time、balance-records 等真实存在的漏洞判成"免疫"。
+pub(crate) fn diagnose_http_response(method: &str, status: i64, body: &str) -> String {
+    let b = body.trim();
+    let low = b.to_lowercase();
+    let is_html = low.starts_with("<!doctype") || low.starts_with("<html") || low.starts_with("<h1") || low.starts_with("<head") || low.starts_with("<body");
+    match status {
+        415 => return "HTTP 415 不支持的媒体类型：写请求缺 Content-Type 或不是 application/json。已自动补 application/json 时仍报 415，请显式传 headers.{\"Content-Type\":\"application/json\"} 并确认 body 是合法 JSON；本次不能作为负结果。".into(),
+        405 => return format!("HTTP 405 方法不允许：{method} 用错了。按前端 chunk 里的真实调用换方法（GET/POST/PUT/PATCH/DELETE）后重测，本次不能作为负结果。"),
+        400 => return "HTTP 400 参数错误：核对必填参数名/类型是否齐全（缺必填参数也会被目标兜底成“操作失败”），补齐参数后重测，本次不能作为负结果。".into(),
+        404 => return "HTTP 404 路径不存在：该路径不是真实契约（不要用其他语言版本/猜测路径）。先用 api_contract / js_audit 从真实前端 chunk 还原路径再测，本次不能作为负结果。".into(),
+        401 | 403 => return "HTTP 401/403 鉴权失败：确认已用 session_login 建立并携带对应角色会话（session 参数）后重测；本次不能作为负结果。".into(),
+        301 | 302 | 307 | 308 => return "HTTP 30x 重定向且无业务响应：多为 WAF/网关拦截（非业务层结果）。换出口/XFF 或直连后重测，本次不能作为负结果。".into(),
+        500..=599 => {
+            if is_html {
+                return format!("HTTP {status} 网关/代理错误页（非业务响应）：换出口/重试或直连后重测，本次不能作为负结果。");
+            }
+            return format!("HTTP {status} 服务端异常：可能是畸形参数触发的业务异常，记录响应并换载荷/换参数重测，本次不能作为负结果。");
+        }
+        _ => {}
+    }
+    if (200..300).contains(&status) && (low.contains("\"success\":false") || low.contains("\"success\": false")) {
+        if low.contains("操作失败") || low.contains("系统异常") || low.contains("\"error\"") {
+            return "目标返回统一兜底失败（HTTP 200 + success:false + 操作失败）：真实原因通常是缺 Content-Type(415) / 缺必填参数(400) / 方法或路径不对(404/405) / 服务端异常(500)。禁止据此判定“漏洞不存在”：先核对契约（参数名、方法、请求头）并补齐后重测；确认契约正确仍失败再写 fact。".into();
+        }
+    }
+    if (200..300).contains(&status) && is_html && low.contains("could not connect") {
+        return "HTTP 2xx 但正文是代理/网关连接失败页（非业务响应）：本次不能作为负结果，换出口后重测。".into();
+    }
+    String::new()
+}
+
 /// 判断登录响应是否成功：HTTP 2xx/3xx 且 JSON 正文未显式给出失败标记
 /// （`success:false` 或非 0/200 的 `code`）。很多靶场失败也返回 HTTP 200。
 fn login_response_ok(status: i64, body: &str) -> bool {
@@ -846,6 +880,11 @@ impl AgentToolExecutor {
             .cloned()
             .unwrap_or_default();
         let (mut cmd, _, _) = crate::opsec::normalize_command(command, &ua);
+        // 硬约束：curl -d JSON 缺 Content-Type 时自动补齐，避免 415 被兜底成“操作失败”。
+        let (cmd_ct, ct_changed) = crate::opsec::normalize_curl_json_header(&cmd);
+        if ct_changed {
+            cmd = cmd_ct;
+        }
         let mut hint = String::new();
         if let Some(g) = crate::lateral_opsec::guard(&self.state, self.task_id, &cmd) {
             match g {
@@ -1791,6 +1830,29 @@ impl AgentToolExecutor {
                 headers.push((k, v));
             }
         }
+        // 硬约束（引擎强制）：写请求带 body 但未声明 Content-Type 时自动补齐。
+        // 缺 Content-Type 会被 Spring 等框架 415 拒绝，而目标常把 415 兜底成 200 + "操作失败"，
+        // 历史上直接导致 order_time 等关键参数测试被误判为"漏洞不存在"。
+        let has_body = args
+            .get("body")
+            .map(|v| !(v.is_null() || v.as_str().map(|s| s.is_empty()).unwrap_or(false)))
+            .unwrap_or(false);
+        let mut auto_content_type: Option<String> = None;
+        if has_body
+            && matches!(method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE")
+            && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        {
+            let trimmed = req_body.trim_start();
+            let ct = if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                "application/json"
+            } else if req_body.contains('=') && !trimmed.starts_with('<') {
+                "application/x-www-form-urlencoded"
+            } else {
+                "application/json"
+            };
+            headers.push(("Content-Type".to_string(), ct.to_string()));
+            auto_content_type = Some(ct.to_string());
+        }
         let timeout_s = a_i64(args, "timeout_s").max(0) as u64;
         let timeout_s = if timeout_s == 0 {
             15
@@ -1875,6 +1937,19 @@ impl AgentToolExecutor {
             &format!("{method} {url} → HTTP {}", receipt.status_code),
             json!({ "trafficId": traffic_id, "statusCode": receipt.status_code, "role": role }),
         );
+        // 硬约束（引擎强制）：对兜底失败/网关错误/缺参/路径错做诊断，随工具结果返回。
+        // 目标常把 415/400/404/500 统一兜底成 HTTP 200 + "操作失败"，模型极易据此误判"漏洞不存在"。
+        let diagnosis = diagnose_http_response(&method, receipt.status_code, &receipt.body);
+        if !diagnosis.is_empty() {
+            record_activity(
+                &self.state,
+                self.task_id,
+                "http_diagnosis",
+                &self.actor,
+                &format!("{method} {url} → HTTP {}：{}", receipt.status_code, diagnosis),
+                json!({ "trafficId": traffic_id, "statusCode": receipt.status_code, "diagnosis": diagnosis }),
+            );
+        }
         let out = json!({
             "trafficId": traffic_id,
             "method": receipt.method,
@@ -1889,7 +1964,9 @@ impl AgentToolExecutor {
             "session": session,
             "evidenceRole": role,
             "layer": outcome.layer,
-            "action": outcome.action
+            "action": outcome.action,
+            "autoContentType": auto_content_type,
+            "diagnosis": if diagnosis.is_empty() { Value::Null } else { json!(diagnosis) }
         });
         Ok(wrap_untrusted("http_request", &out.to_string()))
     }
@@ -2892,6 +2969,11 @@ impl AgentToolExecutor {
             .unwrap_or_default();
         let (normalized, _, _) = crate::opsec::normalize_command(&command, &ua);
         command = normalized;
+        // 硬约束：curl -d JSON 缺 Content-Type 时自动补齐（与同步 bash 一致）。
+        let (cmd_ct, ct_changed) = crate::opsec::normalize_curl_json_header(&command);
+        if ct_changed {
+            command = cmd_ct;
+        }
         if let Some(g) = crate::lateral_opsec::guard(&self.state, self.task_id, &command) {
             match g {
                 crate::lateral_opsec::GuardOutcome::Block { message } => return Err(message),

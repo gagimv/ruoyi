@@ -252,6 +252,51 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// 硬约束（引擎强制）：curl 用 `-d/--data*` 提交 JSON 但未声明 Content-Type 时，
+/// 自动补 `-H 'Content-Type: application/json'`。
+///
+/// 背景：缺 Content-Type 会被 Spring 等框架 415 拒绝，而目标常把 415 兜底成
+/// `HTTP 200 + success:false + 操作失败`，历史上直接导致 order_time 等关键参数
+/// 测试被误判为“漏洞不存在”。与 UA 注入一样按 shell 段处理，只在 curl 段内追加，
+/// 不影响 `|`/`&&` 后的其他命令；命令中已有 Content-Type 时不动。
+pub fn normalize_curl_json_header(command: &str) -> (String, bool) {
+    if command.to_lowercase().contains("content-type") {
+        return (command.to_string(), false);
+    }
+    let segments = split_shell_segments(command);
+    let mut changed = false;
+    let mut out = String::with_capacity(command.len() + 64);
+    for seg in segments {
+        if seg.separator {
+            out.push_str(&seg.text);
+            continue;
+        }
+        let low = seg.text.to_lowercase();
+        if low.contains("curl") && curl_sends_json(&seg.text) {
+            out.push_str(&seg.text);
+            out.push_str(" -H 'Content-Type: application/json'");
+            changed = true;
+        } else {
+            out.push_str(&seg.text);
+        }
+    }
+    if changed {
+        (out, true)
+    } else {
+        (command.to_string(), false)
+    }
+}
+
+/// 该 shell 段是否用 curl 以 `-d/--data*` 发送了以 `{` 或 `[` 开头的 JSON 字面量。
+fn curl_sends_json(seg: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r#"(?s)(?:^|\s)(?:-d|--data(?:-raw|-binary|-urlencode)?)\s*['"]?\s*[\{\[]"#)
+            .expect("curl json data regex")
+    });
+    re.is_match(seg)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,5 +387,20 @@ mod tests {
         assert!(changed5);
         assert!(cmd5.contains("do curl -A 'Mozilla/5.0"));
         assert!(cmd5.contains("; done"));
+    }
+
+    #[test]
+    fn curl_json_header_autofill() {
+        let (c, ch) = normalize_curl_json_header(
+            r#"curl -s -X POST http://x/api/user/orders -d '{"product_no":"SP1","order_time":1}'"#,
+        );
+        assert!(ch);
+        assert!(c.contains("-H 'Content-Type: application/json'"));
+        let (_, ch2) = normalize_curl_json_header(
+            r#"curl -s -X POST http://x -H 'Content-Type: application/json' -d '{"a":1}'"#,
+        );
+        assert!(!ch2);
+        let (_, ch3) = normalize_curl_json_header(r#"curl -s -X POST http://x -d 'a=1&b=2'"#);
+        assert!(!ch3);
     }
 }

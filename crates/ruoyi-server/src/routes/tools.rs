@@ -745,6 +745,27 @@ pub async fn http_request(
             headers.push((k, v));
         }
     }
+    // 硬约束（引擎强制）：写请求带 body 但未声明 Content-Type 时自动补齐，避免目标 415 被兜底成"操作失败"。
+    let has_body = body
+        .get("body")
+        .map(|v| !(v.is_null() || v.as_str().map(|s| s.is_empty()).unwrap_or(false)))
+        .unwrap_or(false);
+    let mut auto_content_type: Option<String> = None;
+    if has_body
+        && matches!(method.to_uppercase().as_str(), "POST" | "PUT" | "PATCH" | "DELETE")
+        && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+    {
+        let trimmed = req_body.trim_start();
+        let ct = if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            "application/json"
+        } else if req_body.contains('=') && !trimmed.starts_with('<') {
+            "application/x-www-form-urlencoded"
+        } else {
+            "application/json"
+        };
+        headers.push(("Content-Type".to_string(), ct.to_string()));
+        auto_content_type = Some(ct.to_string());
+    }
     let spec = HttpRequestSpec {
         method: method.clone(),
         url: url.clone(),
@@ -806,6 +827,7 @@ pub async fn http_request(
         &format!("{method} {url} → HTTP {}", receipt.status_code),
         json!({"trafficId": traffic_id, "statusCode": receipt.status_code}),
     );
+    let diagnosis = crate::agent_tools::diagnose_http_response(&method, receipt.status_code, &receipt.body);
     json_ok(RuoYi::ok_data(json!({
         "trafficId": traffic_id,
         "method": receipt.method,
@@ -819,7 +841,9 @@ pub async fn http_request(
         "elapsedMs": receipt.elapsed_ms,
         "session": session,
         "layer": outcome.layer,
-        "action": outcome.action
+        "action": outcome.action,
+        "autoContentType": auto_content_type,
+        "diagnosis": if diagnosis.is_empty() { Value::Null } else { json!(diagnosis) }
     })))
 }
 

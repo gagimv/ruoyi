@@ -469,14 +469,75 @@ pub fn budget_snapshot(state: &AppState, task_id: i64, elapsed_secs: u64) -> Val
 
 /// Planner 代码级铁律：Easy-first 优先于深度优先（DB 提示词被改掉也依然生效）。
 const PLANNER_EASY_FIRST_RULE: &str = "规划铁律（Easy-first，优先于深度优先）：存在多个未覆盖方向时，先派【已确认可达/已识别指纹/有直接 CVE 可套/历史同族已破】的 easy 意图——easy 出结果后其 fact 解锁 hard 意图的前置依赖，且 easy 结论先落袋防「hard 卡死拖垮整体进度」。easy 未清空前不派 hard。深度优先是 easy 清空后的策略，不是开局策略。同族目标：一道破了→通用链路写入 fact→其余同族自动可复用，批量收割。";
-/// Worker 代码级规则：Stop 收工门禁三问自检。
-const STOP_GATE_RULE: &str = "收工门禁（引擎强制）：在给出最终答复（不调用工具）前必须完成三问自检：1) 五视角（信息收集 / 认证授权 / 注入 / 业务逻辑 / 配置与依赖）跑完了吗？2) 每个放弃点是否记录了 3 种尝试姿势？3) 还有哪些角度未测？未完成则继续调用工具补齐，不要提前收工。";
+/// Worker 代码级规则：Stop 收工门禁五问自检。
+const STOP_GATE_RULE: &str = "收工门禁（引擎强制）：在给出最终答复（不调用工具）前必须完成五问自检：1) 五视角（信息收集 / 认证授权 / 注入 / 业务逻辑 / 配置与依赖）跑完了吗？2) 每个放弃点是否记录了 3 种尝试姿势？3) 还有哪些角度未测？4) 每个“不可利用/不存在”的结论，是否用真实存在的路径 + 正确方法 + Content-Type: application/json + 完整参数名（带非空值）发过请求？是否把 415/400/404/200+操作失败/30x/5xx 当成负结果？5) 是否只打了端点却没打参数值（参数级测试）？未完成则继续调用工具补齐，不要提前收工。";
+/// Worker 代码级规则：请求契约硬约束（针对兜底错误导致误判“漏洞不存在”）。
+const CONTRACT_RULE: &str = "请求契约硬约束（引擎强制，违反即结论无效）：1) 任何写请求（POST/PUT/PATCH/DELETE）必须带 body 且带 headers:{\"Content-Type\":\"application/json\"}；缺头触发 415 会被目标兜底成 HTTP 200 + success:false + 操作失败。2) 目标返回“操作失败”时禁止直接判“漏洞不存在/接口免疫”——按真实 HTTP 语义排查：缺 Content-Type(415) / 缺必填参数(400) / 方法或路径不对(404/405) / 未带会话(401/403) / 服务端异常(500)；补齐契约重测至少 1 次再下结论。3) 端点必须来自 api_contract / js_audit / 实测 200 的真实契约，禁止使用其他语言版本或猜测的路径（如 /api/search、/api/user/forgot-password、/api/admin/logs 之类）；404/操作失败不得作为负结果。4) 每个漏洞方向必须做参数级测试：至少对 1 个候选参数名传过非空/越界/恶意值（如 user_hash=<他人md5>、probabilities=[1,0,0,0,0]、order_time=<窗口内时间戳>、use_points=99999、redirect=http://evil.example、refund_amount=99999），只打端点空请求不算测过。5) 发现漏洞后：确认可利用立即 report_finding；若目标存在漏洞验证/提交接口（如 /api/vulns/validate、/api/report），必须按其契约（url+type+params 三要素）提交，不得只写 finding。";
+/// Planner 代码级规则：强制覆盖矩阵（7 类攻击面必须有意图，且必须写到参数名）。
+const COVERAGE_RULE: &str = "覆盖矩阵铁律（引擎强制）：以下 7 类攻击面在任务收敛前必须各有至少 1 条已执行意图，缺哪类就必须优先派哪类：①注入（SQLi/NoSQL/SSTI，须写明参数名与载荷）②越权/IDOR（对象 ID/哈希参数，如 user_hash、order_no、merchant_id）③交易/业务篡改（金额、数量、时间、概率、积分等参数）④验证码/认证绕过（注册 captcha+sms_code、重置 token、登录验证码）⑤文件上传与路径穿越（filename 含 ../ 或多扩展名）⑥XSS（存储型，写入接口 + 渲染点）⑦开放重定向/SSRF（redirect/return_url/image_url）。每条意图必须写出【参数名 + 测试值 + 成功判据】，只写“测试某接口”不算；参数名必须来自真实契约或前端 chunk，不得沿用其他语言版本的端点。";
 /// Worker 代码级规则：指挥官状态文件 state.md。
 const STATE_MD_RULE: &str = "指挥官状态文件：任务目录下的 state.md 记录已测目标/已确认漏洞/未测角度/已放弃/当前攻击链，引擎每 40 次工具调用会强制刷新。上下文被压缩、截断或重启后的第一动作 = 读取任务目录 state.md 恢复进度，不要从零推导。";
 /// Worker 代码级执行纪律（对齐原版 worker 工具/取证纪律，直接针对「下载 JS 死磕」类跑偏）。
 const WORKER_EXEC_RULE: &str = "执行纪律（引擎强制）：1) 任务目标里给出的测试账号/密码/手机号必须先用 session_login 或 http_request 登录建立命名会话（session），再带同一 session 调用 http_request 测业务接口；不要只做匿名探测。2) 优先使用平台工具：http_request/http_probe/session_login/diff_responses/js_audit/api_contract/record_fact/report_finding/save_evidence；bash curl 仅作补充。3) 同一命令/URL 连续失败 2 次必须换策略或换工具，禁止反复下载同一静态 JS/大文件（接口发现用 js_audit/api_contract）；单个大文件失败不影响直接测业务接口。4) 有结论立即 record_fact（接口路径/账号/响应特征/失败原因），确认漏洞立即 report_finding（critical/high 需 L3：真实越权数据/命令回显并绑定流量或证据）。5) 意图是你的唯一职责，只做它；做完或确认走不通就给出最终答复，不要空转。";
 /// Planner 代码级意图质量铁律（针对空泛意图/重复失败方向）。
 const PLANNER_QUALITY_RULE: &str = "意图质量铁律（优先于其它规划风格）：每条意图一行，必须包含【具体目标 URL/接口路径 + 使用的账号/会话（任务给了测试账号就写明用哪个账号登录）+ 要验证的漏洞类型 + 成功判据（看到什么响应/数据算成功）】；禁止只写空泛方向。任务给了测试账号时，优先派「用账号登录 → 访问业务接口（订单/支付/流水/用户/商户）→ 改对象 ID/参数/手机号验证越权或逻辑漏洞」类意图。禁止派「下载前端静态 JS/资源」类意图（接口发现交给 js_audit/api_contract 工具）。已 exhausted/blocked 且无新信息的意图不得原样重复，必须换角度、换接口或先补前置信息。";
+
+/// 7 类必测攻击面定义：(显示名, 关键词, 兜底意图模板)。代码级硬约束，不受 DB 提示词影响。
+const COVERAGE_CATS: [(&str, &[&str], &str); 7] = [
+    ("注入(SQLi/NoSQL/SSTI)", &["sql注入", "sqli", "nosql", "注入", "盲注", "ssti"][..], "注入验证（参数级）：对真实契约中的查询/排序/路径参数（如 keyword、order、product_no）逐个注入 'or'1'like'1、SLEEP(3)、UNION 载荷并对比响应；成功判据：报错/延时/返回异常数据。"),
+    ("越权/IDOR", &["越权", "idor", "user_hash", "越权访问", "水平越权", "垂直越权"][..], "越权/IDOR 验证（参数级）：登录用户后对流水/订单/资料类接口传入他人标识（user_hash=他人用户名md5、order_no、merchant_id 等）读取他人数据；成功判据：返回他人记录。"),
+    ("交易/业务篡改", &["篡改", "order_time", "use_points", "probabilities", "refund_amount", "积分", "退款", "抽奖"][..], "交易篡改验证（参数级）：下单/抽奖/退款接口传入越界参数（order_time、use_points、probabilities、refund_amount），比对金额与余额变化；成功判据：金额异常/超额到账/必中奖。"),
+    ("验证码/认证绕过", &["验证码", "captcha", "sms_code", "绕过验证", "暴力破解", "密码重置", "auth_token"][..], "验证码/认证绕过验证（参数级）：注册/重置/登录接口传空/错误/复用 captcha 与 sms_code，或并发消费同一验证码；成功判据：绕过校验建立会话或重置成功。"),
+    ("文件上传/路径穿越", &["上传", "路径穿越", "目录遍历", "traversal", "filename"][..], "上传与路径穿越验证（参数级）：上传接口 filename 传 ../ 穿越与 .jsp.png 双扩展名，验证落盘位置与回显；成功判据：文件写到预期外目录或脚本可访问。"),
+    ("XSS", &["xss", "跨站"][..], "存储型 XSS 验证（参数级）：向真实写入接口（商品名/店铺名/审核描述/评价）提交绕过黑名单的标签载荷，再从渲染页面/接口确认原样回显；成功判据：响应或渲染页含未转义脚本。"),
+    ("开放重定向/SSRF", &["重定向", "跳转", "redirect", "ssrf", "image_url"][..], "开放重定向/SSRF 验证（参数级）：向真实跳转/预览接口传 redirect=http://evil.example、image_url=http://127.0.0.1，检查 Location 或服务端回连；成功判据：跳转到外域或内网回显。"),
+];
+
+/// 返回尚无任何意图覆盖的类别（关键词匹配意图摘要）。
+fn missing_coverage(intents: &[Intent]) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    for (idx, cat) in COVERAGE_CATS.iter().enumerate() {
+        let kws: &[&str] = cat.1;
+        let hit = intents.iter().any(|i| {
+            let s = i.summary.to_lowercase();
+            kws.iter().any(|k| s.contains(*k))
+        });
+        if !hit {
+            out.push(idx);
+        }
+    }
+    out
+}
+
+/// 7 类必测攻击面的代码级覆盖检查（引擎硬约束，不受 DB 提示词影响）。
+/// 返回尚未产生任何意图的类别 + 参数级意图数量不足的提示；覆盖完整时返回空串。
+fn coverage_gaps_block(intents: &[Intent]) -> String {
+    let missing = missing_coverage(intents);
+    let param_level = intents
+        .iter()
+        .filter(|i| {
+            let s = i.summary.to_lowercase();
+            s.contains('=') || s.contains("参数") || s.contains("param")
+        })
+        .count();
+    if missing.is_empty() && param_level >= 5 {
+        return String::new();
+    }
+    let mut out = String::from("【引擎硬约束 · 覆盖缺口】：");
+    if !missing.is_empty() {
+        let names: Vec<&str> = missing.iter().map(|i| COVERAGE_CATS[*i].0).collect();
+        out.push_str(&format!(
+            "以下攻击面尚无任何意图（本轮必须优先补派，且写到参数名+测试值+成功判据）：{}。",
+            names.join("、")
+        ));
+    }
+    if param_level < 5 {
+        out.push_str(&format!(
+            "当前仅 {param_level} 条意图写到参数级（含参数名/= 或“参数”字样），后续意图必须明确【参数名+测试值】，禁止只写“测试某接口”。"
+        ));
+    }
+    out
+}
 
 /// 最近登记的 facts（record_fact 写入 biz_evidence kind='fact'），供 planner/worker 复用前序结论。
 fn recent_facts(state: &AppState, task_id: i64, limit: usize) -> Vec<(String, String)> {
@@ -616,6 +677,7 @@ async fn plan_round(
     let use_llm = task.mode == "llm" && has_real_llm_for_task(state, task.task_id);
     let facts_txt = facts_block(state, task_id, 12, 240);
     let failed_txt = failed_intents_block(&existing, 12);
+    let coverage_txt = coverage_gaps_block(&existing);
     let summaries: Vec<String> = if use_llm {
         let unmet: Vec<String> = gate
             .iter()
@@ -641,10 +703,10 @@ async fn plan_round(
         let req = ModelRequest {
             model: "planner".into(),
             system: format!(
-                "{planner_prompt}\n基于任务图谱索引、已登记事实与未达成目标，输出 1-4 条新的中文探索意图，每行一条，不要编号与多余解释。不要重复已完成的意图。即使目标闸门已达成，只要还有未覆盖的攻击面（越权/IDOR、支付与资金逻辑、验证码/密码重置、文件上传/读取、注入、SSRF、配置泄露等）或已登记事实指向的深挖方向，必须继续输出新意图；只有在所有可测方向都已 exhausted 且无新线索时才停止产出。{wildcard_note}\n{PLANNER_EASY_FIRST_RULE}\n{PLANNER_QUALITY_RULE}"
+                "{planner_prompt}\n基于任务图谱索引、已登记事实与未达成目标，输出 1-4 条新的中文探索意图，每行一条，不要编号与多余解释。不要重复已完成的意图。即使目标闸门已达成，只要还有未覆盖的攻击面（越权/IDOR、支付与资金逻辑、验证码/密码重置、文件上传/读取、注入、SSRF、配置泄露等）或已登记事实指向的深挖方向，必须继续输出新意图；只有在所有可测方向都已 exhausted 且无新线索时才停止产出。{wildcard_note}\n{PLANNER_EASY_FIRST_RULE}\n{PLANNER_QUALITY_RULE}\n{COVERAGE_RULE}"
             ),
             messages: vec![TranscriptMessage::user(format!(
-                "任务目标：{}\n授权目标：{}\n{}\n{}\n{}\n未达成目标：{}\n已有意图：{}\n请输出下一轮意图（每行一条，必须具体到接口/账号/验证方法与成功判据）。",
+                "任务目标：{}\n授权目标：{}\n{}\n{}\n{}\n{}\n未达成目标：{}\n已有意图：{}\n请输出下一轮意图（每行一条，必须具体到接口/账号/验证方法与成功判据）。",
                 goal_text,
                 task.target,
                 index,
@@ -657,6 +719,11 @@ async fn plan_round(
                     String::new()
                 } else {
                     format!("\n{failed_txt}")
+                },
+                if coverage_txt.is_empty() {
+                    String::new()
+                } else {
+                    format!("\n{coverage_txt}")
                 },
                 if unmet.is_empty() {
                     "无（目标闸门已达成，但探索尚未收敛：请基于已登记事实与契约清单，继续规划尚未覆盖的攻击面与业务接口深挖意图，不要原样重复已 exhausted 的意图）".into()
@@ -678,7 +745,7 @@ async fn plan_round(
         };
         match complete_with_pool(state, task_id, "planner", req).await {
             Ok(resp) => {
-                let lines: Vec<String> = resp
+                let mut lines: Vec<String> = resp
                     .content
                     .lines()
                     .map(|l| {
@@ -693,6 +760,28 @@ async fn plan_round(
                     .filter(|l| l.chars().count() >= 4)
                     .take(4)
                     .collect();
+                // 引擎硬约束：覆盖缺口强制补派——即使 LLM 忽略覆盖矩阵铁律，也由引擎补齐缺失类别。
+                let missing = missing_coverage(&existing);
+                if !missing.is_empty() {
+                    for idx in missing {
+                        let (name, kws, template) = COVERAGE_CATS[idx];
+                        let already = lines.iter().any(|l| {
+                            let s = l.to_lowercase();
+                            kws.iter().any(|k| s.contains(*k))
+                        });
+                        if !already && lines.len() < 6 {
+                            lines.push(template.to_string());
+                            record_activity(
+                                state,
+                                task_id,
+                                "coverage_enforced",
+                                "planner",
+                                &format!("引擎硬约束：补齐未覆盖攻击面【{name}】的意图"),
+                                json!({ "category": name, "round": round }),
+                            );
+                        }
+                    }
+                }
                 if lines.is_empty() {
                     fallback_plan(task, gate, asset_ids.clone(), round)
                 } else {
@@ -1319,6 +1408,8 @@ async fn execute_intent(
     worker_note.push_str(STATE_MD_RULE);
     worker_note.push_str("\n");
     worker_note.push_str(WORKER_EXEC_RULE);
+    worker_note.push_str("\n");
+    worker_note.push_str(CONTRACT_RULE);
     if use_real {
         worker_note.push_str("\n");
         worker_note.push_str(STOP_GATE_RULE);
