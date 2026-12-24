@@ -1866,7 +1866,9 @@ pub async fn logs_stream(
                     }
                     let payload = format!(
                         "event: log\ndata: {}\n\n",
-                        serde_json::to_string(&logs).unwrap_or_else(|_| "[]".into())
+                        crate::redact::sanitize_text(
+                            &serde_json::to_string(&logs).unwrap_or_else(|_| "[]".into())
+                        )
                     );
                     return Some((
                         Ok::<Bytes, std::io::Error>(Bytes::from(payload)),
@@ -1919,7 +1921,9 @@ pub async fn task_activity_stream(
                     }
                     let payload = format!(
                         "event: activity\ndata: {}\n\n",
-                        serde_json::to_string(&rows).unwrap_or_else(|_| "[]".into())
+                        crate::redact::sanitize_text(
+                            &serde_json::to_string(&rows).unwrap_or_else(|_| "[]".into())
+                        )
                     );
                     return Some((
                         Ok::<Bytes, std::io::Error>(Bytes::from(payload)),

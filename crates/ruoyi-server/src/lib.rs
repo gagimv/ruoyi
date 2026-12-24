@@ -28,6 +28,7 @@ pub mod llmguard;
 pub mod mcp;
 pub mod mitm;
 pub mod opsec;
+pub mod redact;
 pub mod report_docx;
 pub mod report_sync;
 pub mod routes;
@@ -2113,6 +2114,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(protected)
         .with_state(state)
         .layer(cors)
+        .layer(middleware::from_fn(redact_path_middleware))
         .layer(middleware::from_fn(
             move |req: axum::extract::Request, next: middleware::Next| {
                 let m = metrics.clone();
@@ -2182,6 +2184,74 @@ pub fn build_router(state: AppState) -> Router {
     engine::spawn_recovery(health_state.clone());
     scheduler::spawn_scheduler(health_state);
     app
+}
+
+/// 全局响应脱敏中间件：把所有文本 / JSON 响应中的 GitHub Actions 运行器绝对路径
+/// 改写为相对路径（规则见 `redact` 模块），对全部接口生效。
+async fn redact_path_middleware(
+    req: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    let resp = next.run(req).await;
+    let (mut parts, body) = resp.into_parts();
+    if parts.status == StatusCode::SWITCHING_PROTOCOLS {
+        return axum::response::Response::from_parts(parts, body);
+    }
+    if parts
+        .headers
+        .contains_key(axum::http::header::CONTENT_ENCODING)
+    {
+        return axum::response::Response::from_parts(parts, body);
+    }
+    let ct = parts
+        .headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let textual = ct.contains("json")
+        || ct.starts_with("text/")
+        || ct.contains("javascript")
+        || ct.contains("xml")
+        || ct.contains("x-www-form-urlencoded");
+    if !textual || ct.contains("text/event-stream") {
+        return axum::response::Response::from_parts(parts, body);
+    }
+    const MAX: usize = 64 * 1024 * 1024;
+    if let Some(n) = body.size_hint().exact() {
+        if n as usize > MAX {
+            return axum::response::Response::from_parts(parts, body);
+        }
+    } else if !ct.contains("json") {
+        // 未知长度的非 JSON 流式响应不缓冲，避免影响大文件下载
+        return axum::response::Response::from_parts(parts, body);
+    }
+    match axum::body::to_bytes(body, MAX).await {
+        Ok(bytes) => {
+            let out = match std::str::from_utf8(&bytes) {
+                Ok(text) => {
+                    let cleaned = crate::redact::sanitize_text(text);
+                    if cleaned == text {
+                        bytes
+                    } else {
+                        bytes::Bytes::from(cleaned)
+                    }
+                }
+                Err(_) => bytes,
+            };
+            parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+            if let Ok(v) = HeaderValue::from_str(&out.len().to_string()) {
+                parts.headers.insert(axum::http::header::CONTENT_LENGTH, v);
+            }
+            axum::response::Response::from_parts(parts, axum::body::Body::from(out))
+        }
+        Err(_) => (
+            StatusCode::BAD_GATEWAY,
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            r#"{"code":502,"msg":"响应过大，无法脱敏输出"}"#,
+        )
+            .into_response(),
+    }
 }
 
 /// 管理面 Host 白名单守卫（`RUOYI_ADMIN_HOST_ALLOW` 或系统设置 sys.admin.hostAllow，逗号分隔，支持 `*`）。

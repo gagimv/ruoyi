@@ -50,14 +50,14 @@ fn mask_ip_port_text(s: &str) -> String {
     re_cred.replace_all(&out, "://***@").to_string()
 }
 
-/// 递归脱敏系统监控响应：已知 IP/端口字段直接打码，其余字符串按模式扫描。
-/// `plain=true`（明文备份模式）时原样返回，不做任何脱敏。
-fn sanitize_monitor_value(v: &mut Value, key: &str, plain: bool) {
-    if plain {
-        return;
-    }
+/// 递归脱敏系统监控响应：IP/端口一律 `*`，运行器绝对路径改写为相对路径。
+/// 系统监控 4 个功能（操作日志/登录日志/在线用户/服务器监控）强制脱敏，
+/// 不受 `biz.backup.plaintext` 明文备份开关影响。
+fn sanitize_monitor_value(v: &mut Value, key: &str) {
     match v {
         Value::String(s) => {
+            // 先去掉 GitHub Actions 运行器绝对路径前缀（仓库内相对路径保留）
+            let cleaned = crate::redact::sanitize_text(s);
             if matches!(
                 key,
                 "ipaddr"
@@ -69,15 +69,27 @@ fn sanitize_monitor_value(v: &mut Value, key: &str, plain: bool) {
                     | "remoteAddr"
                     | "remote_addr"
             ) {
-                *s = mask_digits(s);
-            } else if matches!(key, "home" | "userDir" | "dirName" | "computerName") {
+                *s = mask_digits(&cleaned);
+            } else if matches!(key, "home" | "userDir" | "dirName") {
+                // 路径字段：运行器路径→相对路径；其余绝对路径打码
+                let is_abs = cleaned.starts_with('/')
+                    || cleaned.contains('\\')
+                    || cleaned.as_bytes().get(1) == Some(&b':');
+                *s = if is_abs || cleaned.is_empty() {
+                    "*".into()
+                } else {
+                    cleaned
+                };
+            } else if matches!(key, "computerName") {
                 *s = "*".into();
             } else if key.is_empty()
-                && (s.starts_with('/') || s.contains('\\') || s.as_bytes().get(1) == Some(&b':'))
+                && (cleaned.starts_with('/')
+                    || cleaned.contains('\\')
+                    || cleaned.as_bytes().get(1) == Some(&b':'))
             {
                 *s = "*".into();
             } else {
-                *s = mask_ip_port_text(s);
+                *s = mask_ip_port_text(&cleaned);
             }
         }
         Value::Number(n) => {
@@ -88,25 +100,54 @@ fn sanitize_monitor_value(v: &mut Value, key: &str, plain: bool) {
         }
         Value::Array(items) => {
             for it in items.iter_mut() {
-                sanitize_monitor_value(it, "", false);
+                sanitize_monitor_value(it, "");
             }
         }
         Value::Object(map) => {
             for (k, val) in map.iter_mut() {
-                sanitize_monitor_value(val, k, false);
+                sanitize_monitor_value(val, k);
             }
         }
         _ => {}
     }
 }
 
-fn sanitize_rows(rows: &mut [Value], plain: bool) {
-    if plain {
-        return;
-    }
+fn sanitize_rows(rows: &mut [Value]) {
     for r in rows.iter_mut() {
-        sanitize_monitor_value(r, "", false);
+        sanitize_monitor_value(r, "");
     }
+}
+
+/// 服务器监控命令行参数：敏感参数值整段替换为 `***`（DSN/口令/令牌）。
+fn sanitize_server_args(args: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut redact_next = false;
+    for a in args {
+        if redact_next {
+            out.push("***".into());
+            redact_next = false;
+            continue;
+        }
+        let lower = a.to_ascii_lowercase();
+        let flags = [
+            "--pg-dsn",
+            "--db-url",
+            "--dsn",
+            "--password",
+            "--token",
+            "--api-key",
+            "--secret",
+        ];
+        if flags.iter().any(|f| lower == *f) {
+            out.push(a);
+            redact_next = true;
+        } else if let Some(f) = flags.iter().find(|f| lower.starts_with(&format!("{f}="))) {
+            out.push(format!("{f}=***"));
+        } else {
+            out.push(a);
+        }
+    }
+    out
 }
 
 // ==================== 操作日志中间件 ====================
@@ -209,7 +250,7 @@ pub async fn operlog_list(
     require(&user, "monitor:operlog:list")?;
     let page = PageQuery::from_map(&q);
     let (mut rows, total) = state.db.list_oper_logs(&page).map_err(db_err)?;
-    sanitize_rows(&mut rows, crate::routes::backup::plain_enabled(&state));
+    sanitize_rows(&mut rows);
     json_ok(RuoYi::table(Value::Array(rows), total))
 }
 
@@ -243,7 +284,6 @@ pub async fn operlog_export(
     require(&user, "monitor:operlog:export")?;
     let page = all_page(PageQuery::from_map(&q));
     let (rows, _) = state.db.list_oper_logs(&page).map_err(db_err)?;
-    let plain = crate::routes::backup::plain_enabled(&state);
     let data: Vec<Vec<String>> = rows
         .iter()
         .map(|r| {
@@ -254,16 +294,8 @@ pub async fn operlog_export(
                 r["title"].as_str().unwrap_or("").into(),
                 r["requestMethod"].as_str().unwrap_or("").into(),
                 r["operName"].as_str().unwrap_or("").into(),
-                if plain {
-                    url.to_string()
-                } else {
-                    mask_ip_port_text(url)
-                },
-                if plain {
-                    ip.to_string()
-                } else {
-                    mask_digits(ip)
-                },
+                mask_ip_port_text(&crate::redact::sanitize_text(url)),
+                mask_digits(&crate::redact::sanitize_text(ip)),
                 r["status"].to_string(),
                 r["operTime"].as_str().unwrap_or("").into(),
             ]
@@ -294,7 +326,7 @@ pub async fn logininfor_list(
     require(&user, "monitor:logininfor:list")?;
     let page = PageQuery::from_map(&q);
     let (mut rows, total) = state.db.list_login_infos(&page).map_err(db_err)?;
-    sanitize_rows(&mut rows, crate::routes::backup::plain_enabled(&state));
+    sanitize_rows(&mut rows);
     json_ok(RuoYi::table(Value::Array(rows), total))
 }
 
@@ -328,7 +360,6 @@ pub async fn logininfor_export(
     require(&user, "monitor:logininfor:export")?;
     let page = all_page(PageQuery::from_map(&q));
     let (rows, _) = state.db.list_login_infos(&page).map_err(db_err)?;
-    let plain = crate::routes::backup::plain_enabled(&state);
     let data: Vec<Vec<String>> = rows
         .iter()
         .map(|r| {
@@ -336,11 +367,7 @@ pub async fn logininfor_export(
             vec![
                 r["infoId"].to_string(),
                 r["userName"].as_str().unwrap_or("").into(),
-                if plain {
-                    ip.to_string()
-                } else {
-                    mask_digits(ip)
-                },
+                mask_digits(&crate::redact::sanitize_text(ip)),
                 r["browser"].as_str().unwrap_or("").into(),
                 r["os"].as_str().unwrap_or("").into(),
                 r["status"].as_str().unwrap_or("").into(),
@@ -396,7 +423,7 @@ pub async fn online_list(
         .map(|s| serde_json::to_value(s).unwrap_or(Value::Null))
         .collect();
     // 先脱敏再按脱敏后的 IP 过滤，避免用 ipaddr 查询参数做逐位探测还原真实 IP
-    sanitize_rows(&mut rows, crate::routes::backup::plain_enabled(&state));
+    sanitize_rows(&mut rows);
     if !filter_ip.is_empty() {
         rows.retain(|r| {
             r["ipaddr"]
@@ -587,7 +614,7 @@ pub async fn server_info(
             "startTime": state.started_time,
             "runTime": format!("{} 天 {} 小时 {} 分钟", uptime_s / 86400, (uptime_s % 86400) / 3600, (uptime_s % 3600) / 60),
             "runtime": "rustc/tokio/axum",
-            "inputArgs": std::env::args().collect::<Vec<_>>(),
+            "inputArgs": sanitize_server_args(std::env::args().collect::<Vec<_>>()),
             "configCount": configs.1
         },
         "sys": {
@@ -607,7 +634,7 @@ pub async fn server_info(
             "usage": 0.0
         }]
     });
-    sanitize_monitor_value(&mut info, "", crate::routes::backup::plain_enabled(&state));
+    sanitize_monitor_value(&mut info, "");
     json_ok(RuoYi::ok_extra(info))
 }
 
@@ -652,7 +679,7 @@ pub async fn cache_info(
             "used_memory_human": format!("{} keys", sessions + configs + dicts + captchas)
         }
     });
-    sanitize_monitor_value(&mut info, "", crate::routes::backup::plain_enabled(&state));
+    sanitize_monitor_value(&mut info, "");
     json_ok(RuoYi::ok_extra(info))
 }
 

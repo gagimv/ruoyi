@@ -218,8 +218,15 @@ async fn run_command(
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    match tokio::time::timeout(Duration::from_secs(timeout_s), cmd.output()).await {
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("无法执行 {program}: {e}"))?;
+    let pid = child.id();
+    match tokio::time::timeout(Duration::from_secs(timeout_s), child.wait_with_output()).await {
         Ok(Ok(out)) => {
             let text = format!(
                 "{}{}",
@@ -237,8 +244,48 @@ async fn run_command(
             }
         }
         Ok(Err(e)) => Err(format!("无法执行 {program}: {e}")),
-        Err(_) => Err(format!("命令超时（{timeout_s}s）：{program}")),
+        Err(_) => {
+            // 超时必须杀掉整个进程组：否则 sudo/apt-get 子进程会继续存活并持有 dpkg 锁，
+            // 导致后续所有 apt 安装都报 "Could not get lock /var/lib/dpkg/lock-frontend"。
+            #[cfg(unix)]
+            if let Some(pid) = pid {
+                unsafe {
+                    libc::kill(-(pid as i32), libc::SIGKILL);
+                }
+            }
+            Err(format!("命令超时（{timeout_s}s，已终止进程组）：{program}"))
+        }
     }
+}
+
+/// 执行 apt-get，并在遇到 dpkg 锁占用时等待重试。
+async fn apt_cmd(
+    envs: &[(String, String)],
+    args: &[&str],
+    timeout_s: u64,
+    label: &str,
+) -> Result<String, String> {
+    let argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    let mut last = String::new();
+    for attempt in 1..=5u32 {
+        match run_command("apt-get", &argv, envs, timeout_s, true).await {
+            Ok(out) => return Ok(out),
+            Err(e) => {
+                let locked = e.contains("Could not get lock")
+                    || e.contains("Unable to acquire the dpkg frontend lock")
+                    || e.contains("dpkg frontend lock");
+                if locked && attempt < 5 {
+                    println!("[warn] apt-get {label} 等待 dpkg 锁释放（第 {attempt} 次重试）...");
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
+                    tokio::time::sleep(Duration::from_secs(8)).await;
+                    last = e;
+                    continue;
+                }
+                return Err(e);
+            }
+        }
+    }
+    Err(last)
 }
 
 async fn apt_install(
@@ -253,19 +300,37 @@ async fn apt_install(
     let has_dnf = hostenv::which_bin("dnf").is_some();
     if has_apt {
         if !APT_UPDATED.load(Ordering::SeqCst) {
-            let _ = run_command(
-                "apt-get",
-                &["update".to_string(), "-qq".to_string()],
+            let upd = apt_cmd(
                 envs,
+                &[
+                    "-o",
+                    "DPkg::Lock::Timeout=300",
+                    "-o",
+                    "Acquire::Retries=3",
+                    "update",
+                    "-qq",
+                ],
                 300,
-                true,
+                "update",
             )
             .await;
-            APT_UPDATED.store(true, Ordering::SeqCst);
+            match upd {
+                Ok(_) => APT_UPDATED.store(true, Ordering::SeqCst),
+                Err(e) => println!("[warn] apt-get update 失败（继续尝试安装）：{e}"),
+            }
         }
-        let mut args = vec!["install".to_string(), "-y".to_string()];
+        let mut args = vec![
+            "-o".to_string(),
+            "DPkg::Lock::Timeout=300".to_string(),
+            "-o".to_string(),
+            "Acquire::Retries=3".to_string(),
+            "install".to_string(),
+            "-y".to_string(),
+            "--no-install-recommends".to_string(),
+        ];
         args.extend(packages.iter().cloned());
-        run_command("apt-get", &args, envs, timeout_s, true)
+        let argv: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        apt_cmd(envs, &argv, timeout_s, "install")
             .await
             .map(|_| format!("apt 已安装：{}", packages.join(" ")))
     } else if has_dnf {
@@ -966,6 +1031,7 @@ pub async fn install_all(force: bool) -> usize {
             "git",
             "curl",
             "ca-certificates",
+            "golang-go",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -984,22 +1050,53 @@ pub async fn install_all(force: bool) -> usize {
         .filter(|t| effective_kind(t) == "apt")
         .collect();
     if !apt_tools.is_empty() {
-        let mut pkgs: Vec<String> = Vec::new();
+        // 拆成小批次：单个大包（libreoffice 等）单独成批并放宽超时，
+        // 避免整批超时/单包失败导致所有 apt 工具一起失败。
+        let mut rest: Vec<&'static ToolDef> = Vec::new();
+        let mut big: Vec<&'static ToolDef> = Vec::new();
         for t in &apt_tools {
-            push_unique_pkg(&mut pkgs, &apt_packages_of(t, recipe_for(t.name)));
+            let pkgs = apt_packages_of(t, recipe_for(t.name));
+            if pkgs.iter().any(|p| p.starts_with("libreoffice")) {
+                big.push(*t);
+            } else {
+                rest.push(*t);
+            }
         }
-        println!(
-            "[hostenv] apt 批量安装 {} 个包（{} 项工具）...",
-            pkgs.len(),
-            apt_tools.len()
-        );
-        let _ = std::io::Write::flush(&mut std::io::stdout());
-        if let Err(e) = apt_install(&pkgs, &envs, 1200).await {
-            println!("[warn] apt 批量安装失败，逐项重试：{e}");
-            for t in &apt_tools {
-                let p = apt_packages_of(t, recipe_for(t.name));
-                if let Err(e2) = apt_install(&p, &envs, 600).await {
-                    println!("[fail] {:<22} {e2}", t.name);
+        let mut chunks: Vec<Vec<&'static ToolDef>> = rest.chunks(4).map(|c| c.to_vec()).collect();
+        if !big.is_empty() {
+            chunks.push(big);
+        }
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let mut pkgs: Vec<String> = Vec::new();
+            for t in chunk {
+                push_unique_pkg(&mut pkgs, &apt_packages_of(t, recipe_for(t.name)));
+            }
+            let is_big = chunk.iter().any(|t| {
+                apt_packages_of(t, recipe_for(t.name))
+                    .iter()
+                    .any(|p| p.starts_with("libreoffice"))
+            });
+            let timeout = if is_big { 2400 } else { 600 };
+            println!(
+                "[hostenv] apt 批次 {}/{} 安装 {} 个包（{} 项工具，超时 {}s）...",
+                idx + 1,
+                chunks.len(),
+                pkgs.len(),
+                chunk.len(),
+                timeout
+            );
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            if let Err(e) = apt_install(&pkgs, &envs, timeout).await {
+                println!(
+                    "[warn] apt 批次 {}/{} 失败，逐项重试：{e}",
+                    idx + 1,
+                    chunks.len()
+                );
+                for t in chunk {
+                    let p = apt_packages_of(t, recipe_for(t.name));
+                    if let Err(e2) = apt_install(&p, &envs, timeout).await {
+                        println!("[fail] {:<22} {e2}", t.name);
+                    }
                 }
             }
         }

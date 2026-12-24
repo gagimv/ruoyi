@@ -17,7 +17,9 @@ pub fn db_err(e: StoreError) -> ApiError {
     }
 }
 
-pub fn json_ok(v: Value) -> ApiResp {
+pub fn json_ok(mut v: Value) -> ApiResp {
+    // 统一脱敏：响应中不得出现 GitHub Actions 运行器绝对路径
+    crate::redact::sanitize_value(&mut v);
     Ok(axum::Json(v))
 }
 
@@ -52,7 +54,10 @@ pub fn csv_response(filename: &str, headers: &[&str], rows: &[Vec<String>]) -> R
     out.push_str(&headers.join(","));
     out.push('\n');
     for r in rows {
-        let line: Vec<String> = r.iter().map(|c| csv_escape(c)).collect();
+        let line: Vec<String> = r
+            .iter()
+            .map(|c| csv_escape(&crate::redact::sanitize_text(c)))
+            .collect();
         out.push_str(&line.join(","));
         out.push('\n');
     }
@@ -72,6 +77,7 @@ pub fn csv_response(filename: &str, headers: &[&str], rows: &[Vec<String>]) -> R
 
 /// 文本文件下载响应（中文报告 / 漏洞详情 Markdown）。
 pub fn markdown_response(filename: &str, content: &str) -> Response {
+    let content = crate::redact::sanitize_text(content);
     (
         StatusCode::OK,
         [
@@ -86,7 +92,8 @@ pub fn markdown_response(filename: &str, content: &str) -> Response {
         .into_response()
 }
 
-pub fn json_response(v: Value) -> Response {
+pub fn json_response(mut v: Value) -> Response {
+    crate::redact::sanitize_value(&mut v);
     axum::Json(v).into_response()
 }
 

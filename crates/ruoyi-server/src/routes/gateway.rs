@@ -1103,7 +1103,10 @@ fn local_chat_response(model: &str, a: &LocalAnswer, stream: bool) -> Response {
         ];
         let mut body = String::new();
         for c in chunks {
-            body.push_str(&format!("data: {c}\n\n"));
+            body.push_str(&format!(
+                "data: {}\n\n",
+                crate::redact::sanitize_text(&c.to_string())
+            ));
         }
         body.push_str("data: [DONE]\n\n");
         return sse_response(Body::from(body));
@@ -1126,7 +1129,12 @@ fn local_anthropic_response(model: &str, a: &LocalAnswer, stream: bool) -> Respo
     let id = new_id("msg_local_");
     if stream {
         let mut body = String::new();
-        let ev = |name: &str, data: Value| format!("event: {name}\ndata: {data}\n\n");
+        let ev = |name: &str, data: Value| {
+            format!(
+                "event: {name}\ndata: {}\n\n",
+                crate::redact::sanitize_text(&data.to_string())
+            )
+        };
         body.push_str(&ev(
             "message_start",
             json!({"type": "message_start", "message": {"id": id, "type": "message", "role": "assistant", "model": model, "content": [], "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": a.input, "output_tokens": 0}}}),
@@ -1515,7 +1523,13 @@ fn passthrough_stream(
                     }
                 }
                 c.acc.push_str(&txt);
-                Some((Ok(b), c))
+                let cleaned = crate::redact::sanitize_text(&txt);
+                let out = if cleaned != txt {
+                    Bytes::from(cleaned)
+                } else {
+                    b
+                };
+                Some((Ok(out), c))
             }
             Some(Err(e)) => {
                 c.meta.status = "error".into();
@@ -1903,7 +1917,10 @@ pub async fn v1_messages(
 }
 
 fn anth_event(name: &str, data: Value) -> Bytes {
-    Bytes::from(format!("event: {name}\ndata: {data}\n\n"))
+    Bytes::from(format!(
+        "event: {name}\ndata: {}\n\n",
+        crate::redact::sanitize_text(&data.to_string())
+    ))
 }
 
 /// 把 OpenAI Chat 流式 SSE 增量翻译为 Anthropic Messages SSE 事件流。

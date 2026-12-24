@@ -994,11 +994,20 @@ pub async fn llm_chat_stream(
     let stream = futures_util::stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|msg| {
             let event = if let Some(rest) = msg.strip_prefix("\n[[USAGE]]") {
-                format!("event: usage\ndata: {rest}\n\n")
+                format!(
+                    "event: usage\ndata: {}\n\n",
+                    crate::redact::sanitize_text(rest)
+                )
             } else if let Some(rest) = msg.strip_prefix("\n[[ERROR]]") {
-                format!("event: error\ndata: {}\n\n", json!({ "message": rest }))
+                format!(
+                    "event: error\ndata: {}\n\n",
+                    crate::redact::sanitize_text(&json!({ "message": rest }).to_string())
+                )
             } else {
-                format!("data: {}\n\n", json!({ "delta": msg }))
+                format!(
+                    "data: {}\n\n",
+                    crate::redact::sanitize_text(&json!({ "delta": msg }).to_string())
+                )
             };
             (Ok::<_, std::convert::Infallible>(event), rx)
         })
@@ -1354,6 +1363,7 @@ async fn terminal_session(mut socket: axum::extract::ws::WebSocket, state: AppSt
     tokio::spawn(async move {
         let mut lines = BufReader::new(stdout).lines();
         while let Ok(Some(l)) = lines.next_line().await {
+            let l = crate::redact::sanitize_text(&l);
             if tx1.send(format!("{l}\r\n")).await.is_err() {
                 break;
             }
@@ -1363,6 +1373,7 @@ async fn terminal_session(mut socket: axum::extract::ws::WebSocket, state: AppSt
     tokio::spawn(async move {
         let mut lines = BufReader::new(stderr).lines();
         while let Ok(Some(l)) = lines.next_line().await {
+            let l = crate::redact::sanitize_text(&l);
             if tx2.send(format!("{l}\r\n")).await.is_err() {
                 break;
             }

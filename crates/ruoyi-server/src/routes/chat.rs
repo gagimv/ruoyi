@@ -346,7 +346,10 @@ pub async fn chat_mentions(
 // ==================== 流式对话（SSE）与停止 ====================
 
 fn sse_event(event: &str, data: &Value) -> Bytes {
-    Bytes::from(format!("event: {event}\ndata: {}\n\n", data))
+    Bytes::from(format!(
+        "event: {event}\ndata: {}\n\n",
+        crate::redact::sanitize_text(&data.to_string())
+    ))
 }
 
 fn deterministic_reply(state: &AppState, task: &ruoyi_domain::Task, message: &str) -> String {

@@ -212,6 +212,8 @@ impl LogRing {
         db_id: i64,
     ) -> serde_json::Value {
         let now = ruoyi_core::time::now_string();
+        // 响应/日志中不得出现 GitHub Actions 运行器绝对路径
+        let message = crate::redact::sanitize_text(message);
         // tag 优先取 target（task:1 → task-1），target 为空时尝试消息前缀 [tag]
         let tag = if target.trim().is_empty() {
             message
