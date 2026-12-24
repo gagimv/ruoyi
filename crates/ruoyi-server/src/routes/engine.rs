@@ -69,6 +69,11 @@ pub async fn engine_pause(
         return Err(ApiError::warn("任务引擎未在运行，无法暂停"));
     }
     let _ = state.db.set_task_status(task_id, "paused", None);
+    // 标记为用户暂停：服务重启/接棒时不得自动恢复（对齐原版 paused_by_user 语义）。
+    let _ = state.db.execute(
+        "UPDATE biz_task SET stop_reason = 'paused_by_user' WHERE task_id = ?",
+        &[json!(task_id)],
+    );
     crate::engine::record_activity(
         &state,
         task_id,
@@ -93,6 +98,10 @@ pub async fn engine_resume(
         ));
     }
     let _ = state.db.set_task_status(task_id, "running", None);
+    let _ = state.db.execute(
+        "UPDATE biz_task SET stop_reason = '' WHERE task_id = ?",
+        &[json!(task_id)],
+    );
     crate::engine::record_activity(
         &state,
         task_id,

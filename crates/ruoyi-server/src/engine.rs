@@ -233,7 +233,22 @@ async fn start_engine_inner(
         "UPDATE biz_task SET started_at = ?, finished_at = '', stop_reason = '', lease_owner = ?, heartbeat_at = ? WHERE task_id = ?",
         &[json!(now_string()), json!(state.instance_id), json!(ruoyi_core::time::now_ts()), json!(task_id)],
     );
-    let _ = state.db.set_task_status(task_id, "running", Some(5));
+    // 续跑（running/paused/queued/stopped）保留已完成的规划轮次与进度；
+    // 仅终态任务重新启动或新建任务从第 1 轮开始。
+    if !matches!(
+        task.status.as_str(),
+        "running" | "paused" | "queued" | "stopped"
+    ) {
+        let _ = state.db.execute(
+            "UPDATE biz_task SET engine_rounds = 0 WHERE task_id = ?",
+            &[json!(task_id)],
+        );
+    }
+    let _ = state.db.set_task_status(task_id, "running", None);
+    let _ = state.db.execute(
+        "UPDATE biz_task SET progress = GREATEST(progress, 5) WHERE task_id = ?",
+        &[json!(task_id)],
+    );
     record_activity(
         &state,
         task_id,
@@ -812,7 +827,37 @@ async fn wait_if_paused(state: &AppState, task_id: i64, handle: &EngineHandle) -
     handle.stop.load(Ordering::SeqCst)
 }
 
-/// 启动恢复：上一次进程异常退出遗留的 running 任务标记为 paused；设置 `RUOYI_AUTO_RESUME=true` 时自动续跑。
+/// 解析布尔型系统设置 / 环境变量（1/true/yes/on 为真）。
+fn parse_bool_flag(v: &str) -> bool {
+    matches!(
+        v.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+/// 重启后是否自动恢复中断任务（对齐原版 `auto_resume_on_restart`，默认 true）：
+/// 系统设置 `biz.auto_resume_on_restart` 优先，其次环境变量 `RUOYI_AUTO_RESUME`，都未配置时默认开启。
+pub fn auto_resume_enabled(setting: Option<&str>, env_val: Option<&str>) -> bool {
+    if let Some(v) = setting {
+        if !v.trim().is_empty() {
+            return parse_bool_flag(v);
+        }
+    }
+    if let Some(v) = env_val {
+        if !v.trim().is_empty() {
+            return parse_bool_flag(v);
+        }
+    }
+    true
+}
+
+/// 启动恢复（对齐原版 `restoreTaskRuntimes` + `autoResumeRunningTasks`）：
+/// - 上一次进程退出时仍处于 `running` 的任务、以及旧版本恢复逻辑留下的
+///   `paused + server_restart` 任务、`queued` 任务，在 `auto_resume_on_restart=true`（默认）
+///   时自动续跑（残留 claimed 意图复位为 pending，由引擎按检查点续跑）；
+/// - 用户手动暂停（`stop_reason = paused_by_user`）或已终态的任务保持原样，不自动恢复；
+/// - 仅当设置显式关闭时，才把 running 标记为 paused(server_restart) 等待人工启动；
+/// - 多实例接棒时，其他实例持有且心跳新鲜（<120s）的任务不抢占。
 pub fn spawn_recovery(state: AppState) {
     if tokio::runtime::Handle::try_current().is_err() {
         return;
@@ -821,17 +866,27 @@ pub fn spawn_recovery(state: AppState) {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let rows = state
             .db
-            .query_json("SELECT task_id AS taskId, lease_owner AS leaseOwner, heartbeat_at AS heartbeatAt FROM biz_task WHERE status = 'running'", &[])
+            .query_json(
+                "SELECT task_id AS taskId, status, stop_reason AS stopReason, lease_owner AS leaseOwner, heartbeat_at AS heartbeatAt \
+                 FROM biz_task \
+                 WHERE status = 'running' OR (status = 'paused' AND stop_reason = 'server_restart') OR status = 'queued'",
+                &[],
+            )
             .unwrap_or_default();
-        let auto_resume = std::env::var("RUOYI_AUTO_RESUME")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
+        let setting_val = state
+            .settings
+            .lock()
+            .get("biz.auto_resume_on_restart")
+            .cloned();
+        let env_val = std::env::var("RUOYI_AUTO_RESUME").ok();
+        let auto_resume = auto_resume_enabled(setting_val.as_deref(), env_val.as_deref());
         let now = ruoyi_core::time::now_ts();
         for r in rows {
             let tid = r["taskId"].as_i64().unwrap_or(0);
             if tid <= 0 {
                 continue;
             }
+            let status = r["status"].as_str().unwrap_or("");
             // 多实例接棒：其他实例持有且心跳仍新鲜（<120s）的任务不抢占
             let owner = r["leaseOwner"].as_str().unwrap_or("");
             let hb = r["heartbeatAt"].as_i64().unwrap_or(0);
@@ -846,21 +901,74 @@ pub fn spawn_recovery(state: AppState) {
                 );
                 continue;
             }
-            let _ = state.db.set_task_status(tid, "paused", None);
-            let _ = state.db.execute(
-                "UPDATE biz_task SET stop_reason = 'server_restart' WHERE task_id = ?",
-                &[json!(tid)],
-            );
+            if !auto_resume {
+                // 设置显式关闭自动恢复：running 任务标记 paused 等待人工启动；
+                // 原本 paused(server_restart)/queued 的任务保持现状，不重复处理。
+                if status == "running" {
+                    let _ = state.db.set_task_status(tid, "paused", None);
+                    let _ = state.db.execute(
+                        "UPDATE biz_task SET stop_reason = 'server_restart' WHERE task_id = ?",
+                        &[json!(tid)],
+                    );
+                    record_activity(
+                        &state,
+                        tid,
+                        "engine_recovered",
+                        "engine",
+                        "服务重启：检测到中断任务，已标记为 paused（auto_resume_on_restart=false，等待人工启动）",
+                        json!({ "autoResume": false }),
+                    );
+                }
+                continue;
+            }
+            // 自动恢复：先把上次中断遗留的 claimed 意图复位为 pending（run_engine 也会做，
+            // 这里提前做以便 UI 立即看到可继续状态），再由引擎按检查点续跑未完成意图。
+            let reset = state
+                .db
+                .execute(
+                    "UPDATE biz_intent SET state = 'pending' WHERE task_id = ? AND state = 'claimed'",
+                    &[json!(tid)],
+                )
+                .is_ok();
+            let msg = if status == "queued" {
+                "服务重启：检测到排队任务，已重新入队等待并发槽位"
+            } else if status == "paused" {
+                "服务重启：检测到上次中断任务，已自动恢复运行（继续未完成意图）"
+            } else {
+                "服务重启：检测到中断任务，已自动恢复运行（继续未完成意图）"
+            };
             record_activity(
                 &state,
                 tid,
                 "engine_recovered",
                 "engine",
-                "服务重启：检测到中断任务，已标记为 paused（可原地重启或自动续跑）",
-                json!({ "autoResume": auto_resume }),
+                msg,
+                json!({
+                    "autoResume": true,
+                    "previousStatus": status,
+                    "previousStopReason": r["stopReason"],
+                    "resetClaimed": reset
+                }),
             );
-            if auto_resume {
-                let _ = start_engine(state.clone(), tid, "engine-auto-resume".into(), true).await;
+            if let Err(e) =
+                start_engine(state.clone(), tid, "engine-auto-resume".into(), false).await
+            {
+                let _ = state.db.set_task_status(tid, "paused", None);
+                let _ = state.db.execute(
+                    "UPDATE biz_task SET stop_reason = 'server_restart' WHERE task_id = ?",
+                    &[json!(tid)],
+                );
+                record_activity(
+                    &state,
+                    tid,
+                    "engine_recovered",
+                    "engine",
+                    &format!(
+                        "服务重启自动恢复失败（已保留 paused 等待人工启动）：{}",
+                        e.msg
+                    ),
+                    json!({ "autoResume": true, "error": e.msg }),
+                );
             }
         }
         // 服务重启后（含历史上已 paused 的任务）把遗漏的 findings 补进最新报告。
@@ -1715,7 +1823,11 @@ async fn run_engine(
         &[json!(task_id)],
     );
     *handle.phase.lock() = "planning".into();
-    let _ = state.db.set_task_status(task_id, "running", Some(15));
+    let _ = state.db.set_task_status(task_id, "running", None);
+    let _ = state.db.execute(
+        "UPDATE biz_task SET progress = GREATEST(progress, 15) WHERE task_id = ?",
+        &[json!(task_id)],
+    );
     heartbeat(&state, task_id);
     let _ = ensure_assets(&state, &task);
     ensure_goal_node(&state, task_id, &task.task_name);
@@ -1739,7 +1851,16 @@ async fn run_engine(
         // 历史默认 4 轮会让 17 个意图都失败的探索只跑 4 轮就 goals_unmet 收场。
         .clamp(1, 500);
     let mut budget_warned = false;
-    let mut round: i64 = 0;
+    // 对齐原版持久化轮次（RoundNo）：服务重启/暂停续跑时从上次已完成轮次继续，
+    // 避免任务接棒后「轮次 30/80」被重置回 1/80。
+    let mut round: i64 = state
+        .db
+        .query_i64(
+            "SELECT engine_rounds FROM biz_task WHERE task_id = ?",
+            &[json!(task_id)],
+        )
+        .unwrap_or(0)
+        .clamp(0, max_rounds);
     let mut worker_seq = 0usize;
     let mut stopped = false;
     // 对齐原版 auto_finish：默认最小轮数 5、连续 3 轮无新增事实/漏洞才允许收尾
@@ -2550,7 +2671,7 @@ pub fn engine_status(state: &AppState, task_id: i64) -> Result<Value, ApiError> 
 
 #[cfg(test)]
 mod tests {
-    use super::evaluate_auto_finish;
+    use super::{auto_resume_enabled, evaluate_auto_finish};
 
     #[test]
     fn auto_finish_requires_min_rounds_and_idle_without_active_intents() {
@@ -2567,5 +2688,19 @@ mod tests {
         // 达到最大轮数 → auto_rounds（硬上限）
         let (r2, _) = evaluate_auto_finish(80, 0, 2, true, 5, 3, 80).unwrap();
         assert_eq!(r2, "auto_rounds");
+    }
+
+    #[test]
+    fn auto_resume_defaults_true_and_honors_setting_then_env() {
+        // 对齐原版 auto_resume_on_restart 默认 true：未配置时重启自动续跑
+        assert!(auto_resume_enabled(None, None));
+        assert!(auto_resume_enabled(None, Some("true")));
+        assert!(!auto_resume_enabled(None, Some("0")));
+        // 系统设置优先于环境变量
+        assert!(!auto_resume_enabled(Some("false"), Some("true")));
+        assert!(auto_resume_enabled(Some("1"), Some("false")));
+        // 空设置回落到环境变量，再回落默认 true
+        assert!(!auto_resume_enabled(Some("  "), Some("false")));
+        assert!(auto_resume_enabled(Some(""), Some("")));
     }
 }
