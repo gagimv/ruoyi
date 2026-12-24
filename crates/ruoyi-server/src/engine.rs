@@ -23,13 +23,13 @@ use ruoyi_babeltele::compiler::Tier;
 use ruoyi_core::response::ApiError;
 use ruoyi_core::time::now_string;
 use ruoyi_domain::{
-    evaluate_goal_gate, heuristic_plan, GoalGateResult, HarnessRun, Intent, TokenUsageRecord,
+    GoalGateResult, HarnessRun, Intent, TokenUsageRecord, evaluate_goal_gate, heuristic_plan,
 };
 use ruoyi_harness::{
     HarnessRuntime, ModelProvider, ModelRequest, ModelResponse, RunOptions, ToolExecutor,
     TranscriptMessage,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 

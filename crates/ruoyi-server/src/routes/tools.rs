@@ -1,9 +1,9 @@
 //! 平台工具与治理接口：原生 HTTP 工具 + cookie 会话、流量记录/回放、证据附件、漏洞流量绑定/复测/回归/谱系、
 //! 拦截审批队列（规则 + 启发式安全裁判）、凭据池、操作约束、Program Profile、公司范围、工作区文件、宿主环境体检。
 
-use crate::auth::{require, CurrentUser};
+use crate::auth::{CurrentUser, require};
 use crate::state::AppState;
-use crate::util::{body_i64, body_str, db_err, json_ok, ApiResp};
+use crate::util::{ApiResp, body_i64, body_str, db_err, json_ok};
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
 use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
@@ -18,11 +18,11 @@ use ruoyi_domain::{
     validate_scope_entry,
 };
 use ruoyi_harness::http::{
-    build_login_body, cookie_header, merge_set_cookies, send_http_resilient, HttpReceipt,
-    HttpRequestSpec,
+    HttpReceipt, HttpRequestSpec, build_login_body, cookie_header, merge_set_cookies,
+    send_http_resilient,
 };
 use ruoyi_store::db::parse_ids;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path as FsPath, PathBuf};
 
@@ -300,11 +300,7 @@ pub fn global_proxy(state: &AppState) -> Option<String> {
         stored
     };
     let v = v.trim().to_string();
-    if v.is_empty() {
-        None
-    } else {
-        Some(v)
-    }
+    if v.is_empty() { None } else { Some(v) }
 }
 
 /// 选择代理池出口：未配置代理池返回全局出口代理（空则直连）；配置了但全部停用/熔断则失败关闭（fail-closed）。
@@ -706,11 +702,7 @@ pub async fn http_request(
     let task_id = body_i64(&body, "taskId");
     let method = {
         let m = body_str(&body, "method");
-        if m.is_empty() {
-            "GET".into()
-        } else {
-            m
-        }
+        if m.is_empty() { "GET".into() } else { m }
     };
     let url = body_str(&body, "url");
     if task_id <= 0 || url.is_empty() {
@@ -874,11 +866,7 @@ pub async fn http_login(
     let password = body_str(&body, "password");
     let session = {
         let s = body_str(&body, "sessionName");
-        if s.is_empty() {
-            "default".into()
-        } else {
-            s
-        }
+        if s.is_empty() { "default".into() } else { s }
     };
     if task_id <= 0 || url.is_empty() || username.is_empty() {
         return Err(ApiError::bad_request("taskId、url、username 不能为空"));
@@ -1325,11 +1313,7 @@ pub async fn finding_retest_add(
     };
     let status = {
         let s = body_str(&body, "status");
-        if s.is_empty() {
-            "retested".into()
-        } else {
-            s
-        }
+        if s.is_empty() { "retested".into() } else { s }
     };
     if !matches!(
         status.as_str(),
@@ -2120,11 +2104,7 @@ pub async fn constraint_add(
     }
     let kind = {
         let k = body_str(&body, "kind");
-        if k.is_empty() {
-            "note".into()
-        } else {
-            k
-        }
+        if k.is_empty() { "note".into() } else { k }
     };
     let id = state
         .db
@@ -2136,10 +2116,11 @@ pub async fn constraint_add(
                 ("content", json!(content)),
                 (
                     "enabled",
-                    json!(body
-                        .get("enabled")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(true)),
+                    json!(
+                        body.get("enabled")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(true)
+                    ),
                 ),
                 ("create_time", json!(now_string())),
             ],
@@ -2168,10 +2149,11 @@ pub async fn constraint_edit(
                 ("content", json!(body_str(&body, "content"))),
                 (
                     "enabled",
-                    json!(body
-                        .get("enabled")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(true)),
+                    json!(
+                        body.get("enabled")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(true)
+                    ),
                 ),
             ],
         )
@@ -2278,18 +2260,20 @@ pub async fn program_profile_put(
                     ),
                     (
                         "allow_race",
-                        json!(body
-                            .get("allowRace")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false)),
+                        json!(
+                            body.get("allowRace")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false)
+                        ),
                     ),
                     ("bug_bounty", json!(body_str(&body, "bugBounty"))),
                     (
                         "recheck_redirect",
-                        json!(body
-                            .get("recheckRedirect")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(true)),
+                        json!(
+                            body.get("recheckRedirect")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(true)
+                        ),
                     ),
                     ("remark", json!(body_str(&body, "remark"))),
                     ("update_time", json!(now_string())),
@@ -2320,18 +2304,20 @@ pub async fn program_profile_put(
                     ),
                     (
                         "allow_race",
-                        json!(body
-                            .get("allowRace")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false)),
+                        json!(
+                            body.get("allowRace")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false)
+                        ),
                     ),
                     ("bug_bounty", json!(body_str(&body, "bugBounty"))),
                     (
                         "recheck_redirect",
-                        json!(body
-                            .get("recheckRedirect")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(true)),
+                        json!(
+                            body.get("recheckRedirect")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(true)
+                        ),
                     ),
                     ("remark", json!(body_str(&body, "remark"))),
                     ("update_time", json!(now_string())),
@@ -2448,21 +2434,13 @@ pub async fn company_scope_add(
     require(&user, "business:task:edit")?;
     let scope_type = {
         let t = body_str(&body, "scopeType");
-        if t.is_empty() {
-            "domain".into()
-        } else {
-            t
-        }
+        if t.is_empty() { "domain".into() } else { t }
     };
     let target = validate_scope_entry(&body_str(&body, "target"), &scope_type)
         .map_err(ApiError::bad_request)?;
     let source = {
         let s = body_str(&body, "source");
-        if s.is_empty() {
-            "manual".into()
-        } else {
-            s
-        }
+        if s.is_empty() { "manual".into() } else { s }
     };
     let state_val = if source == "agent" {
         "pending"
@@ -2544,11 +2522,7 @@ pub async fn intercept_evaluate(
     let task_id = body_i64(&body, "taskId");
     let kind = {
         let k = body_str(&body, "kind");
-        if k.is_empty() {
-            "command".into()
-        } else {
-            k
-        }
+        if k.is_empty() { "command".into() } else { k }
     };
     let text = match kind.as_str() {
         "http" => format!(

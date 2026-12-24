@@ -19,15 +19,15 @@ use ruoyi_core::time::{now_millis, now_string};
 use ruoyi_domain::scope::{extract_host, normalize_host};
 use ruoyi_domain::triage::normalize_traffic_role;
 use ruoyi_domain::{
-    check_asset, evaluate_goal_gate, fingerprint, validate_finding, validate_scope_entry,
-    version_in_range, wrap_untrusted, Asset, Evidence, Finding, Intent, ScopeEntry,
+    Asset, Evidence, Finding, Intent, ScopeEntry, check_asset, evaluate_goal_gate, fingerprint,
+    validate_finding, validate_scope_entry, version_in_range, wrap_untrusted,
 };
 use ruoyi_harness::http::{
-    build_login_body, cookie_header, merge_set_cookies, send_http_resilient, HttpReceipt,
-    HttpRequestSpec,
+    HttpReceipt, HttpRequestSpec, build_login_body, cookie_header, merge_set_cookies,
+    send_http_resilient,
 };
 use ruoyi_harness::{BashExecutor, MockBashExecutor, Receipt, ToolExecutor};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -1141,11 +1141,7 @@ impl AgentToolExecutor {
         }
         let port = {
             let p = a_i64(args, "port");
-            if p <= 0 {
-                443
-            } else {
-                p.clamp(1, 65535)
-            }
+            if p <= 0 { 443 } else { p.clamp(1, 65535) }
         };
         let host = target
             .trim()
@@ -1190,11 +1186,7 @@ impl AgentToolExecutor {
         }
         let port = {
             let p = a_i64(args, "port");
-            if p <= 0 {
-                22
-            } else {
-                p.clamp(1, 65535)
-            }
+            if p <= 0 { 22 } else { p.clamp(1, 65535) }
         };
         let password = a_str(args, "password");
         let command = a_str(args, "command");
@@ -2045,11 +2037,7 @@ impl AgentToolExecutor {
         }
         let session = {
             let s = a_str(args, "session");
-            if s.is_empty() {
-                "default".into()
-            } else {
-                s
-            }
+            if s.is_empty() { "default".into() } else { s }
         };
         // 登录尝试序列：先按调用方要求试一次；失败后自动回退「JSON + SHA-256 密码」。
         // 许多前后端分离靶场在浏览器端对密码做 SHA-256 后提交且只接受 JSON，
@@ -2448,11 +2436,7 @@ impl AgentToolExecutor {
         let fp = fingerprint(&asset, &title, &cwe);
         let status = {
             let s = a_str(args, "status");
-            if s.is_empty() {
-                "confirmed".into()
-            } else {
-                s
-            }
+            if s.is_empty() { "confirmed".into() } else { s }
         };
         let summary = a_str(args, "summary");
         let detail = a_str(args, "detail");
@@ -2774,11 +2758,7 @@ impl AgentToolExecutor {
         }
         let timeout_s = {
             let t = a_i64(args, "timeout_s");
-            if t <= 0 {
-                6
-            } else {
-                t.clamp(1, 30) as u64
-            }
+            if t <= 0 { 6 } else { t.clamp(1, 30) as u64 }
         };
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(timeout_s))
@@ -2817,11 +2797,7 @@ impl AgentToolExecutor {
         let url = a_str(args, "url");
         let param = {
             let p = a_str(args, "param");
-            if p.is_empty() {
-                "id".into()
-            } else {
-                p
-            }
+            if p.is_empty() { "id".into() } else { p }
         };
         let u = if url.contains('?') {
             format!("{url}&{param}=")
@@ -2944,11 +2920,7 @@ impl AgentToolExecutor {
         }
         let kind = {
             let k = a_str(args, "kind");
-            if k.is_empty() {
-                "http".into()
-            } else {
-                k
-            }
+            if k.is_empty() { "http".into() } else { k }
         };
         let finding_id = a_i64(args, "finding_id");
         let id = self
@@ -3287,11 +3259,7 @@ impl AgentToolExecutor {
         }
         let timeout_s = {
             let t = a_i64(args, "timeout_s");
-            if t <= 0 {
-                60
-            } else {
-                t.clamp(1, 300) as u64
-            }
+            if t <= 0 { 60 } else { t.clamp(1, 300) as u64 }
         };
         let receipt = self
             .run_bash(
@@ -3312,11 +3280,7 @@ impl AgentToolExecutor {
         let target = a_str(args, "target");
         let scope_type = {
             let t = a_str(args, "scope_type");
-            if t.is_empty() {
-                "domain".into()
-            } else {
-                t
-            }
+            if t.is_empty() { "domain".into() } else { t }
         };
         let normalized =
             validate_scope_entry(&target, &scope_type).map_err(|e| format!("范围校验失败：{e}"))?;
@@ -3347,11 +3311,7 @@ impl AgentToolExecutor {
                         .unwrap_or_default()
                         .iter()
                         .any(|a| a.host.eq_ignore_ascii_case(&normalized));
-                if covered {
-                    "approved"
-                } else {
-                    "pending"
-                }
+                if covered { "approved" } else { "pending" }
             }
             _ => "pending",
         };
