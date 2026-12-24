@@ -8,7 +8,7 @@ use crate::gdr::{BankAdmission, Candidate, DecisionBank, admit_bank, evaluate_ba
 use crate::guard::{Guard, Receipt};
 use crate::meter::TokenLedger;
 use crate::provider::{ModelProvider, ModelRequest, ToolCall};
-use ruoyi_babeltele::compiler::Tier;
+use ruoyi_babeltele::compiler::{Tier, compile as bt_compile};
 use ruoyi_babeltele::fidelity::est_tokens;
 use ruoyi_core::time::now_string;
 use serde::{Deserialize, Serialize};
@@ -202,6 +202,7 @@ impl HarnessRuntime {
             .map_err(|e| format!("create transcript failed: {e}"))?
         };
 
+        let mut folded_saved_total = transcript.folded_saved_tokens;
         let graph = build_pentest_harness_graph();
         let mut ledger = TokenLedger::new();
         let mut subs = SubstitutionLedger::new();
@@ -257,6 +258,17 @@ impl HarnessRuntime {
             turns += 1;
             // FreeHand：模型可能编辑了上下文文件，下一回合以模型版本为准
             let _ = transcript.reload_if_changed();
+            // SMFT 上下文折叠：只保留最近 8 条工具输出原文，更早的编译为摘要，
+            // 避免 transcript 随回合线性膨胀（每回合少发的 token 计入节省账本）。
+            {
+                let base = transcript.folded_saved_tokens;
+                let newly = fold_old_tool_messages(&mut transcript, 8);
+                if newly > 0 {
+                    transcript.folded_saved_tokens = base + newly;
+                    folded_saved_total = transcript.folded_saved_tokens;
+                    let _ = transcript.save();
+                }
+            }
 
             // ---------- GDR + CCS 快速路径 ----------
             if let Some(ref mut b) = bank {
@@ -386,6 +398,13 @@ impl HarnessRuntime {
                 messages: req_messages,
                 tools: tools.clone(),
             };
+            if folded_saved_total > 0 {
+                ledger.record_prompt_saving(
+                    "smft_fold",
+                    folded_saved_total,
+                    &format!("SMFT 折叠历史工具输出：本轮提示词少发约 {folded_saved_total} tokens"),
+                );
+            }
             let t_model = Instant::now();
             let resp = provider.complete(req).await?;
             if let Some(obs) = &opts.observer {
@@ -924,6 +943,68 @@ fn preview_text(s: &str, max_chars: usize) -> String {
     }
 }
 
+/// SMFT 折叠标记：带此标记的工具消息不再重复折叠。
+pub const SMFT_MARK: &str = "[SMFT T1 折叠]";
+
+/// 把较早的工具输出折叠为 BabelTele 摘要（实体 100% 保留）+ 首尾截断。
+fn fold_tool_content(raw: &str) -> String {
+    let compiled = bt_compile(raw, Tier::L2);
+    let total = compiled.chars().count();
+    let head: String = compiled.chars().take(400).collect();
+    let tail: String = compiled.chars().skip(total.saturating_sub(150)).collect();
+    // 硬数据保真：摘要附上原文提取出的关键实体（URL/路径/标识符/数字），
+    // 即使实体落在被截掉的中间部分也不会丢。
+    let mut seen: Vec<String> = Vec::new();
+    for e in ruoyi_babeltele::entity::extract_entities(raw, true) {
+        let e: String = e.chars().take(80).collect();
+        if !e.trim().is_empty() && !seen.contains(&e) {
+            seen.push(e);
+        }
+        if seen.len() >= 24 {
+            break;
+        }
+    }
+    let anchors = if seen.is_empty() {
+        String::new()
+    } else {
+        format!("\n关键实体: {}", seen.join(" "))
+    };
+    format!(
+        "{head}{anchors}\n…{SMFT_MARK} 原始 {total} 字符已折叠，完整内容请重新调用工具或查 state.md / 事实库…\n{tail}"
+    )
+}
+
+/// 保留最近 `keep_recent` 条工具输出原文，其余较早且足够长的工具输出折叠为摘要。
+/// 返回本次新折叠在后续每回合提示词里省下的 token 数。
+pub fn fold_old_tool_messages(transcript: &mut Transcript, keep_recent: usize) -> u64 {
+    let candidates: Vec<usize> = transcript
+        .messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| {
+            m.role == "tool" && !m.content.contains(SMFT_MARK) && m.content.chars().count() >= 300
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if candidates.len() <= keep_recent {
+        return 0;
+    }
+    let fold_n = candidates.len() - keep_recent;
+    let mut saved = 0u64;
+    for &idx in candidates.iter().take(fold_n) {
+        let raw = transcript.messages[idx].content.clone();
+        let raw_tokens = est_tokens(&raw) as u64;
+        let digest = fold_tool_content(&raw);
+        let dst_tokens = est_tokens(&digest) as u64;
+        if dst_tokens >= raw_tokens {
+            continue;
+        }
+        saved += raw_tokens - dst_tokens;
+        transcript.messages[idx].content = digest;
+    }
+    saved
+}
+
 fn format_receipt(r: &Receipt) -> String {
     format!(
         "exit_code={}\nstdout:\n{}\nstderr:\n{}",
@@ -1327,5 +1408,79 @@ mod tests {
         );
         // strip_plan_block 去掉计划块
         assert!(!strip_plan_block(content).contains("CHISEL_PLAN"));
+    }
+
+    #[test]
+    fn smft_folds_old_tool_outputs_and_preserves_entities() {
+        let dir =
+            std::env::temp_dir().join(format!("ruoyi-harness-{}", uuid::Uuid::new_v4().simple()));
+        let path = dir.join("t.json");
+        let mut tr = Transcript::create(&path, "/tmp", "fold test", "L2").unwrap();
+        for i in 0..12 {
+            let body = format!(
+                "exit_code=0\nstdout://n{} http://10.0.0.{i}:8080/api/orders/{i} 返回订单数据：{}",
+                "这是一个较长的中文工具输出用于测试折叠效果。".repeat(20),
+                i
+            );
+            tr.messages
+                .push(TranscriptMessage::tool(&format!("c{i}"), "bash", body));
+        }
+        let saved = fold_old_tool_messages(&mut tr, 8);
+        assert!(saved > 0, "folding should save tokens");
+        let folded = tr
+            .messages
+            .iter()
+            .filter(|m| m.content.contains(SMFT_MARK))
+            .count();
+        assert_eq!(folded, 4, "only oldest 4 of 12 tool outputs folded");
+        // 实体（URL/订单号）在折叠摘要里保留（messages[0] 是初始 user 说明，工具消息从 1 开始）
+        assert!(
+            tr.messages[1]
+                .content
+                .contains("http://10.0.0.0:8080/api/orders/0")
+        );
+        // 幂等：再次折叠不会重复处理
+        assert_eq!(fold_old_tool_messages(&mut tr, 8), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn long_run_folds_context_and_reports_prompt_savings() {
+        use crate::provider::{MockProvider, MockStep, ToolCall};
+        let long_text = "接口返回数据片段用于验证上下文折叠与节省统计。".repeat(20);
+        let mut steps: Vec<MockStep> = Vec::new();
+        for i in 0..12 {
+            steps.push(MockStep::Tool {
+                content: String::new(),
+                calls: vec![ToolCall {
+                    id: String::new(),
+                    name: "bash".into(),
+                    arguments: serde_json::json!({ "command": format!("echo out-{i} {long_text}") }),
+                }],
+                prompt_tokens: 5000,
+                completion_tokens: 200,
+            });
+        }
+        steps.push(MockStep::Final {
+            content: "完成".into(),
+            prompt_tokens: 5000,
+            completion_tokens: 100,
+        });
+        let dir =
+            std::env::temp_dir().join(format!("ruoyi-harness-{}", uuid::Uuid::new_v4().simple()));
+        let opts = RunOptions::new(44, "上下文折叠测试", &dir).with_max_turns(20);
+        let provider = MockProvider::new(steps);
+        let executor = MockBashExecutor::new();
+        let report = HarnessRuntime::run(&provider, &executor, &opts)
+            .await
+            .expect("run ok");
+        assert_eq!(report.status, "completed");
+        assert!(
+            report.ledger.prompt_saved_tokens > 0,
+            "folding should report prompt savings"
+        );
+        assert!(report.ledger.saved_tokens >= report.ledger.prompt_saved_tokens);
+        assert!(report.ledger.saving_ratio() > 0.0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

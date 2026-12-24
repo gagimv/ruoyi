@@ -59,6 +59,9 @@ pub struct TokenLedger {
     /// 上下文瘦身节省的 token（工具回执截断，本会进入下一回合上下文）
     #[serde(default)]
     pub context_saved_tokens: u64,
+    /// 历史工具输出折叠（SMFT）在慢调用提示词里省下的 token（按每次慢调用累计）
+    #[serde(default)]
+    pub prompt_saved_tokens: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -137,6 +140,18 @@ impl TokenLedger {
         self.push("context_trim", label, 0, saved_tokens, detail);
     }
 
+    /// 记录一次上下文折叠（SMFT）在提示词里省下的 token：被折叠的历史工具输出
+    /// 原本每回合都会随 transcript 重发，折叠后本轮少发 `saved_tokens`。
+    pub fn record_prompt_saving(&mut self, label: &str, saved_tokens: u64, detail: &str) {
+        if saved_tokens == 0 {
+            return;
+        }
+        self.prompt_saved_tokens += saved_tokens;
+        self.saved_tokens += saved_tokens;
+        self.baseline_tokens += saved_tokens;
+        self.push("prompt_fold", label, 0, saved_tokens, detail);
+    }
+
     /// 记录一次 GDR 准入命中。
     pub fn record_gdr_hit(&mut self, label: &str, detail: &str) {
         self.gdr_hits += 1;
@@ -182,6 +197,7 @@ impl TokenLedger {
             "saved_tokens": self.saved_tokens,
             "last_slow_tokens": self.last_slow_tokens,
             "context_saved_tokens": self.context_saved_tokens,
+            "prompt_saved_tokens": self.prompt_saved_tokens,
             "prompt_tokens": self.prompt_tokens,
             "completion_tokens": self.completion_tokens,
             "baseline_tokens": self.baseline_tokens,

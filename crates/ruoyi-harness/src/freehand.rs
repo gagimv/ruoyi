@@ -101,6 +101,9 @@ pub struct Transcript {
     pub total_tokens: u64,
     pub cost_usd: f64,
     pub started_ms: i64,
+    /// SMFT 上下文折叠累计省下的 token（每回合随 transcript 持久化，续跑不丢）
+    #[serde(default)]
+    pub folded_saved_tokens: u64,
     #[serde(skip)]
     last_hash: String,
 }
@@ -124,6 +127,7 @@ impl Transcript {
             total_tokens: 0,
             cost_usd: 0.0,
             started_ms: now_millis(),
+            folded_saved_tokens: 0,
             last_hash: String::new(),
         };
         t.save()?;
