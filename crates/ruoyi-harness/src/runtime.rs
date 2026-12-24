@@ -5,7 +5,7 @@ use crate::edg::{ExecutableDecisionGraph, build_pentest_harness_graph};
 use crate::executor::ToolExecutor;
 use crate::freehand::{Transcript, TranscriptMessage, bash_tool_spec, render_runtime_prompt};
 use crate::gdr::{BankAdmission, Candidate, DecisionBank, admit_bank, evaluate_bank, rebind_root};
-use crate::guard::Receipt;
+use crate::guard::{Guard, Receipt};
 use crate::meter::TokenLedger;
 use crate::provider::{ModelProvider, ModelRequest, ToolCall};
 use ruoyi_babeltele::compiler::Tier;
@@ -22,6 +22,11 @@ pub type RunObserver = std::sync::Arc<dyn Fn(&str, serde_json::Value) + Send + S
 /// GDR/CCS 快路径提示（追加到运行时系统提示）：真实模型只有在被明确告知格式时才会
 /// 输出 `<CHISEL_PLAN>` 决策库；没有这段提示时 185 次真实运行 0 次替换、节省恒为 0。
 pub const GDR_HINT: &str = "\n\n【GDR/CCS 省 Token 快路径（可选）】当你本轮工具调用返回后能预判结果，并且能确定接下来连续 3 个工具调用（例如：登录成功后立即带会话请求某接口、再 record_fact 登记事实、再 report_finding 登记漏洞），请在回复正文末尾追加一个决策库块：\n<CHISEL_PLAN>{\"root_id\":\"root\",\"candidates\":[{\"label\":\"A\",\"after\":\"root\",\"guard\":{\"return_code\":0,\"stdout_contains\":\"响应中必然出现的片段\"},\"tool\":\"工具名\",\"arguments\":{}},{\"label\":\"B\",\"after\":\"A\",\"guard\":{\"return_code\":0,\"stdout_contains\":\"片段\"},\"tool\":\"工具名\",\"arguments\":{}},{\"label\":\"C\",\"after\":\"B\",\"guard\":{\"return_code\":0,\"stdout_contains\":\"片段\"},\"tool\":\"工具名\",\"arguments\":{}}]}</CHISEL_PLAN>\n规则：root 指你本轮最新一次工具调用结果；after 填 root 或上一个候选标签；guard 只用 return_code 与 stdout_contains（写确定会出现的字面量，不要写猜测内容）；tool/arguments 必须与工具 schema 完全一致；整块 JSON 不超过 8KB。命中后这些调用由快速路径直接执行、跳过对应模型回合以节省 token；不确定就不要写（写错只会退回正常模型调用）。";
+
+/// 追加在最后一回合工具结果后的 GDR 提醒（只在尚未有生效决策库时注入）。
+/// 模型在工具调用回合通常不写正文，仅靠系统提示时几乎不会产出 `<CHISEL_PLAN>`；
+/// 把提醒放在最近一条工具结果里能显著提高遵从率。
+pub const GDR_NUDGE: &str = "\n[GDR] 若已确定后续 3 个工具调用（工具名+完整参数），在回复末尾附 <CHISEL_PLAN>[{\"tool\":\"...\",\"arguments\":{...}}, ...]</CHISEL_PLAN>，运行时将直接执行并跳过对应模型回合（省 token）；不确定可忽略。";
 
 /// 一次 Harness 运行的选项。
 #[derive(Clone)]
@@ -367,10 +372,18 @@ impl HarnessRuntime {
             }
 
             // ---------- 慢路径：调用模型 ----------
+            let mut req_messages = transcript.messages.clone();
+            if opts.engine_hints && bank.is_none() {
+                if let Some(last) = req_messages.last_mut() {
+                    if last.role == "tool" {
+                        last.content.push_str(GDR_NUDGE);
+                    }
+                }
+            }
             let req = ModelRequest {
                 model: opts.model.clone(),
                 system: system_prompt.clone(),
-                messages: transcript.messages.clone(),
+                messages: req_messages,
                 tools: tools.clone(),
             };
             let t_model = Instant::now();
@@ -400,7 +413,31 @@ impl HarnessRuntime {
                 if adm.admitted {
                     bank = Some(draft);
                 }
+                if let Some(obs) = &opts.observer {
+                    obs(
+                        "engine_hint",
+                        serde_json::json!({
+                            "kind": "gdr_plan",
+                            "turn": turns,
+                            "admitted": adm.admitted,
+                            "depth": adm.depth,
+                            "bytes": adm.bytes,
+                            "reason": adm.reason
+                        }),
+                    );
+                }
                 bank_admission = Some(adm);
+            } else if resp.content.contains("CHISEL_PLAN") {
+                if let Some(obs) = &opts.observer {
+                    obs(
+                        "engine_hint",
+                        serde_json::json!({
+                            "kind": "gdr_plan_invalid",
+                            "turn": turns,
+                            "preview": preview_text(&resp.content, 200)
+                        }),
+                    );
+                }
             }
             let visible = strip_plan_block(&resp.content);
             if !visible.trim().is_empty() {
@@ -990,6 +1027,49 @@ pub fn parse_bank_from_content(content: &str) -> Option<DecisionBank> {
     let raw = raw.strip_prefix("```").unwrap_or(raw);
     let raw = raw.strip_suffix("```").unwrap_or(raw).trim();
     let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+    // 简化格式：模型只需按顺序给出 3 个工具调用（最自然的写法），
+    // 自动补 A/B/C 标签、链式 after 与默认守卫 return_code=0。
+    if let Some(arr) = v.as_array() {
+        if arr.len() < crate::gdr::GDR_DEPTH_MIN {
+            return None;
+        }
+        let labels = ["A", "B", "C", "D", "E", "F", "G", "H"];
+        let mut candidates: Vec<Candidate> = Vec::new();
+        for (i, item) in arr.iter().take(labels.len()).enumerate() {
+            let tool = item.get("tool")?.as_str()?.trim().to_string();
+            if tool.is_empty() {
+                return None;
+            }
+            let arguments = item
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            let guard = item
+                .get("guard")
+                .cloned()
+                .and_then(|g| serde_json::from_value::<Guard>(g).ok())
+                .unwrap_or(Guard {
+                    return_code: Some(0),
+                    ..Default::default()
+                });
+            let after = if i == 0 {
+                "root".to_string()
+            } else {
+                labels[i - 1].to_string()
+            };
+            candidates.push(Candidate {
+                label: labels[i].to_string(),
+                after,
+                guard,
+                tool,
+                arguments,
+                dependency_ids: vec![],
+                expected_local_cost_tokens: 0,
+                bypassable: true,
+            });
+        }
+        return Some(DecisionBank::new("root", candidates));
+    }
     let root_id = v
         .get("root_id")
         .and_then(|x| x.as_str())
@@ -1218,5 +1298,34 @@ mod tests {
         assert_eq!(report.ledger.saved_tokens, 5500 * 3);
         assert!(report.bank_admission.as_ref().expect("admission").admitted);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_simplified_plan_array_form() {
+        let content = r#"先登录再验证
+<CHISEL_PLAN>[
+{"tool":"http_request","arguments":{"url":"http://t/api/user/profile","method":"GET"}},
+{"tool":"record_fact","arguments":{"title":"越权读取"}},
+{"tool":"report_finding","arguments":{"title":"IDOR","severity":"high"}}
+]</CHISEL_PLAN>"#;
+        let bank = parse_bank_from_content(content).expect("simplified plan parsed");
+        assert_eq!(bank.candidates.len(), 3);
+        assert_eq!(bank.candidates[0].label, "A");
+        assert_eq!(bank.candidates[0].after, "root");
+        assert_eq!(bank.candidates[1].after, "A");
+        assert_eq!(bank.candidates[2].after, "B");
+        assert_eq!(bank.candidates[0].guard.return_code, Some(0));
+        let adm = admit_bank(&bank);
+        assert!(adm.admitted, "{}", adm.reason);
+        assert_eq!(adm.depth, 3);
+        // 少于 3 个候选不构成决策库
+        assert!(
+            parse_bank_from_content(
+                "<CHISEL_PLAN>[{\"tool\":\"bash\",\"arguments\":{}}]</CHISEL_PLAN>"
+            )
+            .is_none()
+        );
+        // strip_plan_block 去掉计划块
+        assert!(!strip_plan_block(content).contains("CHISEL_PLAN"));
     }
 }

@@ -43,6 +43,12 @@ fn record_agent_babel(
     tier: Tier,
 ) {
     if let Ok(rec) = state.bus.send_agent(from, to, text, Some(tier)) {
+        // BabelTele 压缩节省：源文本 token - 编码后 token，计入任务“省”列。
+        let meta = rec.envelope.metadata();
+        let saved = meta.source_tokens.saturating_sub(meta.encoded_tokens);
+        if saved > 0 {
+            let _ = state.db.add_task_tokens(task_id, 0, saved as i64);
+        }
         let _ = record_babel_message(state, task_id, &rec);
     }
 }
@@ -1431,6 +1437,34 @@ async fn execute_intent(
             }
             "engine_hint" => {
                 let kind = payload["kind"].as_str().unwrap_or("hint");
+                if kind == "gdr_plan" || kind == "gdr_plan_invalid" {
+                    let msg = if kind == "gdr_plan" {
+                        format!(
+                            "{obs_worker} GDR/CCS 决策库：{}（链深 {}，{} 字节）",
+                            if payload["admitted"].as_bool().unwrap_or(false) {
+                                "已准入"
+                            } else {
+                                "未准入"
+                            },
+                            payload["depth"].as_i64().unwrap_or(0),
+                            payload["bytes"].as_i64().unwrap_or(0)
+                        )
+                    } else {
+                        format!(
+                            "{obs_worker} GDR/CCS 决策库：模型输出了计划块但解析/校验失败，已回退正常模型调用"
+                        )
+                    };
+                    record_activity(
+                        &obs_state,
+                        task_id,
+                        "gdr_plan",
+                        &obs_worker,
+                        &msg,
+                        payload.clone(),
+                    );
+                    heartbeat(&obs_state, task_id);
+                    return;
+                }
                 let fps = payload["fingerprints"]
                     .as_array()
                     .map(|a| {
