@@ -29,6 +29,7 @@ pub mod mcp;
 pub mod mitm;
 pub mod opsec;
 pub mod report_docx;
+pub mod report_sync;
 pub mod routes;
 pub mod sandbox;
 pub mod scheduler;

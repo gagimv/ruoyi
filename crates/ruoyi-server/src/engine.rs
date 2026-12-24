@@ -23,8 +23,7 @@ use ruoyi_babeltele::compiler::Tier;
 use ruoyi_core::response::ApiError;
 use ruoyi_core::time::now_string;
 use ruoyi_domain::{
-    GoalGateResult, HarnessRun, Intent, ReportRecord, TokenUsageRecord, evaluate_goal_gate,
-    generate_report, heuristic_plan,
+    GoalGateResult, HarnessRun, Intent, TokenUsageRecord, evaluate_goal_gate, heuristic_plan,
 };
 use ruoyi_harness::{
     HarnessRuntime, ModelProvider, ModelRequest, ModelResponse, RunOptions, ToolExecutor,
@@ -824,9 +823,6 @@ pub fn spawn_recovery(state: AppState) {
             .db
             .query_json("SELECT task_id AS taskId, lease_owner AS leaseOwner, heartbeat_at AS heartbeatAt FROM biz_task WHERE status = 'running'", &[])
             .unwrap_or_default();
-        if rows.is_empty() {
-            return;
-        }
         let auto_resume = std::env::var("RUOYI_AUTO_RESUME")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
@@ -866,6 +862,11 @@ pub fn spawn_recovery(state: AppState) {
             if auto_resume {
                 let _ = start_engine(state.clone(), tid, "engine-auto-resume".into(), true).await;
             }
+        }
+        // 服务重启后（含历史上已 paused 的任务）把遗漏的 findings 补进最新报告。
+        let refreshed = crate::report_sync::refresh_stale_reports(&state);
+        if refreshed > 0 {
+            eprintln!("[recovery] 已刷新 {refreshed} 个任务的过期报告");
         }
     });
 }
@@ -2190,6 +2191,46 @@ async fn run_engine(
         //  - auto_idle：达到最小轮数后，连续 N 轮无新增事实/漏洞且无待执行意图
         let (gate_after, all_met_after) = evaluate_and_persist_gate(&state, task_id);
         let (facts_now, findings_now) = count_progress(&state, task_id);
+        // 新漏洞出现时把最新 findings 同步进最新报告（原地刷新 + 追加版本），
+        // 保证任务暂停/中断/运行中看到的报告都不是旧数据。
+        if findings_now > 0 {
+            let stale = state
+                .db
+                .latest_report(task_id)
+                .ok()
+                .flatten()
+                .map(|r| r.finding_count != findings_now)
+                .unwrap_or(true);
+            if stale {
+                if let Some(res) = crate::report_sync::sync_task_report(&state, task_id, "reporter")
+                {
+                    if res.changed {
+                        record_activity(
+                            &state,
+                            task_id,
+                            "report_refreshed",
+                            "reporter",
+                            &format!(
+                                "同步最新漏洞到中文报告 #{}：{}（风险 {}，漏洞 {}，版本 v{}）",
+                                res.report_id,
+                                res.title,
+                                res.risk_level,
+                                res.finding_count,
+                                res.version
+                            ),
+                            json!({
+                                "reportId": res.report_id,
+                                "riskLevel": res.risk_level,
+                                "findingCount": res.finding_count,
+                                "version": res.version,
+                                "round": round,
+                                "trigger": "round"
+                            }),
+                        );
+                    }
+                }
+            }
+        }
         let progressed = facts_now > progress_facts || findings_now > progress_findings;
         progress_facts = facts_now;
         progress_findings = findings_now;
@@ -2362,61 +2403,35 @@ async fn run_engine(
             );
         }
         *handle.phase.lock() = "reporting".into();
-        let refreshed = state
-            .db
-            .get_task(task_id)
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| task.clone());
-        let goals_now = state.db.list_goals(task_id).unwrap_or_default();
-        let findings_now = state.db.list_findings_by_task(task_id).unwrap_or_default();
-        let evidences_now = state
-            .db
-            .list_evidences(Some(task_id), None)
-            .unwrap_or_default();
-        let draft = generate_report(&refreshed, &goals_now, &findings_now, &evidences_now);
-        let report_id = state
-            .db
-            .create_report(&ReportRecord {
+        let synced = crate::report_sync::sync_task_report(&state, task_id, "reporter");
+        let report_id = synced.as_ref().map(|r| r.report_id).unwrap_or(0);
+        if let Some(res) = &synced {
+            if let Ok(rec) = state.bus.send_report("reporter", "user", &res.content) {
+                let _ = record_babel_message(&state, task_id, &rec);
+            }
+            record_activity(
+                &state,
                 task_id,
-                title: draft.title.clone(),
-                content: draft.content.clone(),
-                status: "published".into(),
-                finding_count: draft.finding_count as i64,
-                risk_level: draft.risk_level.clone(),
-                create_by: "reporter".into(),
-                ..Default::default()
-            })
-            .unwrap_or(0);
-        let _ = state.db.insert(
-            "biz_report_version",
-            &[
-                ("report_id", json!(report_id)),
-                ("task_id", json!(task_id)),
-                ("version", json!(1)),
-                ("title", json!(draft.title)),
-                ("content", json!(draft.content)),
-                ("risk_level", json!(draft.risk_level)),
-                ("finding_count", json!(draft.finding_count as i64)),
-                ("create_by", json!("reporter")),
-                ("create_time", json!(now_string())),
-            ],
-        );
-        if let Ok(rec) = state.bus.send_report("reporter", "user", &draft.content) {
-            let _ = record_babel_message(&state, task_id, &rec);
+                "report_generated",
+                "reporter",
+                &format!(
+                    "{}中文报告 #{}：{}（风险 {}，漏洞 {}，版本 v{}）",
+                    if res.created { "生成" } else { "刷新" },
+                    res.report_id,
+                    res.title,
+                    res.risk_level,
+                    res.finding_count,
+                    res.version
+                ),
+                json!({
+                    "reportId": res.report_id,
+                    "riskLevel": res.risk_level,
+                    "findingCount": res.finding_count,
+                    "version": res.version,
+                    "created": res.created
+                }),
+            );
         }
-        record_activity(
-            &state,
-            task_id,
-            "report_generated",
-            "reporter",
-            &format!(
-                "生成中文报告 #{}：{}（风险 {}，漏洞 {}）",
-                report_id, draft.title, draft.risk_level, draft.finding_count
-            ),
-            json!({ "reportId": report_id, "riskLevel": draft.risk_level, "findingCount": draft.finding_count }),
-        );
-        let _ = state.db.refresh_task_counts(task_id);
         let _ = state.db.execute("UPDATE biz_task SET progress = 100, finished_at = ?, stop_reason = ? WHERE task_id = ?", &[json!(now_string()), json!(stop_reason), json!(task_id)]);
         let _ = state
             .db
@@ -2450,10 +2465,15 @@ async fn run_engine(
                     "已结束（未全部达成）"
                 }
             ),
-            &format!(
-                "{}（风险：{}，确认漏洞：{}）",
-                draft.title, draft.risk_level, draft.finding_count
-            ),
+            &synced
+                .as_ref()
+                .map(|r| {
+                    format!(
+                        "{}（风险：{}，确认漏洞：{}）",
+                        r.title, r.risk_level, r.finding_count
+                    )
+                })
+                .unwrap_or_else(|| "报告已生成".to_string()),
         )
         .await;
         if terminal_status != "completed" {
