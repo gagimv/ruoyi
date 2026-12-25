@@ -1095,30 +1095,67 @@ fn mcp_call_spec() -> Value {
     })
 }
 
+/// Agent 实际可用的 MCP 服务名：优先取显式绑定 `enabled_mcp`；未绑定时回退为全部已启用服务
+/// （与 `enabled_tools` 为空=全量 的语义一致，避免「配了 MCP 但没有任何 Agent 能调用」）。
+pub fn effective_agent_mcp(state: &AppState, agent_key: &str) -> Vec<String> {
+    let explicit = agent_enabled_mcp(state, agent_key);
+    if !explicit.is_empty() {
+        return explicit;
+    }
+    state
+        .db
+        .query_json(
+            "SELECT name FROM biz_mcp_server WHERE enabled = 1 ORDER BY server_id",
+            &[],
+        )
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|r| r["name"].as_str().map(|s| s.trim().to_string()))
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 /// 按 Agent 配置装配工具集：`enabled_tools` 非空时只注入勾选工具（过滤后为空则回退全量，避免不可用）；
-/// `enabled_mcp` 非空时追加 `mcp_call` 工具。
+/// MCP 服务（显式绑定或已启用服务回退）非空时追加 `mcp_call` 工具。
 pub fn agent_tool_specs(state: &AppState, agent_key: &str) -> Vec<Value> {
-    let base = crate::agent_tools::visible_tool_specs();
+    let all = crate::agent_tools::visible_tool_specs();
     let enabled = agent_enabled_tools(state, agent_key);
     let mut out: Vec<Value> = if enabled.is_empty() {
-        base
+        all.clone()
     } else {
-        let filtered: Vec<Value> = base
-            .into_iter()
+        let filtered: Vec<Value> = all
+            .iter()
             .filter(|t| {
                 t.pointer("/function/name")
                     .and_then(|v| v.as_str())
                     .map(|n| enabled.iter().any(|e| e == n))
                     .unwrap_or(false)
             })
+            .cloned()
             .collect();
         if filtered.is_empty() {
-            crate::agent_tools::visible_tool_specs()
+            all.clone()
         } else {
             filtered
         }
     };
-    let mcp = agent_enabled_mcp(state, agent_key);
+    // 知识库检索与技能加载是只读通用能力：无论 Agent 工具白名单怎么配都补齐，
+    // 否则显式勾选工具的专家 Agent（web_operator/recon/verifier 等）永远调不到
+    // kb_search / kb_get / kb_mark_used / load_skill。
+    for name in ["kb_search", "kb_get", "kb_mark_used", "load_skill"] {
+        if !out
+            .iter()
+            .any(|t| t.pointer("/function/name").and_then(|v| v.as_str()) == Some(name))
+        {
+            if let Some(spec) = all
+                .iter()
+                .find(|t| t.pointer("/function/name").and_then(|v| v.as_str()) == Some(name))
+            {
+                out.push(spec.clone());
+            }
+        }
+    }
+    let mcp = effective_agent_mcp(state, agent_key);
     if !mcp.is_empty()
         && !out
             .iter()
@@ -1129,7 +1166,8 @@ pub fn agent_tool_specs(state: &AppState, agent_key: &str) -> Vec<Value> {
     out
 }
 
-fn mcp_tool_names(raw: &Value) -> Vec<String> {
+/// 把 MCP 服务缓存里的工具列表渲染成「name(description)」行，供 Agent 提示直接选用。
+fn mcp_tool_lines(raw: &Value) -> Vec<String> {
     let arr: Option<Vec<Value>> = match raw {
         Value::String(s) => serde_json::from_str::<Value>(s)
             .ok()
@@ -1140,10 +1178,25 @@ fn mcp_tool_names(raw: &Value) -> Vec<String> {
     arr.unwrap_or_default()
         .into_iter()
         .filter_map(|t| {
-            t.get("name")
-                .and_then(|n| n.as_str())
-                .map(|s| s.to_string())
+            let name = t.get("name").and_then(|n| n.as_str())?.trim().to_string();
+            if name.is_empty() {
+                return None;
+            }
+            let desc = t
+                .get("description")
+                .and_then(|d| d.as_str())
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .take(60)
+                .collect::<String>();
+            Some(if desc.is_empty() {
+                name
+            } else {
+                format!("{name}({desc})")
+            })
         })
+        .take(16)
         .collect()
 }
 
@@ -1154,32 +1207,58 @@ pub fn agent_tool_note(state: &AppState, agent_key: &str) -> String {
     if skills.is_empty() {
         // 未显式分配技能时注入「技能索引」，Agent 通过 load_skill(name) 按需加载完整手册
         if let Ok(rows) = state.db.query_json(
-            "SELECT name, category, description FROM biz_skill WHERE enabled = 1 ORDER BY category, name LIMIT 200",
+            "SELECT name, category, description FROM biz_skill WHERE enabled = 1 ORDER BY CASE WHEN name IN ('vuln-hunting','web-attack-methods','api-security-testing','api-recon','attack-surface-recon','initial-access-web','oast-callback','waf-detection','waf-bypass','source-code-hunting','payment-security','business-fraud-testing','mini-program','binary-mobile-reversing','pentest-output-standards','src-hunting') THEN 0 ELSE 1 END, category, name LIMIT 400",
             &[],
         ) {
             if !rows.is_empty() {
-                let lines: Vec<String> = rows
-                    .iter()
-                    .map(|r| {
-                        format!(
-                            "- {}（{}）：{}",
-                            r["name"].as_str().unwrap_or(""),
-                            r["category"].as_str().unwrap_or(""),
-                            r["description"].as_str().unwrap_or("")
-                        )
-                    })
-                    .collect();
-                note.push_str("\n\n[Skill index — call load_skill(name) to read the full playbook, or load_skill(query=keyword) to search]\n");
+                // 速查块预算（对齐原版 SkillIndexBlock 的 6000 字符上限）：名称必留，描述只取
+                // 第一语义单元（到句号/分号/换行），预算用尽后降级为仅名称，防止技能增长挤占上下文。
+                const MAX_CHARS: usize = 6000;
+                let mut lines: Vec<String> = Vec::new();
+                let mut used = 0usize;
+                let mut truncated = false;
+                for r in &rows {
+                    let name = r["name"].as_str().unwrap_or("");
+                    let category = r["category"].as_str().unwrap_or("");
+                    let desc_full = r["description"].as_str().unwrap_or("");
+                    let mut desc = desc_full.trim();
+                    if let Some(i) = desc.find(&['。', '；', ';', '\n'][..]) {
+                        desc = &desc[..i];
+                    }
+                    let desc: String = desc.chars().take(80).collect();
+                    let line = if desc.is_empty() {
+                        format!("- {name}（{category}）")
+                    } else {
+                        format!("- {name}（{category}）：{desc}")
+                    };
+                    if used + line.chars().count() + 1 > MAX_CHARS {
+                        let short = format!("- {name}");
+                        if used + short.chars().count() + 1 > MAX_CHARS {
+                            truncated = true;
+                            continue;
+                        }
+                        used += short.chars().count() + 1;
+                        lines.push(short);
+                        truncated = true;
+                        continue;
+                    }
+                    used += line.chars().count() + 1;
+                    lines.push(line);
+                }
+                note.push_str("\n\n[Skill index — 命中场景必须先 load_skill(name=...) 加载全文再动手，不确定名字用 load_skill(query=关键词) 检索；索引只是目录，不等于已读]\n");
                 note.push_str(&lines.join("\n"));
+                if truncated {
+                    note.push_str("\n（部分技能描述因预算省略；名称仍可 load_skill(name=...) 加载）");
+                }
             }
         }
     } else {
         let mut parts = Vec::new();
-        for name in skills.iter().take(12) {
+        for name in skills.iter().take(8) {
             if let Ok(Some(r)) = state.db.query_one("SELECT name, category, description, content FROM biz_skill WHERE name = ? AND enabled = 1", &[json!(name)]) {
                 let content = r["content"].as_str().unwrap_or("");
-                let excerpt: String = content.chars().take(2500).collect();
-                let more = if content.chars().count() > 2500 { "\n…（完整手册请调用 load_skill）" } else { "" };
+                let excerpt: String = content.chars().take(1200).collect();
+                let more = if content.chars().count() > 1200 { "\n…（完整手册请调用 load_skill）" } else { "" };
                 parts.push(format!(
                     "## 技能 {}（{}）\n{}\n{}{}",
                     r["name"].as_str().unwrap_or(name),
@@ -1195,7 +1274,7 @@ pub fn agent_tool_note(state: &AppState, agent_key: &str) -> String {
             note.push_str(&parts.join("\n\n"));
         }
     }
-    let mcp = agent_enabled_mcp(state, agent_key);
+    let mcp = effective_agent_mcp(state, agent_key);
     if !mcp.is_empty() {
         let mut lines = Vec::new();
         for name in mcp.iter().take(8) {
@@ -1203,25 +1282,64 @@ pub fn agent_tool_note(state: &AppState, agent_key: &str) -> String {
                 "SELECT name, transport, tools FROM biz_mcp_server WHERE name = ? AND enabled = 1",
                 &[json!(name)],
             ) {
-                let tools = mcp_tool_names(&r["tools"]);
+                let tools = mcp_tool_lines(&r["tools"]);
                 lines.push(format!(
                     "- {}（{}）：{}",
                     r["name"].as_str().unwrap_or(name),
                     r["transport"].as_str().unwrap_or(""),
                     if tools.is_empty() {
-                        "先用 mcp_call 或刷新工具列表".to_string()
+                        "工具列表为空，先刷新工具列表（/business/mcp/{serverId}/refresh）"
+                            .to_string()
                     } else {
-                        tools.join(", ")
+                        tools.join("; ")
                     }
                 ));
             }
         }
         if !lines.is_empty() {
-            note.push_str("\n\n[MCP servers enabled for this agent; call them via mcp_call {server, tool, arguments}]\n");
+            note.push_str("\n\n[MCP servers enabled for this agent; call them via mcp_call {server, tool, arguments} — 遇到对应数据源/浏览器/测绘等能力时优先调用，不要凭记忆编造结果；调用失败先刷新工具列表再重试]\n");
             note.push_str(&lines.join("\n"));
         }
     }
     note
+}
+
+/// 记录一次真实的 load_skill 调用（按 agent + skill + task 累加；worker-N 归并到 worker）。
+pub fn record_skill_load(state: &AppState, agent_key: &str, skill_name: &str, task_id: i64) {
+    let skill_name = skill_name.trim();
+    if skill_name.is_empty() {
+        return;
+    }
+    let agent_key = if agent_key.starts_with("worker-") {
+        "worker"
+    } else {
+        agent_key
+    };
+    let now = now_string();
+    let exists = state
+        .db
+        .query_i64(
+            "SELECT COUNT(*) FROM biz_skill_usage WHERE agent_key = ? AND skill_name = ? AND task_id = ?",
+            &[json!(agent_key), json!(skill_name), json!(task_id)],
+        )
+        .unwrap_or(0);
+    if exists > 0 {
+        let _ = state.db.execute(
+            "UPDATE biz_skill_usage SET calls = calls + 1, last_used = ? WHERE agent_key = ? AND skill_name = ? AND task_id = ?",
+            &[json!(now), json!(agent_key), json!(skill_name), json!(task_id)],
+        );
+    } else {
+        let _ = state.db.insert(
+            "biz_skill_usage",
+            &[
+                ("agent_key", json!(agent_key)),
+                ("skill_name", json!(skill_name)),
+                ("task_id", json!(task_id)),
+                ("calls", json!(1)),
+                ("last_used", json!(now)),
+            ],
+        );
+    }
 }
 
 /// 记录 Agent 启用技能的使用次数（供技能使用统计）。

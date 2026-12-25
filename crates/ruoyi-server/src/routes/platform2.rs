@@ -437,7 +437,32 @@ pub async fn mcp_add(
             ],
         )
         .map_err(db_err)?;
-    json_ok(RuoYi::ok_msg_data("新增成功", json!({ "serverId": id })))
+    // 对齐原版：新增并启用时立即做一次 tools/list 发现（有超时保护，失败不影响新增），
+    // 否则工具列表一直是空、Agent 提示里看不到可调用工具。
+    let enabled = body
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let mut refresh_info = Value::Null;
+    if enabled {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(25),
+            crate::mcp::refresh(&state, id),
+        )
+        .await
+        {
+            Ok(Ok(v)) => refresh_info = v,
+            Ok(Err(e)) => refresh_info = json!({ "ok": false, "error": e.msg }),
+            Err(_) => {
+                refresh_info =
+                    json!({ "ok": false, "error": "工具发现超时（25s），可稍后手动刷新" })
+            }
+        }
+    }
+    json_ok(RuoYi::ok_msg_data(
+        "新增成功",
+        json!({ "serverId": id, "refresh": refresh_info }),
+    ))
 }
 
 pub async fn mcp_edit(

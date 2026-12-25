@@ -454,62 +454,274 @@ impl AgentToolExecutor {
 
     // ==================== 知识库 / 经验 ====================
 
+    /// 知识检索词切分（对齐原版 kbTokenize 思路）：整串 + 按标点/空白切分；
+    /// 中文段额外产出二元组，避免长中文短语在 ILIKE 粗筛阶段被整串匹配丢掉。
+    fn kb_tokens(query: &str) -> Vec<String> {
+        fn is_cjk(c: char) -> bool {
+            ('\u{4e00}'..='\u{9fff}').contains(&c)
+        }
+        let mut out: Vec<String> = Vec::new();
+        let mut push = |raw: &str, out: &mut Vec<String>| {
+            let s = raw.trim().to_lowercase();
+            if s.is_empty() || s.chars().count() > 40 {
+                return;
+            }
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        };
+        push(query, &mut out);
+        for seg in query.split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    ',' | '，'
+                        | '、'
+                        | ';'
+                        | '；'
+                        | '/'
+                        | '|'
+                        | '+'
+                        | '&'
+                        | '('
+                        | ')'
+                        | '（'
+                        | '）'
+                        | '"'
+                        | '\''
+                        | ':'
+                        | '：'
+                )
+        }) {
+            let seg = seg.trim();
+            if seg.is_empty() {
+                continue;
+            }
+            let chars: Vec<char> = seg.chars().collect();
+            if chars.iter().any(|c| is_cjk(*c)) {
+                push(seg, &mut out);
+                if chars.len() >= 2 {
+                    for w in chars.windows(2) {
+                        if w.iter().any(|c| is_cjk(*c)) {
+                            let big: String = w.iter().collect();
+                            push(&big, &mut out);
+                        }
+                    }
+                }
+            } else {
+                push(seg, &mut out);
+            }
+        }
+        out.truncate(12);
+        out
+    }
+
+    fn kb_arr(args: &Value, key: &str) -> Vec<String> {
+        match args.get(key) {
+            Some(Value::Array(a)) => a
+                .iter()
+                .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect(),
+            Some(Value::String(s)) => s
+                .split([',', '，', '、'])
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
     pub(super) fn tool_kb_search(&self, args: &Value) -> Result<String, String> {
         let mut query = a_str(args, "query");
         if query.is_empty() {
             query = a_str(args, "q");
         }
         let query = query.trim().to_string();
-        let limit = a_limit(args, 20, 100);
-        if query.is_empty() {
-            return Ok(json!({ "query": "", "hits": 0, "rows": [] }).to_string());
+        let limit = a_limit(args, 8, 30);
+        let tags = Self::kb_arr(args, "tags");
+        let mut layers = Self::kb_arr(args, "layers");
+        layers.extend(Self::kb_arr(args, "layer"));
+        let mut products = Self::kb_arr(args, "products");
+        products.extend(Self::kb_arr(args, "product"));
+        let mut vuln_classes = Self::kb_arr(args, "vuln_classes");
+        vuln_classes.extend(Self::kb_arr(args, "vulnClasses"));
+        vuln_classes.extend(Self::kb_arr(args, "vuln_class"));
+        let mut cve_ids = Self::kb_arr(args, "cve_ids");
+        cve_ids.extend(Self::kb_arr(args, "cveIds"));
+        let include_drafts = a_bool(args, "include_drafts") || a_bool(args, "includeDrafts");
+        let min_quality = args
+            .get("min_quality")
+            .or_else(|| args.get("minQuality"))
+            .and_then(|v| {
+                v.as_f64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+            })
+            .unwrap_or(0.0);
+        if query.is_empty()
+            && tags.is_empty()
+            && layers.is_empty()
+            && products.is_empty()
+            && vuln_classes.is_empty()
+            && cve_ids.is_empty()
+        {
+            return Err(
+                "kb_search 需要 q/query 或 tags/layers/products/vuln_classes/cve_ids 至少一个"
+                    .into(),
+            );
         }
         let started = Instant::now();
-        let like = format!("%{query}%");
+        // 默认只检索已采纳条目（对齐原版：草稿不参与默认检索，避免错误经验自我污染）。
+        let mut conds: Vec<String> = vec![if include_drafts {
+            "status IN ('approved','draft')".to_string()
+        } else {
+            "status = 'approved'".to_string()
+        }];
+        let mut where_params: Vec<Value> = Vec::new();
+        for l in &layers {
+            conds.push("layer = ?".into());
+            where_params.push(json!(l));
+        }
+        for t in &tags {
+            conds.push("tags ILIKE ?".into());
+            where_params.push(json!(format!("%{t}%")));
+        }
+        for p in &products {
+            conds.push("products ILIKE ?".into());
+            where_params.push(json!(format!("%{p}%")));
+        }
+        for v in &vuln_classes {
+            conds.push("vuln_classes ILIKE ?".into());
+            where_params.push(json!(format!("%{v}%")));
+        }
+        for c in &cve_ids {
+            conds.push("cve_ids ILIKE ?".into());
+            where_params.push(json!(format!("%{c}%")));
+        }
+        if min_quality > 0.0 {
+            conds.push("quality_score >= ?".into());
+            where_params.push(json!(min_quality));
+        }
+        let mut score_params: Vec<Value> = Vec::new();
+        let score_expr = if query.is_empty() {
+            "(COALESCE(quality_score,0) * 0.5 + LEAST(COALESCE(uses,0), 20) * 0.05)".to_string()
+        } else {
+            let like = format!("%{query}%");
+            score_params.extend([
+                json!(like),
+                json!(like),
+                json!(like),
+                json!(like),
+                json!(like),
+                json!(query),
+            ]);
+            let tokens = Self::kb_tokens(&query);
+            let mut ors: Vec<String> = Vec::new();
+            for t in tokens.iter().take(8) {
+                let p = format!("%{t}%");
+                ors.push(
+                    "(title ILIKE ? OR description ILIKE ? OR content ILIKE ? OR tags ILIKE ? OR commands ILIKE ?)".into(),
+                );
+                for _ in 0..5 {
+                    where_params.push(json!(p));
+                }
+            }
+            ors.push(
+                "to_tsvector('simple', COALESCE(title,'') || ' ' || COALESCE(description,'') || ' ' || COALESCE(content,'') || ' ' || COALESCE(tags,'')) @@ plainto_tsquery('simple', ?)".into(),
+            );
+            where_params.push(json!(query));
+            conds.push(format!("({})", ors.join(" OR ")));
+            "(CASE WHEN title ILIKE ? THEN 3 ELSE 0 END + CASE WHEN tags ILIKE ? THEN 2 ELSE 0 END + CASE WHEN description ILIKE ? OR content ILIKE ? THEN 1 ELSE 0 END + CASE WHEN COALESCE(commands,'') ILIKE ? THEN 1 ELSE 0 END + CASE WHEN to_tsvector('simple', COALESCE(title,'') || ' ' || COALESCE(description,'') || ' ' || COALESCE(content,'') || ' ' || COALESCE(tags,'')) @@ plainto_tsquery('simple', ?) THEN 2 ELSE 0 END)".to_string()
+        };
+        let sql = format!(
+            "SELECT knowledge_id AS knowledgeId, title, description, tags, layer, status, origin, quality_score AS qualityScore, uses, source, vuln_classes AS vulnClasses, products, cve_ids AS cveIds, LEFT(COALESCE(NULLIF(content,''), description), 400) AS snippet, {score_expr} AS score FROM biz_knowledge WHERE {} ORDER BY score DESC, uses DESC, knowledge_id DESC LIMIT ?",
+            conds.join(" AND ")
+        );
+        let mut params = score_params;
+        params.extend(where_params);
+        params.push(json!(limit));
         let rows = self
             .state
             .db
-            .query_json(
-                "SELECT knowledge_id AS knowledgeId, task_id AS taskId, title, description, content, commands, tags, layer, status, confidence, quality_score AS qualityScore, uses, vuln_classes AS vulnClasses, platforms, products, source, create_time AS createTime, update_time AS updateTime, (CASE WHEN title ILIKE ? THEN 3 ELSE 0 END + CASE WHEN tags ILIKE ? THEN 2 ELSE 0 END + CASE WHEN description ILIKE ? OR content ILIKE ? THEN 1 ELSE 0 END + CASE WHEN to_tsvector('simple', COALESCE(title,'') || ' ' || COALESCE(content,'')) @@ plainto_tsquery('simple', ?) THEN 2 ELSE 0 END) AS score FROM biz_knowledge WHERE title ILIKE ? OR tags ILIKE ? OR description ILIKE ? OR content ILIKE ? OR to_tsvector('simple', COALESCE(title,'') || ' ' || COALESCE(content,'')) @@ plainto_tsquery('simple', ?) ORDER BY score DESC, knowledge_id DESC LIMIT ?",
-                &[json!(like), json!(like), json!(like), json!(like), json!(query), json!(like), json!(like), json!(like), json!(like), json!(query), json!(limit)],
-            )
+            .query_json(&sql, &params)
             .map_err(|e| e.to_string())?;
-        let hits = rows.len();
+        let hits = rows.len() as i64;
+        let log_query = if query.is_empty() {
+            format!(
+                "[filter] tags={:?} layers={:?} products={:?} vuln={:?} cve={:?}",
+                tags, layers, products, vuln_classes, cve_ids
+            )
+        } else {
+            query.clone()
+        };
         let _ = self.state.db.insert(
             "biz_kb_retrieval_log",
             &[
-                ("query", json!(query)),
-                ("hits", json!(hits as i64)),
+                ("query", json!(log_query)),
+                ("hits", json!(hits)),
                 ("actor", json!(self.actor)),
                 ("task_id", json!(self.task_id)),
                 ("latency_ms", json!(started.elapsed().as_millis() as i64)),
                 ("create_time", json!(now_string())),
             ],
         );
-        Ok(json!({ "query": query, "hits": hits, "rows": rows }).to_string())
+        record_activity(
+            &self.state,
+            self.task_id,
+            "kb_search",
+            &self.actor,
+            &format!("检索知识库「{}」命中 {} 条", log_query, hits),
+            json!({ "query": log_query, "hits": hits, "knowledgeIds": rows.iter().filter_map(|r| r["knowledgeId"].as_i64()).collect::<Vec<_>>() }),
+        );
+        let note = if hits > 0 {
+            "需要具体命令/正文时用 kb_get(knowledge_id=...); 采用某条打法后调 kb_mark_used(knowledge_id=...) 记一次采纳。知识来自历史实战，命令需按当前目标验证后再放大，不要照抄无脑执行。"
+        } else {
+            "知识库无命中：换同义词/组件英文名/标签再试（如 thinkphp rce、nacos 未授权、云元数据 取证、弱口令、业务逻辑）；确实没有再按自己判断做，并把可复现结论写进 fact/报告。"
+        };
+        Ok(json!({
+            "query": query,
+            "hits": hits,
+            "count": hits,
+            "entries": rows.clone(),
+            "rows": rows,
+            "note": note
+        })
+        .to_string())
     }
 
     pub(super) fn tool_kb_get(&self, args: &Value) -> Result<String, String> {
-        let id = a_i64(args, "knowledge_id");
+        let mut id = a_i64(args, "knowledge_id");
+        if id <= 0 {
+            id = a_i64(args, "id");
+        }
         if id <= 0 {
             return Err("knowledge_id 必填".into());
         }
-        let Some(row) = self
+        let Some(mut row) = self
             .state
             .db
             .query_one(
-                "SELECT knowledge_id AS knowledgeId, task_id AS taskId, title, description, content, commands, tags, layer, origin, status, confidence, quality_score AS qualityScore, uses, verified_at AS verifiedAt, vuln_classes AS vulnClasses, platforms, products, cve_ids AS cveIds, source, license, created_by AS createdBy, create_time AS createTime, update_time AS updateTime FROM biz_knowledge WHERE knowledge_id = ?",
+                "SELECT knowledge_id AS knowledgeId, task_id AS taskId, title, description, content, content AS detail, commands, tags, layer, origin, status, confidence, quality_score AS qualityScore, uses, verified_at AS verifiedAt, vuln_classes AS vulnClasses, platforms, products, cve_ids AS cveIds, source, license, created_by AS createdBy, create_time AS createTime, update_time AS updateTime FROM biz_knowledge WHERE knowledge_id = ?",
                 &[json!(id)],
             )
             .map_err(|e| e.to_string())?
         else {
             return Err(format!("知识条目 #{id} 不存在"));
         };
+        if let Some(o) = row.as_object_mut() {
+            o.insert(
+                "note".into(),
+                json!("知识库内容来自历史实战，可能与本目标环境不同：先小范围验证再放大，不要照抄命令无脑执行；采用后调用 kb_mark_used(knowledge_id=...)。"),
+            );
+        }
         Ok(row.to_string())
     }
 
     pub(super) fn tool_kb_mark_used(&self, args: &Value) -> Result<String, String> {
-        let id = a_i64(args, "knowledge_id");
+        let mut id = a_i64(args, "knowledge_id");
+        if id <= 0 {
+            id = a_i64(args, "id");
+        }
         if id <= 0 {
             return Err("knowledge_id 必填".into());
         }

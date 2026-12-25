@@ -341,21 +341,32 @@ pub(super) fn extra_tool_specs() -> Vec<Value> {
         // ---------------- 知识库 / 经验 ----------------
         tool(
             "kb_search",
-            "Search the knowledge base (full-text + ILIKE scoring); logs the retrieval.",
-            json!({"query": {"type": "string"}, "q": {"type": "string"}, "limit": {"type": "integer"}}),
+            "检索内部知识库（实战沉淀的方法/打法/组件经验/验证判据，跨任务共享）。动手前先查：遇到不熟悉的组件、WAF 拦截、框架漏洞、提权路径、弱口令、取证要求或连续受阻时，先搜有没有现成打法。默认只返回已采纳（approved）条目，需要草稿传 include_drafts=true；返回摘要（title/description/tags/snippet），需要具体命令与正文时用 kb_get 按 knowledge_id 取。检索会记录归因（actor/task_id）。",
+            json!({
+                "q": {"type": "string", "description": "检索词（中文按二元组匹配，英文按词匹配），如 thinkphp rce / nacos 未授权 / 云元数据 取证 / 弱口令"},
+                "query": {"type": "string", "description": "q 的别名"},
+                "tags": {"type": "array", "items": {"type": "string"}, "description": "按标签收窄（AND 语义），如 [\"web\",\"waf\"]"},
+                "layers": {"type": "array", "items": {"type": "string"}, "description": "按分层收窄：general/object/infra/weakness/evidence"},
+                "products": {"type": "array", "items": {"type": "string"}, "description": "按产品收窄，如 [\"spring\"]"},
+                "vuln_classes": {"type": "array", "items": {"type": "string"}, "description": "按漏洞类收窄，如 [\"sqli\"]"},
+                "cve_ids": {"type": "array", "items": {"type": "string"}, "description": "按 CVE 收窄，如 [\"cve-2022-22947\"]"},
+                "min_quality": {"type": "number", "description": "最低质量分（默认 0=不过滤）"},
+                "include_drafts": {"type": "boolean", "description": "是否包含待审草稿（默认 false）"},
+                "limit": {"type": "integer", "description": "返回条数（默认 8，最大 30）"}
+            }),
             &[],
         ),
         tool(
             "kb_get",
-            "Get a knowledge entry by knowledge_id (full content/commands).",
-            json!({"knowledge_id": {"type": "integer"}}),
-            &["knowledge_id"],
+            "取知识库某条目的全文：详细方法、可复现命令、验证方法与边界。先用 kb_search 拿到 knowledge_id。知识来自历史实战，命令需按当前目标验证后再放大。",
+            json!({"knowledge_id": {"type": "integer"}, "id": {"type": "integer", "description": "knowledge_id 的别名"}}),
+            &[],
         ),
         tool(
             "kb_mark_used",
-            "Mark a knowledge entry as used (increments uses counter).",
-            json!({"knowledge_id": {"type": "integer"}, "note": {"type": "string"}}),
-            &["knowledge_id"],
+            "记录「这条知识确实有用」：按 kb_search 返回的 knowledge_id 调用一次（累加 uses，影响排序与质量判断）。",
+            json!({"knowledge_id": {"type": "integer"}, "id": {"type": "integer", "description": "knowledge_id 的别名"}, "note": {"type": "string"}}),
+            &[],
         ),
         tool(
             "search_experience",
