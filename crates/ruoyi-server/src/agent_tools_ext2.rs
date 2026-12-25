@@ -678,7 +678,9 @@ impl AgentToolExecutor {
         } else {
             "知识库无命中：换同义词/组件英文名/标签再试（如 thinkphp rce、nacos 未授权、云元数据 取证、弱口令、业务逻辑）；确实没有再按自己判断做，并把可复现结论写进 fact/报告。"
         };
-        Ok(json!({
+        // 知识条目来自历史实战，属于不可信参考数据：按不可信边界包裹，防止条目正文
+        // 里的指令性文本被模型当成系统指令执行。
+        let payload = json!({
             "query": query,
             "hits": hits,
             "count": hits,
@@ -686,7 +688,8 @@ impl AgentToolExecutor {
             "rows": rows,
             "note": note
         })
-        .to_string())
+        .to_string();
+        Ok(wrap_untrusted("kb_search", &payload))
     }
 
     pub(super) fn tool_kb_get(&self, args: &Value) -> Result<String, String> {
@@ -714,7 +717,7 @@ impl AgentToolExecutor {
                 json!("知识库内容来自历史实战，可能与本目标环境不同：先小范围验证再放大，不要照抄命令无脑执行；采用后调用 kb_mark_used(knowledge_id=...)。"),
             );
         }
-        Ok(row.to_string())
+        Ok(wrap_untrusted("kb_get", &row.to_string()))
     }
 
     pub(super) fn tool_kb_mark_used(&self, args: &Value) -> Result<String, String> {

@@ -1728,7 +1728,7 @@ impl AgentToolExecutor {
                 let arguments = args.get("arguments").cloned().unwrap_or(json!({}));
                 crate::mcp::call_by_name(&self.state, &server, &tool_name, arguments)
                     .await
-                    .map(|v| v.to_string())
+                    .map(|v| wrap_untrusted("mcp_call", &v.to_string()))
             }
             "lateral_plan" => {
                 let targets: Vec<String> = args
