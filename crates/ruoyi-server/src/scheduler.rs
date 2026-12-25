@@ -550,7 +550,29 @@ pub fn auto_vulnintel_sync(state: &AppState) {
             )
             .unwrap_or(0);
         if nvd_retry == 0 {
-            return;
+            // 例外 2：NVD 仍在回填历史（lastModified 水位落后当前时间 1 天以上）→ 继续续跑，
+            // 不等 6 小时（全量回填通常要 2~4 轮 30 分钟预算才能追上现在）。
+            let backfilling = state
+                .db
+                .query_json(
+                    "SELECT cursor FROM biz_vuln_sync_state WHERE source = 'nvd'",
+                    &[],
+                )
+                .ok()
+                .and_then(|v| {
+                    v.first()
+                        .and_then(|r| r["cursor"].as_str().map(|s| s.to_string()))
+                })
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .and_then(|v| v["wm"].as_str().map(|s| s.to_string()))
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
+                .map(|wm| {
+                    chrono::Utc::now() - wm.with_timezone(&chrono::Utc) > chrono::Duration::days(1)
+                })
+                .unwrap_or(false);
+            if !backfilling {
+                return;
+            }
         }
     }
     if crate::routes::platform2::start_vulnintel_sync(state, "all".to_string()) {
