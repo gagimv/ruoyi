@@ -2054,14 +2054,8 @@ impl NvdCursor {
         if raw.starts_with('{') {
             if let Ok(v) = serde_json::from_str::<Value>(raw) {
                 return Self {
-                    wm: v
-                        .get("wm")
-                        .and_then(|x| x.as_str())
-                        .and_then(parse_t),
-                    win: v
-                        .get("win")
-                        .and_then(|x| x.as_str())
-                        .and_then(parse_t),
+                    wm: v.get("wm").and_then(|x| x.as_str()).and_then(parse_t),
+                    win: v.get("win").and_then(|x| x.as_str()).and_then(parse_t),
                     idx: v.get("idx").and_then(|x| x.as_i64()).unwrap_or(0).max(0),
                 };
             }
@@ -2120,8 +2114,7 @@ async fn nvd_fetch_json(
             Some(r) => r,
             None => {
                 last_err = format!("NVD 请求失败: {}", send_err.unwrap_or_default());
-                let wait =
-                    std::time::Duration::from_secs(5 * (1u64 << (attempt - 1).min(3)));
+                let wait = std::time::Duration::from_secs(5 * (1u64 << (attempt - 1).min(3)));
                 if std::time::Instant::now() + wait >= deadline {
                     return Err(last_err);
                 }
