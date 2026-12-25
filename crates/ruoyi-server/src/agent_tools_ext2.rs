@@ -461,7 +461,7 @@ impl AgentToolExecutor {
             ('\u{4e00}'..='\u{9fff}').contains(&c)
         }
         let mut out: Vec<String> = Vec::new();
-        let mut push = |raw: &str, out: &mut Vec<String>| {
+        let push = |raw: &str, out: &mut Vec<String>| {
             let s = raw.trim().to_lowercase();
             if s.is_empty() || s.chars().count() > 40 {
                 return;
