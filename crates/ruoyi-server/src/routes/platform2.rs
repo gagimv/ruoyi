@@ -2017,10 +2017,27 @@ fn upsert_intel(state: &AppState, e: &Value) -> bool {
 /// NVD API 2.0 限速间隔（对齐原版 PageDelayFor）：匿名约 5 次/30s → 6.5s；带 apiKey 50 次/30s → 0.7s。
 fn nvd_page_delay(api_key: &str) -> std::time::Duration {
     if api_key.trim().is_empty() {
-        std::time::Duration::from_millis(6500)
+        std::time::Duration::from_millis(7000)
     } else {
         std::time::Duration::from_millis(700)
     }
+}
+
+/// NVD 全局限速闸门：所有 NVD 请求（含空窗口跳转、重试、快通道）之间至少间隔 `delay`。
+/// 否则空结果窗口会背靠背连发请求，瞬间触发 Cloudflare 429（error code 1015）长时间封禁。
+static NVD_THROTTLE: std::sync::OnceLock<tokio::sync::Mutex<Option<std::time::Instant>>> =
+    std::sync::OnceLock::new();
+
+async fn nvd_wait_slot(delay: std::time::Duration) {
+    let m = NVD_THROTTLE.get_or_init(|| tokio::sync::Mutex::new(None));
+    let mut g = m.lock().await;
+    if let Some(last) = *g {
+        let elapsed = last.elapsed();
+        if elapsed < delay {
+            tokio::time::sleep(delay - elapsed).await;
+        }
+    }
+    *g = Some(std::time::Instant::now());
 }
 
 const NVD_API: &str = "https://services.nvd.nist.gov/rest/json/cves/2.0";
@@ -2086,10 +2103,16 @@ async fn nvd_fetch_json(
     direct: Option<&reqwest::Client>,
     url: &str,
     api_key: &str,
+    delay: std::time::Duration,
     deadline: std::time::Instant,
 ) -> Result<Value, String> {
     let mut last_err = String::from("NVD 请求未发出");
     for attempt in 1..=5u32 {
+        if std::time::Instant::now() >= deadline {
+            return Err(format!("NVD 本轮时间预算已用尽：{last_err}"));
+        }
+        // 每次请求（含重试/空窗口后的下一页）都先过全局闸门，保证请求间隔 ≥ delay。
+        nvd_wait_slot(delay).await;
         if std::time::Instant::now() >= deadline {
             return Err(format!("NVD 本轮时间预算已用尽：{last_err}"));
         }
@@ -2146,8 +2169,15 @@ async fn nvd_fetch_json(
         if !retryable {
             return Err(last_err);
         }
-        let backoff = retry_after.unwrap_or(6 * (1u64 << (attempt - 1).min(3)));
-        let wait = std::time::Duration::from_secs(backoff.clamp(1, 120));
+        // 429/403（Cloudflare 1015 限速）退避要足够长：30s 起逐次递增，避免连续撞限速被长时间封禁。
+        let backoff = if code == 429 || code == 403 {
+            retry_after.unwrap_or(0).max(30 * attempt as u64).min(180)
+        } else {
+            retry_after
+                .unwrap_or(6 * (1u64 << (attempt - 1).min(3)))
+                .min(120)
+        };
+        let wait = std::time::Duration::from_secs(backoff.clamp(1, 180));
         if std::time::Instant::now() + wait >= deadline {
             return Err(last_err);
         }
@@ -2554,7 +2584,7 @@ async fn sync_nvd(
                 win_start.format("%Y-%m-%dT%H:%M:%S.000Z"),
                 win_end.format("%Y-%m-%dT%H:%M:%S.000Z"),
             );
-            let v = match nvd_fetch_json(client, direct, &url, api_key, deadline).await {
+            let v = match nvd_fetch_json(client, direct, &url, api_key, delay, deadline).await {
                 Ok(v) => v,
                 Err(e) => {
                     // 页级续传点已保存：下一轮从同一窗口同一页继续。
@@ -2590,11 +2620,6 @@ async fn sync_nvd(
                 window_done = true;
                 break;
             }
-            let remain = deadline.saturating_duration_since(std::time::Instant::now());
-            if remain <= delay {
-                break;
-            }
-            tokio::time::sleep(delay).await;
         }
         if !window_done {
             break;
@@ -2678,7 +2703,7 @@ async fn sync_nvd_fastlane(
                 win_start.format("%Y-%m-%dT%H:%M:%S.000Z"),
                 win_end.format("%Y-%m-%dT%H:%M:%S.000Z"),
             );
-            let v = match nvd_fetch_json(client, direct, &url, api_key, deadline).await {
+            let v = match nvd_fetch_json(client, direct, &url, api_key, delay, deadline).await {
                 Ok(v) => v,
                 Err(e) => {
                     // 游标保留在上一个已完成窗口，下轮重试；本轮按失败上报（UI 可见原因）。
@@ -2722,12 +2747,6 @@ async fn sync_nvd_fastlane(
             if idx >= tr {
                 break;
             }
-            let remain = deadline.saturating_duration_since(std::time::Instant::now());
-            if remain <= delay {
-                truncated = true;
-                break;
-            }
-            tokio::time::sleep(delay).await;
         }
         if failed.is_some() || truncated {
             break;
