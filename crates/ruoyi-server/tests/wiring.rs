@@ -182,6 +182,38 @@ async fn agent_visibility_honeyguard_opsec_and_llmguard() {
         !names.contains(&"web_search".to_string()),
         "unchecked tools must be filtered: {names:?}"
     );
+    // 知识库 / 技能 / 漏洞情报是只读通用能力：白名单过滤后仍必须补齐（防「配了库但专家 Agent 看不到」）。
+    for forced in [
+        "kb_search",
+        "kb_get",
+        "kb_mark_used",
+        "load_skill",
+        "search_vulns",
+        "get_vuln",
+        "search_recent_critical",
+        "get_poc",
+    ] {
+        assert!(
+            names.contains(&forced.to_string()),
+            "forced read-only tool {forced} missing: {names:?}"
+        );
+    }
+    let expert_specs = ruoyi_server::routes::p1::agent_tool_specs(&state, "web_operator");
+    let expert_names: Vec<String> = expert_specs
+        .iter()
+        .filter_map(|t| {
+            t.pointer("/function/name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        })
+        .collect();
+    assert!(
+        expert_names.contains(&"search_vulns".to_string())
+            && expert_names.contains(&"get_vuln".to_string())
+            && expert_names.contains(&"search_recent_critical".to_string())
+            && expert_names.contains(&"get_poc".to_string()),
+        "expert agent must see vuln intel tools: {expert_names:?}"
+    );
     let note = ruoyi_server::routes::p1::agent_tool_note(&state, "worker");
     assert!(
         note.contains("src-acceptance") && note.contains("Enabled skills"),
