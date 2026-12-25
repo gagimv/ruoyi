@@ -2106,7 +2106,7 @@ async fn nvd_fetch_json(
     delay: std::time::Duration,
     deadline: std::time::Instant,
 ) -> Result<Value, String> {
-    let mut last_err = String::from("NVD 请求未发出");
+    let mut last_err = String::from("NVD 请求未完成");
     for attempt in 1..=5u32 {
         if std::time::Instant::now() >= deadline {
             return Err(format!("NVD 本轮时间预算已用尽：{last_err}"));
@@ -2548,8 +2548,11 @@ async fn sync_nvd(
         .unwrap_or_default();
     let mut cur = NvdCursor::parse(&raw_cursor);
     let now = chrono::Utc::now();
-    // 起点优先级：已完成水位（回退 24h 重叠）> 首次回填天数 > 全量（NVD 最早记录 1988）。
-    let mut from = if let Some(wm) = cur.wm {
+    // 起点优先级：窗口内断点（直接回到该窗口起点，保证 win 边界不漂移、页游标可续）
+    // > 已完成水位（回退 24h 重叠吸收 NVD 索引延迟）> 首次回填天数 > 全量（NVD 最早记录 1988）。
+    let mut from = if let Some(win) = cur.win {
+        win
+    } else if let Some(wm) = cur.wm {
         wm - chrono::Duration::hours(24)
     } else if backfill_days > 0 {
         now - chrono::Duration::days(backfill_days)
@@ -2591,6 +2594,10 @@ async fn sync_nvd(
                     cur.win = Some(win_start);
                     cur.idx = idx;
                     intel_sync_cursor_save(state, "nvd", &cur.encode());
+                    if e.contains("时间预算已用尽") {
+                        // 预算耗尽属于正常截断（不是故障）：按成功返回，下轮从断点续跑。
+                        return Ok((total, cur.encode()));
+                    }
                     return Err(e);
                 }
             };
@@ -2706,6 +2713,11 @@ async fn sync_nvd_fastlane(
             let v = match nvd_fetch_json(client, direct, &url, api_key, delay, deadline).await {
                 Ok(v) => v,
                 Err(e) => {
+                    if e.contains("时间预算已用尽") {
+                        // 预算耗尽属于正常截断：保留游标，下轮续跑。
+                        truncated = true;
+                        break;
+                    }
                     // 游标保留在上一个已完成窗口，下轮重试；本轮按失败上报（UI 可见原因）。
                     let msg = format!(
                         "NVD 快速通道窗口 {} 第 {} 页失败：{e}",
