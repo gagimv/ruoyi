@@ -1850,59 +1850,148 @@ fn intel_sync_state_upsert(
     }
 }
 
+/// 记录失败状态但**保留 cursor**：原实现在失败时把 cursor 写成空串，导致下一轮从 0 重爬、
+/// 永远追不上 NVD（历史现象：每轮都在 ~40 万偏移处超时，然后游标被清空重来）。
+fn intel_sync_state_fail(state: &AppState, source: &str, err: &str) {
+    let now = now_string();
+    let exists = state
+        .db
+        .query_i64(
+            "SELECT COUNT(*) FROM biz_vuln_sync_state WHERE source = ?",
+            &[json!(source)],
+        )
+        .unwrap_or(0);
+    if exists > 0 {
+        let _ = state.db.execute(
+            "UPDATE biz_vuln_sync_state SET last_sync = ?, last_count = 0, last_error = ?, ok = 0 WHERE source = ?",
+            &[json!(now), json!(err), json!(source)],
+        );
+    } else {
+        let _ = state.db.insert(
+            "biz_vuln_sync_state",
+            &[
+                ("source", json!(source)),
+                ("last_sync", json!(now)),
+                ("last_url", json!("")),
+                ("last_count", json!(0)),
+                ("last_error", json!(err)),
+                ("cursor", json!("")),
+                ("ok", json!(0)),
+                ("total_synced", json!(0)),
+            ],
+        );
+    }
+}
+
+/// 只更新游标（页级续传用，不动 last_sync/ok/错误状态）。
+fn intel_sync_cursor_save(state: &AppState, source: &str, cursor: &str) {
+    let exists = state
+        .db
+        .query_i64(
+            "SELECT COUNT(*) FROM biz_vuln_sync_state WHERE source = ?",
+            &[json!(source)],
+        )
+        .unwrap_or(0);
+    if exists > 0 {
+        let _ = state.db.execute(
+            "UPDATE biz_vuln_sync_state SET cursor = ? WHERE source = ?",
+            &[json!(cursor), json!(source)],
+        );
+    } else {
+        let _ = state.db.insert(
+            "biz_vuln_sync_state",
+            &[
+                ("source", json!(source)),
+                ("last_sync", json!(now_string())),
+                ("last_url", json!("")),
+                ("last_count", json!(0)),
+                ("last_error", json!("")),
+                ("cursor", json!(cursor)),
+                ("ok", json!(0)),
+                ("total_synced", json!(0)),
+            ],
+        );
+    }
+}
+
 /// 单条情报 upsert（按 cve 去重），返回是否写入成功。
+/// 富化字段（GHSA/EPSS/PoC/nuclei/CPE/版本区间/参考链接）只在显式提供且非空时覆盖，
+/// 避免 NVD 全量重同步把 GHSA / KEV / EPSS 等其它来源补上的字段清空。
 fn upsert_intel(state: &AppState, e: &Value) -> bool {
     let cve = body_str(e, "cve");
     if cve.is_empty() {
         return false;
     }
     let existing = match state.db.query_one(
-        "SELECT intel_id AS id FROM biz_vuln_intel WHERE cve = ?",
+        "SELECT intel_id AS id, source FROM biz_vuln_intel WHERE cve = ?",
         &[json!(cve)],
     ) {
         Ok(v) => v,
         Err(_) => return false,
     };
-    let cols = [
+    let sev = body_str(e, "severity");
+    let new_source = body_str(e, "source");
+    // KEV 标记只由 KEV 同步写入：NVD/GHSA 重同步不得把 CISA-KEV 来源覆盖回 NVD/GHSA，
+    // 否则「在野利用」标记与 KEV 计数会被全量重同步冲掉。
+    let old_source = existing
+        .as_ref()
+        .and_then(|r| r["source"].as_str())
+        .unwrap_or("")
+        .to_string();
+    let source_val = if old_source.to_lowercase().contains("kev")
+        && !new_source.to_lowercase().contains("kev")
+    {
+        old_source.clone()
+    } else {
+        new_source.clone()
+    };
+    let mut cols: Vec<(&str, Value)> = vec![
         ("title", json!(body_str(e, "title"))),
         (
             "severity",
-            json!(if body_str(e, "severity").is_empty() {
+            json!(if sev.is_empty() {
                 "medium".to_string()
             } else {
-                body_str(e, "severity")
+                sev
             }),
         ),
-        ("source", json!(body_str(e, "source"))),
+        ("source", json!(source_val)),
         ("published", json!(body_str(e, "published"))),
         ("summary", json!(body_str(e, "summary"))),
-        (
-            "poc_available",
-            json!(
-                e.get("pocAvailable")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-            ),
-        ),
-        (
-            "epss",
-            json!(e.get("epss").and_then(|v| v.as_f64()).unwrap_or(0.0)),
-        ),
-        ("ghsa", json!(body_str(e, "ghsa"))),
-        ("poc_url", json!(body_str(e, "pocUrl"))),
-        (
-            "references_json",
-            json!(e.get("references").cloned().unwrap_or(json!([]))),
-        ),
-        ("nuclei_template", json!(body_str(e, "nucleiTemplate"))),
-        ("version_start", json!(body_str(e, "versionStart"))),
-        ("version_end", json!(body_str(e, "versionEnd"))),
-        ("cpe", json!(body_str(e, "cpe"))),
         (
             "cvss",
             json!(e.get("cvss").and_then(|v| v.as_f64()).unwrap_or(0.0)),
         ),
     ];
+    if e.get("pocAvailable")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        cols.push(("poc_available", json!(true)));
+    }
+    for (key, col) in [
+        ("ghsa", "ghsa"),
+        ("pocUrl", "poc_url"),
+        ("nucleiTemplate", "nuclei_template"),
+        ("versionStart", "version_start"),
+        ("versionEnd", "version_end"),
+        ("cpe", "cpe"),
+    ] {
+        let s = body_str(e, key);
+        if !s.trim().is_empty() {
+            cols.push((col, json!(s)));
+        }
+    }
+    if let Some(epss) = e.get("epss").and_then(|v| v.as_f64()) {
+        if epss > 0.0 {
+            cols.push(("epss", json!(epss)));
+        }
+    }
+    if let Some(refs) = e.get("references").and_then(|v| v.as_array()) {
+        if !refs.is_empty() {
+            cols.push(("references_json", json!(Value::Array(refs.clone()))));
+        }
+    }
     if let Some(row) = existing {
         state
             .db
@@ -1914,11 +2003,302 @@ fn upsert_intel(state: &AppState, e: &Value) -> bool {
             )
             .is_ok()
     } else {
+        let has_poc = cols.iter().any(|(c, _)| *c == "poc_available");
         let mut all: Vec<(&str, Value)> = vec![("cve", json!(cve))];
-        all.extend_from_slice(&cols);
+        all.extend(cols);
+        if !has_poc {
+            all.push(("poc_available", json!(false)));
+        }
         all.push(("create_time", json!(now_string())));
         state.db.insert("biz_vuln_intel", &all).is_ok()
     }
+}
+
+/// NVD API 2.0 限速间隔（对齐原版 PageDelayFor）：匿名约 5 次/30s → 6.5s；带 apiKey 50 次/30s → 0.7s。
+fn nvd_page_delay(api_key: &str) -> std::time::Duration {
+    if api_key.trim().is_empty() {
+        std::time::Duration::from_millis(6500)
+    } else {
+        std::time::Duration::from_millis(700)
+    }
+}
+
+const NVD_API: &str = "https://services.nvd.nist.gov/rest/json/cves/2.0";
+/// NVD API 2.0 单次日期区间上限 120 天。
+const NVD_WINDOW_DAYS: i64 = 120;
+const NVD_PAGE_SIZE: i64 = 2000;
+
+/// NVD 同步游标（存 `biz_vuln_sync_state.cursor` 的 JSON）：
+/// - `wm`：已完成窗口的水位（RFC3339 UTC）；续跑时从 `wm - 24h` 开始（24h 重叠吸收 NVD 索引延迟）；
+/// - `win`/`idx`：窗口内分页续跑点（`win`=窗口起点，`idx`=下一个 startIndex）。
+///
+/// 旧版游标是裸 startIndex 数字（无日期过滤的偏移翻页，NVD 数据变动时会漏/重），语义不兼容，直接丢弃重建。
+#[derive(Debug, Clone, Default)]
+struct NvdCursor {
+    wm: Option<chrono::DateTime<chrono::Utc>>,
+    win: Option<chrono::DateTime<chrono::Utc>>,
+    idx: i64,
+}
+
+impl NvdCursor {
+    fn parse(raw: &str) -> Self {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return Self::default();
+        }
+        let parse_t = |s: &str| -> Option<chrono::DateTime<chrono::Utc>> {
+            chrono::DateTime::parse_from_rfc3339(s)
+                .ok()
+                .map(|d| d.with_timezone(&chrono::Utc))
+        };
+        if raw.starts_with('{') {
+            if let Ok(v) = serde_json::from_str::<Value>(raw) {
+                return Self {
+                    wm: v
+                        .get("wm")
+                        .and_then(|x| x.as_str())
+                        .and_then(parse_t),
+                    win: v
+                        .get("win")
+                        .and_then(|x| x.as_str())
+                        .and_then(parse_t),
+                    idx: v.get("idx").and_then(|x| x.as_i64()).unwrap_or(0).max(0),
+                };
+            }
+            return Self::default();
+        }
+        if let Some(t) = parse_t(raw) {
+            return Self {
+                wm: Some(t),
+                win: None,
+                idx: 0,
+            };
+        }
+        Self::default()
+    }
+    fn encode(&self) -> String {
+        let f = |t: &Option<chrono::DateTime<chrono::Utc>>| {
+            t.map(|x| x.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+                .unwrap_or_default()
+        };
+        json!({ "v": 2, "wm": f(&self.wm), "win": f(&self.win), "idx": self.idx }).to_string()
+    }
+}
+
+/// 一次 NVD 请求（带重试/退避/代理失败回退直连）：返回解析后的 JSON。
+/// 403/429 视为限速（匿名 5 次/30s），5xx/408 为瞬时故障；均按 Retry-After 或指数退避重试同一页。
+async fn nvd_fetch_json(
+    client: &reqwest::Client,
+    direct: Option<&reqwest::Client>,
+    url: &str,
+    api_key: &str,
+    deadline: std::time::Instant,
+) -> Result<Value, String> {
+    let mut last_err = String::from("NVD 请求未发出");
+    for attempt in 1..=5u32 {
+        if std::time::Instant::now() >= deadline {
+            return Err(format!("NVD 本轮时间预算已用尽：{last_err}"));
+        }
+        let mut send_err: Option<String> = None;
+        let mut resp_opt: Option<reqwest::Response> = None;
+        for c in std::iter::once(client).chain(direct) {
+            let mut req = c.get(url);
+            if !api_key.trim().is_empty() {
+                req = req.header("apiKey", api_key.trim());
+            }
+            match req.send().await {
+                Ok(r) => {
+                    resp_opt = Some(r);
+                    break;
+                }
+                Err(e) => {
+                    send_err = Some(e.to_string());
+                }
+            }
+        }
+        let resp = match resp_opt {
+            Some(r) => r,
+            None => {
+                last_err = format!("NVD 请求失败: {}", send_err.unwrap_or_default());
+                let wait =
+                    std::time::Duration::from_secs(5 * (1u64 << (attempt - 1).min(3)));
+                if std::time::Instant::now() + wait >= deadline {
+                    return Err(last_err);
+                }
+                tokio::time::sleep(wait).await;
+                continue;
+            }
+        };
+        let status = resp.status();
+        if status.is_success() {
+            return resp
+                .json::<Value>()
+                .await
+                .map_err(|e| format!("NVD 解析失败: {e}"));
+        }
+        let code = status.as_u16();
+        let retry_after = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        let body = resp.text().await.unwrap_or_default();
+        let snippet: String = body.trim().chars().take(200).collect();
+        last_err = if snippet.is_empty() {
+            format!("NVD HTTP {code}")
+        } else {
+            format!("NVD HTTP {code}: {snippet}")
+        };
+        let retryable = matches!(code, 403 | 408 | 425 | 429 | 500 | 502 | 503 | 504);
+        if !retryable {
+            return Err(last_err);
+        }
+        let backoff = retry_after.unwrap_or(6 * (1u64 << (attempt - 1).min(3)));
+        let wait = std::time::Duration::from_secs(backoff.clamp(1, 120));
+        if std::time::Instant::now() + wait >= deadline {
+            return Err(last_err);
+        }
+        tokio::time::sleep(wait).await;
+    }
+    Err(last_err)
+}
+
+/// 把 NVD API 2.0 的单条 cve 记录转成 `biz_vuln_intel` 的 upsert 入参
+/// （摘要/等级/CVSS/参考链接/CPE 影响范围与版本区间）。
+fn nvd_to_intel(cve: &Value) -> Option<Value> {
+    let id = cve.get("id").and_then(|x| x.as_str()).unwrap_or("").trim();
+    if id.is_empty() {
+        return None;
+    }
+    let summary = cve
+        .get("descriptions")
+        .and_then(|d| d.as_array())
+        .and_then(|a| {
+            a.iter()
+                .find(|x| x.get("lang").and_then(|l| l.as_str()) == Some("en"))
+        })
+        .and_then(|x| x.get("value").and_then(|s| s.as_str()))
+        .unwrap_or("")
+        .to_string();
+    let cvss = cve
+        .pointer("/metrics/cvssMetricV31/0/cvssData/baseScore")
+        .or_else(|| cve.pointer("/metrics/cvssMetricV30/0/cvssData/baseScore"))
+        .or_else(|| cve.pointer("/metrics/cvssMetricV2/0/cvssData/baseScore"))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let sev_raw = cve
+        .pointer("/metrics/cvssMetricV31/0/cvssData/baseSeverity")
+        .or_else(|| cve.pointer("/metrics/cvssMetricV30/0/cvssData/baseSeverity"))
+        .or_else(|| cve.pointer("/metrics/cvssMetricV2/0/cvssData/baseSeverity"))
+        .or_else(|| cve.pointer("/metrics/cvssMetricV2/0/baseSeverity"))
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let severity = if !sev_raw.is_empty() {
+        sev_raw
+    } else if cvss >= 9.0 {
+        "critical".to_string()
+    } else if cvss >= 7.0 {
+        "high".to_string()
+    } else if cvss >= 4.0 {
+        "medium".to_string()
+    } else if cvss > 0.0 {
+        "low".to_string()
+    } else {
+        "medium".to_string()
+    };
+    let published: String = cve
+        .get("published")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .chars()
+        .take(10)
+        .collect();
+    let mut refs: Vec<String> = Vec::new();
+    if let Some(list) = cve.get("references").and_then(|x| x.as_array()) {
+        for r in list {
+            if let Some(u) = r.get("url").and_then(|x| x.as_str()) {
+                if !u.is_empty() && !refs.iter().any(|x| x.as_str() == u) {
+                    refs.push(u.to_string());
+                }
+                if refs.len() >= 20 {
+                    break;
+                }
+            }
+        }
+    }
+    // CPE 影响范围：优先取带版本区间（versionStart/versionEnd）的 vulnerable 匹配项，否则取第一个。
+    let mut cpe = String::new();
+    let mut version_start = String::new();
+    let mut version_end = String::new();
+    let mut first_cpe = String::new();
+    if let Some(cfgs) = cve.get("configurations").and_then(|x| x.as_array()) {
+        'outer: for cfg in cfgs {
+            let Some(nodes) = cfg.get("nodes").and_then(|x| x.as_array()) else {
+                continue;
+            };
+            for node in nodes {
+                let Some(ms) = node.get("cpeMatch").and_then(|x| x.as_array()) else {
+                    continue;
+                };
+                for m in ms {
+                    if m.get("vulnerable").and_then(|x| x.as_bool()) != Some(true) {
+                        continue;
+                    }
+                    let crit = m.get("criteria").and_then(|x| x.as_str()).unwrap_or("");
+                    if crit.is_empty() {
+                        continue;
+                    }
+                    if first_cpe.is_empty() {
+                        first_cpe = crit.to_string();
+                    }
+                    let vs = m
+                        .get("versionStartIncluding")
+                        .or_else(|| m.get("versionStartExcluding"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("");
+                    let ve = m
+                        .get("versionEndIncluding")
+                        .or_else(|| m.get("versionEndExcluding"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("");
+                    if !vs.is_empty() || !ve.is_empty() {
+                        cpe = crit.to_string();
+                        version_start = vs.to_string();
+                        version_end = ve.to_string();
+                        break 'outer;
+                    }
+                }
+            }
+        }
+    }
+    if cpe.is_empty() {
+        cpe = first_cpe;
+    }
+    let mut e = json!({
+        "cve": id,
+        "title": summary.chars().take(80).collect::<String>(),
+        "severity": severity,
+        "source": "NVD",
+        "published": published,
+        "summary": summary,
+        "cvss": cvss,
+    });
+    if let Some(o) = e.as_object_mut() {
+        if !refs.is_empty() {
+            o.insert("references".into(), json!(refs));
+        }
+        if !cpe.is_empty() {
+            o.insert("cpe".into(), json!(cpe));
+        }
+        if !version_start.is_empty() {
+            o.insert("versionStart".into(), json!(version_start));
+        }
+        if !version_end.is_empty() {
+            o.insert("versionEnd".into(), json!(version_end));
+        }
+    }
+    Some(e)
 }
 
 fn build_intel_client(proxy: &str) -> Result<reqwest::Client, String> {
@@ -1985,10 +2365,21 @@ pub async fn run_vulnintel_sync(state: AppState, source: String) {
             return;
         }
     };
+    // 配了代理时额外准备一个直连客户端：代理对某个源不通时回退直连（对齐原版 fallback transport）。
+    let direct_client = if proxy.trim().is_empty() {
+        None
+    } else {
+        build_intel_client("").ok()
+    };
     let sources: Vec<String> = match source.as_str() {
         "nvd" | "kev" | "ghsa" | "nvd_fastlane" => vec![source.clone()],
         "epss" => vec!["epss".to_string()],
-        _ => vec!["kev".to_string(), "nvd".to_string(), "ghsa".to_string()],
+        _ => vec![
+            "kev".to_string(),
+            "nvd".to_string(),
+            "ghsa".to_string(),
+            "nvd_fastlane".to_string(),
+        ],
     };
     for src in &sources {
         if state.vulnintel_cancel.load(SeqCst) {
@@ -1997,8 +2388,30 @@ pub async fn run_vulnintel_sync(state: AppState, source: String) {
         *state.vulnintel_phase.lock() = format!("同步 {src}");
         let r: Result<(i64, String), String> = match src.as_str() {
             "kev" => sync_kev(&state, &client).await,
-            "nvd" | "nvd_fastlane" => {
-                sync_nvd(&state, &client, &api_key, backfill_days, deadline).await
+            "nvd" => {
+                sync_nvd(
+                    &state,
+                    &client,
+                    direct_client.as_ref(),
+                    &api_key,
+                    backfill_days,
+                    deadline,
+                )
+                .await
+            }
+            "nvd_fastlane" => {
+                // 快通道有独立预算：不能被 NVD 全量回填吃满主预算而饿死。
+                let fast_deadline =
+                    std::time::Instant::now() + std::time::Duration::from_secs(10 * 60);
+                sync_nvd_fastlane(
+                    &state,
+                    &client,
+                    direct_client.as_ref(),
+                    &api_key,
+                    7,
+                    fast_deadline,
+                )
+                .await
             }
             "ghsa" => sync_ghsa(&state, &client, &gh_token, deadline).await,
             "epss" => sync_epss(&state, &client, deadline).await,
@@ -2012,7 +2425,8 @@ pub async fn run_vulnintel_sync(state: AppState, source: String) {
                     .push("info", "vulnintel", &format!("{src} 同步完成：{count} 条"));
             }
             Err(e) => {
-                intel_sync_state_upsert(&state, src, false, 0, "", &e);
+                // 失败时保留 cursor（页级续传点已落库），不能清空重来。
+                intel_sync_state_fail(&state, src, &e);
                 state
                     .logs
                     .push("warn", "vulnintel", &format!("{src} 同步失败：{e}"));
@@ -2032,7 +2446,7 @@ pub async fn run_vulnintel_sync(state: AppState, source: String) {
                 );
             }
             Err(e) => {
-                intel_sync_state_upsert(&state, "epss", false, 0, "", &e);
+                intel_sync_state_fail(&state, "epss", &e);
                 state
                     .logs
                     .push("warn", "vulnintel", &format!("EPSS 导入失败：{e}"));
@@ -2087,14 +2501,17 @@ async fn sync_kev(state: &AppState, client: &reqwest::Client) -> Result<(i64, St
 async fn sync_nvd(
     state: &AppState,
     client: &reqwest::Client,
+    direct: Option<&reqwest::Client>,
     api_key: &str,
     backfill_days: i64,
     deadline: std::time::Instant,
 ) -> Result<(i64, String), String> {
     use std::sync::atomic::Ordering::SeqCst;
-    let per_page = 2000i64;
-    // 续传：上次超时未完成时保存了 cursor（下一个 startIndex）。
-    let resume: i64 = state
+    // 对齐原版：按 lastModifiedDate 的 ≤120 天窗口翻页（窗口内 startIndex 分页），
+    // 游标按「已完成窗口水位 + 窗口内页号」双水位落库；本轮被时间预算截断/网络抖动中断时，
+    // 下一轮从同一窗口同一页续跑，而不是从 0 重爬（旧实现无日期过滤按偏移翻页：NVD 数据变动
+    // 时会漏/重，且失败即清空游标导致每轮都在深偏移处超时、永远追不上）。
+    let raw_cursor = state
         .db
         .query_json(
             "SELECT cursor FROM biz_vuln_sync_state WHERE source = 'nvd'",
@@ -2105,122 +2522,237 @@ async fn sync_nvd(
             v.first()
                 .and_then(|r| r["cursor"].as_str().map(|s| s.to_string()))
         })
-        .and_then(|s| s.parse::<i64>().ok())
-        .unwrap_or(0);
-    let mut start = resume.max(0);
-    let mut total = 0i64;
-    let date_filter = if backfill_days > 0 {
-        let end = chrono::Utc::now();
-        let begin = end - chrono::Duration::days(backfill_days);
-        Some((
-            begin.format("%Y-%m-%dT%H:%M:%S.000Z").to_string(),
-            end.format("%Y-%m-%dT%H:%M:%S.000Z").to_string(),
-        ))
+        .unwrap_or_default();
+    let mut cur = NvdCursor::parse(&raw_cursor);
+    let now = chrono::Utc::now();
+    // 起点优先级：已完成水位（回退 24h 重叠）> 首次回填天数 > 全量（NVD 最早记录 1988）。
+    let mut from = if let Some(wm) = cur.wm {
+        wm - chrono::Duration::hours(24)
+    } else if backfill_days > 0 {
+        now - chrono::Duration::days(backfill_days)
     } else {
-        None
+        chrono::DateTime::parse_from_rfc3339("1988-01-01T00:00:00Z")
+            .map(|d| d.with_timezone(&chrono::Utc))
+            .unwrap_or(now - chrono::Duration::days(365 * 30))
     };
-    loop {
+    let delay = nvd_page_delay(api_key);
+    let mut total = 0i64;
+    while from < now {
         if state.vulnintel_cancel.load(SeqCst) || std::time::Instant::now() >= deadline {
             break;
         }
-        let mut url = format!(
-            "https://services.nvd.nist.gov/rest/json/cves/2.0?resultsPerPage={per_page}&startIndex={start}"
-        );
-        if let Some((b, e)) = &date_filter {
-            url.push_str(&format!("&pubStartDate={b}&pubEndDate={e}"));
-        }
-        let mut req = client.get(&url);
-        if !api_key.is_empty() {
-            req = req.header("apiKey", api_key);
-        }
-        let resp = req.send().await.map_err(|e| format!("NVD 请求失败: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("NVD HTTP {}", resp.status()));
-        }
-        let v: Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("NVD 解析失败: {e}"))?;
-        let tr = v.get("totalResults").and_then(|x| x.as_i64()).unwrap_or(0);
-        let arr = v
-            .get("vulnerabilities")
-            .and_then(|x| x.as_array())
-            .cloned()
-            .unwrap_or_default();
-        if arr.is_empty() {
-            start = 0;
-            break;
-        }
-        for item in &arr {
-            if state.vulnintel_cancel.load(SeqCst) {
+        let win_start = from;
+        let win_end = (win_start + chrono::Duration::days(NVD_WINDOW_DAYS)).min(now);
+        let mut idx = if cur.win == Some(win_start) {
+            cur.idx.max(0)
+        } else {
+            0
+        };
+        let mut window_done = false;
+        loop {
+            if state.vulnintel_cancel.load(SeqCst) || std::time::Instant::now() >= deadline {
                 break;
             }
-            if let Some(cve) = item.get("cve") {
-                let id = cve.get("id").and_then(|x| x.as_str()).unwrap_or("");
-                if id.is_empty() {
-                    continue;
+            let url = format!(
+                "{}?resultsPerPage={}&startIndex={}&lastModStartDate={}&lastModEndDate={}",
+                NVD_API,
+                NVD_PAGE_SIZE,
+                idx,
+                win_start.format("%Y-%m-%dT%H:%M:%S.000Z"),
+                win_end.format("%Y-%m-%dT%H:%M:%S.000Z"),
+            );
+            let v = match nvd_fetch_json(client, direct, &url, api_key, deadline).await {
+                Ok(v) => v,
+                Err(e) => {
+                    // 页级续传点已保存：下一轮从同一窗口同一页继续。
+                    cur.win = Some(win_start);
+                    cur.idx = idx;
+                    intel_sync_cursor_save(state, "nvd", &cur.encode());
+                    return Err(e);
                 }
-                let summary = cve
-                    .get("descriptions")
-                    .and_then(|d| d.as_array())
-                    .and_then(|a| {
-                        a.iter()
-                            .find(|x| x.get("lang").and_then(|l| l.as_str()) == Some("en"))
-                    })
-                    .and_then(|x| x.get("value").and_then(|s| s.as_str()))
-                    .unwrap_or("")
-                    .to_string();
-                let severity = cve
-                    .pointer("/metrics/cvssMetricV31/0/cvssData/baseSeverity")
-                    .or_else(|| cve.pointer("/metrics/cvssMetricV2/0/baseSeverity"))
-                    .and_then(|s| s.as_str())
-                    .unwrap_or("medium")
-                    .to_lowercase();
-                let cvss = cve
-                    .pointer("/metrics/cvssMetricV31/0/cvssData/baseScore")
-                    .and_then(|v| v.as_f64())
-                    .or_else(|| {
-                        cve.pointer("/metrics/cvssMetricV2/0/cvssData/baseScore")
-                            .and_then(|v| v.as_f64())
-                    })
-                    .unwrap_or(0.0);
-                let published = cve
-                    .get("published")
-                    .and_then(|s| s.as_str())
-                    .unwrap_or("")
-                    .chars()
-                    .take(10)
-                    .collect::<String>();
-                let e = json!({
-                    "cve": id,
-                    "title": summary.chars().take(80).collect::<String>(),
-                    "severity": severity,
-                    "source": "NVD",
-                    "published": published,
-                    "summary": summary,
-                    "pocAvailable": false,
-                    "cvss": cvss
-                });
-                if upsert_intel(state, &e) {
-                    total += 1;
+            };
+            let tr = v.get("totalResults").and_then(|x| x.as_i64()).unwrap_or(0);
+            let arr = v
+                .get("vulnerabilities")
+                .and_then(|x| x.as_array())
+                .cloned()
+                .unwrap_or_default();
+            for item in &arr {
+                if state.vulnintel_cancel.load(SeqCst) {
+                    break;
+                }
+                if let Some(cve) = item.get("cve") {
+                    if let Some(e) = nvd_to_intel(cve) {
+                        if upsert_intel(state, &e) {
+                            total += 1;
+                        }
+                    }
                 }
             }
+            idx += NVD_PAGE_SIZE;
+            cur.win = Some(win_start);
+            cur.idx = idx;
+            intel_sync_cursor_save(state, "nvd", &cur.encode());
+            if arr.is_empty() || idx >= tr {
+                window_done = true;
+                break;
+            }
+            let remain = deadline.saturating_duration_since(std::time::Instant::now());
+            if remain <= delay {
+                break;
+            }
+            tokio::time::sleep(delay).await;
         }
-        start += per_page;
-        if start >= tr {
-            start = 0;
+        if !window_done {
             break;
         }
-        // NVD 限速：无 key 5 次/30s（每页间隔 6s）；有 key 50 次/30s。
-        let wait = if api_key.is_empty() { 6 } else { 1 };
-        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+        cur.wm = Some(win_end);
+        cur.win = None;
+        cur.idx = 0;
+        intel_sync_cursor_save(state, "nvd", &cur.encode());
+        from = win_end;
     }
-    let cursor = if start > 0 {
-        start.to_string()
-    } else {
-        String::new()
-    };
-    Ok((total, cursor))
+    if from >= now {
+        // 全量/增量窗口全部跑完：水位推进到当前时间，下次只回溯 24h 增量。
+        cur.wm = Some(now);
+        cur.win = None;
+        cur.idx = 0;
+        intel_sync_cursor_save(state, "nvd", &cur.encode());
+    }
+    Ok((total, cur.encode()))
+}
+
+/// 「近期高危快通道」：按 publishedDate 小窗口拉刚披露的高危漏洞（CVSS≥9.0 或 critical），
+/// 与主同步共用限速节奏但游标独立（source = `nvd_fastlane`），不干扰主同步的 lastModified 水位。
+async fn sync_nvd_fastlane(
+    state: &AppState,
+    client: &reqwest::Client,
+    direct: Option<&reqwest::Client>,
+    api_key: &str,
+    window_days: i64,
+    deadline: std::time::Instant,
+) -> Result<(i64, String), String> {
+    use std::sync::atomic::Ordering::SeqCst;
+    // 窗口下限 7 天：实测 NVD 对 1~3 天的新记录窗口查询很慢（还在索引），7 天更稳。
+    let window_days = window_days.clamp(7, 30);
+    let raw_cursor = state
+        .db
+        .query_json(
+            "SELECT cursor FROM biz_vuln_sync_state WHERE source = 'nvd_fastlane'",
+            &[],
+        )
+        .ok()
+        .and_then(|v| {
+            v.first()
+                .and_then(|r| r["cursor"].as_str().map(|s| s.to_string()))
+        })
+        .unwrap_or_default();
+    let now = chrono::Utc::now();
+    let mut wm = chrono::DateTime::parse_from_rfc3339(raw_cursor.trim())
+        .ok()
+        .map(|d| d.with_timezone(&chrono::Utc));
+    let from = wm
+        .map(|t| t - chrono::Duration::hours(12))
+        .unwrap_or_else(|| now - chrono::Duration::days(window_days));
+    let delay = nvd_page_delay(api_key);
+    let page_size = 1000i64;
+    let max_pages = 60i64;
+    let mut pages = 0i64;
+    let mut total = 0i64;
+    let mut win_start = from;
+    let mut truncated = false;
+    let mut failed: Option<String> = None;
+    while win_start < now {
+        if state.vulnintel_cancel.load(SeqCst) || std::time::Instant::now() >= deadline {
+            truncated = true;
+            break;
+        }
+        let win_end = (win_start + chrono::Duration::days(window_days)).min(now);
+        let mut idx = 0i64;
+        loop {
+            if pages >= max_pages
+                || state.vulnintel_cancel.load(SeqCst)
+                || std::time::Instant::now() >= deadline
+            {
+                truncated = true;
+                break;
+            }
+            let url = format!(
+                "{}?resultsPerPage={}&startIndex={}&pubStartDate={}&pubEndDate={}",
+                NVD_API,
+                page_size,
+                idx,
+                win_start.format("%Y-%m-%dT%H:%M:%S.000Z"),
+                win_end.format("%Y-%m-%dT%H:%M:%S.000Z"),
+            );
+            let v = match nvd_fetch_json(client, direct, &url, api_key, deadline).await {
+                Ok(v) => v,
+                Err(e) => {
+                    // 游标保留在上一个已完成窗口，下轮重试；本轮按失败上报（UI 可见原因）。
+                    let msg = format!(
+                        "NVD 快速通道窗口 {} 第 {} 页失败：{e}",
+                        win_start.format("%Y-%m-%d"),
+                        idx
+                    );
+                    state.logs.push("warn", "vulnintel", &msg);
+                    failed = Some(msg);
+                    break;
+                }
+            };
+            let tr = v.get("totalResults").and_then(|x| x.as_i64()).unwrap_or(0);
+            let arr = v
+                .get("vulnerabilities")
+                .and_then(|x| x.as_array())
+                .cloned()
+                .unwrap_or_default();
+            if arr.is_empty() {
+                break;
+            }
+            pages += 1;
+            for item in &arr {
+                if state.vulnintel_cancel.load(SeqCst) {
+                    break;
+                }
+                if let Some(cve) = item.get("cve") {
+                    if let Some(e) = nvd_to_intel(cve) {
+                        let sev = e["severity"].as_str().unwrap_or("");
+                        let cvss = e["cvss"].as_f64().unwrap_or(0.0);
+                        if sev == "critical" || cvss >= 9.0 {
+                            if upsert_intel(state, &e) {
+                                total += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            idx += page_size;
+            if idx >= tr {
+                break;
+            }
+            let remain = deadline.saturating_duration_since(std::time::Instant::now());
+            if remain <= delay {
+                truncated = true;
+                break;
+            }
+            tokio::time::sleep(delay).await;
+        }
+        if failed.is_some() || truncated {
+            break;
+        }
+        wm = Some(win_end);
+        win_start = win_end;
+    }
+    if failed.is_none() && !truncated && win_start >= now {
+        wm = Some(now);
+    }
+    let cur = wm
+        .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .unwrap_or_default();
+    intel_sync_cursor_save(state, "nvd_fastlane", &cur);
+    if let Some(e) = failed {
+        return Err(e);
+    }
+    Ok((total, cur))
 }
 
 async fn sync_ghsa(
@@ -2230,9 +2762,24 @@ async fn sync_ghsa(
     deadline: std::time::Instant,
 ) -> Result<(i64, String), String> {
     use std::sync::atomic::Ordering::SeqCst;
-    let mut page = 1i64;
+    // 续传：上次停在的页码（cursor 存的是下一页），没有则从第 1 页开始。
+    let mut page = state
+        .db
+        .query_json(
+            "SELECT cursor FROM biz_vuln_sync_state WHERE source = 'ghsa'",
+            &[],
+        )
+        .ok()
+        .and_then(|v| {
+            v.first()
+                .and_then(|r| r["cursor"].as_str().map(|s| s.to_string()))
+        })
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(1)
+        .max(1);
     let mut total = 0i64;
-    let mut cursor = String::new();
+    // cursor 始终指向「尚未处理完的当前页」，被限速/取消/预算打断时下次从该页续传。
+    let mut cursor = page.to_string();
     loop {
         if state.vulnintel_cancel.load(SeqCst) || std::time::Instant::now() >= deadline {
             break;

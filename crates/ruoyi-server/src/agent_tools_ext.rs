@@ -322,14 +322,22 @@ pub(super) fn extra_tool_specs() -> Vec<Value> {
         // ---------------- 漏洞情报 ----------------
         tool(
             "get_vuln",
-            "Get full vulnerability intel detail by CVE or intel_id (CVSS, EPSS, GHSA, KEV, PoC URL, references, nuclei template).",
-            json!({"cve": {"type": "string"}, "intel_id": {"type": "integer"}}),
+            "取单条公开已知漏洞的完整详情（NVD/KEV/GHSA/EPSS）：英文原始描述、CVSS 评分、EPSS 利用概率、是否 KEV 在野利用、GHSA 编号、cpe（NVD 影响范围原文，含 versionStart/versionEnd 版本区间）、references（利用/公告/补丁链接）、PoC 地址与 nuclei 模板。用它判断目标版本是否命中、去哪找现成利用。",
+            json!({
+                "cve": {"type": "string", "description": "CVE 编号，如 CVE-2021-41773"},
+                "cve_id": {"type": "string", "description": "cve 的别名"},
+                "intel_id": {"type": "integer", "description": "情报库内部 ID（可选，与 cve 二选一）"},
+                "keyword": {"type": "string", "description": "关键词（可选，按 CVE/标题/摘要模糊查）"}
+            }),
             &[],
         ),
         tool(
             "search_recent_critical",
-            "List recently disclosed critical vulnerabilities (CVSS >= 9.0 or critical severity), newest first.",
-            json!({"limit": {"type": "integer"}, "days": {"type": "integer"}}),
+            "查最近披露的高危漏洞（CVSS≥9.0 或 critical 或 CISA KEV 在野利用），按披露时间倒序。扫到组件/资产指纹后可直接问「最近出了什么高危」，不需要事先知道 CVE 号；版本区间未确认（新披露 CVE 常未填）不代表不受影响，需用 get_vuln 查厂商公告确认。",
+            json!({
+                "days": {"type": "integer", "description": "回看天数（默认 7，最大 90；刚披露的漏洞用 3~14 即可）"},
+                "limit": {"type": "integer", "description": "返回条数上限（默认 20，最大 100）"}
+            }),
             &[],
         ),
         tool(

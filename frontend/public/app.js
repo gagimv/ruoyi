@@ -3423,7 +3423,7 @@ views.sync = async (el) => {
     nvd: "NVD(CVE 全量/增量)",
     kev: "CISA KEV(在野利用)",
     ghsa: "GitHub Advisory(版本区间补充)",
-    nvd_fastlane: "nvd_fastlane",
+    nvd_fastlane: "NVD 快速通道(近期高危)",
     epss: "EPSS",
   };
   const fmtNum = (n) => Number(n || 0).toLocaleString("en-US");

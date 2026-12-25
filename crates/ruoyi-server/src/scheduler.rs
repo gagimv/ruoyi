@@ -537,7 +537,21 @@ pub fn auto_vulnintel_sync(state: &AppState) {
         )
         .unwrap_or(0);
     if recent_ok > 0 {
-        return;
+        // 例外：NVD 上次失败且已超过 15 分钟 → 允许重试，不等满 6 小时
+        // （其它源成功不代表 NVD 成功；失败游标已保留，重试会从断点续跑）。
+        let retry_cutoff = (chrono::Local::now() - chrono::Duration::minutes(15))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        let nvd_retry = state
+            .db
+            .query_i64(
+                "SELECT COUNT(*) FROM biz_vuln_sync_state WHERE source IN ('nvd', 'nvd_fastlane') AND ok = 0 AND last_sync > ? AND last_sync <= ?",
+                &[json!(cutoff_6h), json!(retry_cutoff)],
+            )
+            .unwrap_or(0);
+        if nvd_retry == 0 {
+            return;
+        }
     }
     if crate::routes::platform2::start_vulnintel_sync(state, "all".to_string()) {
         state.logs.push(

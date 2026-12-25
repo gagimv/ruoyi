@@ -350,7 +350,7 @@ impl AgentToolExecutor {
 
     pub(super) fn tool_get_vuln(&self, args: &Value) -> Result<String, String> {
         let intel_id = a_i64(args, "intel_id");
-        let cve = a_str(args, "cve");
+        let cve = a_str_any(args, &["cve", "cve_id", "cveId"]);
         let kw = a_str(args, "keyword");
         let cols = "intel_id AS intelId, cve, title, severity, source, published, summary, poc_available AS pocAvailable, version_start AS versionStart, version_end AS versionEnd, cpe, cvss, matched_assets AS matchedAssets, epss, ghsa, poc_url AS pocUrl, references_json AS referencesJson, nuclei_template AS nucleiTemplate, create_time AS createTime";
         let row = if intel_id > 0 {
@@ -416,17 +416,22 @@ impl AgentToolExecutor {
 
     pub(super) fn tool_search_recent_critical(&self, args: &Value) -> Result<String, String> {
         let limit = a_limit(args, 20, 100);
-        let days = a_i64(args, "days");
+        // 对齐原版：默认回看 7 天，最大 90 天；KEV 在野利用条目无论分数一并纳入。
+        let mut days = a_i64(args, "days");
+        if days <= 0 {
+            days = 7;
+        }
+        if days > 90 {
+            days = 90;
+        }
         let mut sql = String::from(
-            "SELECT intel_id AS intelId, cve, title, severity, source, published, summary, poc_available AS pocAvailable, cvss, epss, ghsa, poc_url AS pocUrl, version_start AS versionStart, version_end AS versionEnd FROM biz_vuln_intel WHERE (LOWER(severity) = 'critical' OR cvss >= 9.0)",
+            "SELECT intel_id AS intelId, cve, title, severity, source, published, summary, poc_available AS pocAvailable, cvss, epss, ghsa, poc_url AS pocUrl, version_start AS versionStart, version_end AS versionEnd, cpe FROM biz_vuln_intel WHERE (LOWER(severity) = 'critical' OR cvss >= 9.0 OR source ILIKE '%KEV%')",
         );
         let mut params: Vec<Value> = vec![];
-        if days > 0 {
-            sql.push_str(" AND (published IS NULL OR published = '' OR published >= to_char(CURRENT_DATE - make_interval(days => ?::int), 'YYYY-MM-DD'))");
-            params.push(json!(days));
-        }
+        sql.push_str(" AND (published IS NULL OR published = '' OR published >= to_char(CURRENT_DATE - make_interval(days => ?::int), 'YYYY-MM-DD'))");
+        params.push(json!(days));
         sql.push_str(
-            " ORDER BY published DESC NULLS LAST, cvss DESC NULLS LAST, intel_id DESC LIMIT ?",
+            " ORDER BY (source ILIKE '%KEV%') DESC, published DESC NULLS LAST, cvss DESC NULLS LAST, intel_id DESC LIMIT ?",
         );
         params.push(json!(limit));
         let rows = self
@@ -446,9 +451,20 @@ impl AgentToolExecutor {
                 r
             })
             .collect();
+        let note = if rows.is_empty() {
+            "最近窗口内情报库没有新的高危漏洞（收录条件：CVSS≥9.0 / critical / CISA KEV）；可加大 days 或改用 search_vulns 按组件查"
+        } else {
+            "kev=true 优先（已在野利用）；versionStart/versionEnd 为空或未确认不代表不受影响（新披露 CVE 常未填区间），用 get_vuln(cve=...) 看参考链接与厂商公告确认受影响版本，再实测验证"
+        };
         Ok(wrap_untrusted(
             "search_recent_critical",
-            &json!({ "total": rows.len(), "vulns": rows }).to_string(),
+            &json!({
+                "days": days,
+                "total": rows.len(),
+                "vulns": rows,
+                "note": note,
+            })
+            .to_string(),
         ))
     }
 
