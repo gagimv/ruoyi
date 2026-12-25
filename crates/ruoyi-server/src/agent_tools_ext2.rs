@@ -428,8 +428,11 @@ impl AgentToolExecutor {
             "SELECT intel_id AS intelId, cve, title, severity, source, published, summary, poc_available AS pocAvailable, cvss, epss, ghsa, poc_url AS pocUrl, version_start AS versionStart, version_end AS versionEnd, cpe FROM biz_vuln_intel WHERE (LOWER(severity) = 'critical' OR cvss >= 9.0 OR source ILIKE '%KEV%')",
         );
         let mut params: Vec<Value> = vec![];
-        sql.push_str(" AND (published IS NULL OR published = '' OR published >= to_char(CURRENT_DATE - make_interval(days => ?::int), 'YYYY-MM-DD'))");
-        params.push(json!(days));
+        // days 已钳制在 7..=90，直接内联整数（PG 的 CURRENT_DATE - int 合法；用 ?::int 占位符会因
+        // 驱动按 bigint 绑定而报类型不匹配）。
+        sql.push_str(&format!(
+            " AND (published IS NULL OR published = '' OR published >= to_char(CURRENT_DATE - {days}, 'YYYY-MM-DD'))"
+        ));
         sql.push_str(
             " ORDER BY (source ILIKE '%KEV%') DESC, published DESC NULLS LAST, cvss DESC NULLS LAST, intel_id DESC LIMIT ?",
         );

@@ -595,7 +595,12 @@ async fn ext_tools_all_real_implementations() {
     assert_eq!(v["cve"], "CVE-2026-99999", "{v}");
     assert!(v["references"].is_array(), "{v}");
     assert_eq!(v["pocAvailable"], true, "{v}");
-    let v = run(&ex, "search_recent_critical", json!({"limit": 10})).await;
+    let v = run(
+        &ex,
+        "search_recent_critical",
+        json!({"limit": 10, "days": 30}),
+    )
+    .await;
     assert!(v["total"].as_i64().unwrap_or(0) >= 1, "{v}");
     let v = run(
         &ex,
