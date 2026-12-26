@@ -336,6 +336,12 @@ pub fn protocol_hint(format: &str, base_url: &str, model: &str) -> (String, Stri
             "该地址以 /anthropic 结尾，通常走 Anthropic 协议".into(),
         );
     }
+    if path.ends_with("/responses") && fmt != "openai-responses" {
+        return (
+            "openai-responses".into(),
+            "该地址以 /responses 结尾，通常走 OpenAI Responses 协议".into(),
+        );
+    }
     if host == "api.anthropic.com" && fmt != "anthropic" {
         return ("anthropic".into(), "这是 Anthropic 官方地址".into());
     }
@@ -345,6 +351,12 @@ pub fn protocol_hint(format: &str, base_url: &str, model: &str) -> (String, Stri
     let m = model.trim().to_lowercase();
     if m.starts_with("claude") && fmt != "anthropic" {
         return ("anthropic".into(), "模型名以 claude 开头".into());
+    }
+    if m.starts_with("codex") && fmt != "openai-responses" {
+        return (
+            "openai-responses".into(),
+            "Codex 系模型通常走 OpenAI Responses 协议".into(),
+        );
     }
     if (m.starts_with("gpt-") || m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4"))
         && fmt == "anthropic"
@@ -657,6 +669,18 @@ pub fn humanize_check_error(status: Option<i64>, error: &str) -> (String, String
             "API Key 无效或已过期：到厂商控制台确认 Key".into(),
         );
     }
+    if e.contains("/responses")
+        && (e.contains("仅开放")
+            || e.contains("仅支持")
+            || e.contains("only")
+            || e.contains("切换")
+            || e.contains("switch"))
+    {
+        return (
+            "path_or_format".into(),
+            "该网关仅开放 OpenAI Responses 协议（/v1/responses）：请把协议切换为「Responses 协议」（openai-responses）后重试".into(),
+        );
+    }
     if code == 404 || e.contains("404") || e.contains("not found") {
         return (
             "path_or_format".into(),
@@ -711,6 +735,17 @@ mod tests {
     fn protocol_hint_claude() {
         let (f, _) = protocol_hint("openai", "https://api.x.com/v1", "claude-opus-4-8");
         assert_eq!(f, "anthropic");
+    }
+
+    #[test]
+    fn protocol_hint_and_triage_responses() {
+        let (f, _) = protocol_hint("openai", "https://api.x.com/v1/responses", "gpt-x");
+        assert_eq!(f, "openai-responses");
+        let (c, _) = humanize_check_error(
+            Some(400),
+            "本站当前仅开放 OpenAI Responses 协议（/v1/responses）",
+        );
+        assert_eq!(c, "path_or_format");
     }
 
     #[test]

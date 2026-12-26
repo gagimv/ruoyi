@@ -239,68 +239,108 @@ async fn probe_chat(
     user_agent: &str,
     session_header_key: &str,
 ) -> (bool, String) {
-    let client = match build_client(proxy, 12) {
+    let client = match build_client(proxy, 30) {
         Ok(c) => c,
         Err(e) => return (false, e),
     };
     let fmt = k::normalize_format(format);
-    let b = base.trim().trim_end_matches('/');
-    let (url, body) = if fmt == "anthropic" {
-        (
-            format!("{b}/v1/messages"),
-            json!({
-                "model": model,
-                "max_tokens": 8,
-                "messages": [{"role": "user", "content": "ping"}]
-            }),
-        )
+    let mut b = base.trim().trim_end_matches('/');
+    if let Some(x) = b.strip_suffix("/chat/completions") {
+        b = x.trim_end_matches('/');
+    } else if let Some(x) = b.strip_suffix("/responses") {
+        b = x.trim_end_matches('/');
+    } else if let Some(x) = b.strip_suffix("/v1/messages") {
+        b = x.trim_end_matches('/');
+    }
+    let anthropic_base = base.trim().trim_end_matches('/');
+    let anthropic_url = if anthropic_base.ends_with("/v1/messages") {
+        anthropic_base.to_string()
     } else {
-        (
-            format!("{b}/chat/completions"),
-            json!({
-                "model": model,
-                "max_tokens": 8,
-                "stream": false,
-                "messages": [{"role": "user", "content": "ping"}]
-            }),
-        )
+        format!("{anthropic_base}/v1/messages")
     };
-    let mut req = client.post(&url).json(&body);
-    if fmt == "anthropic" {
-        req = req
-            .header("x-api-key", api_key)
-            .header("anthropic-version", "2023-06-01");
-    } else {
-        req = req.header("Authorization", format!("Bearer {api_key}"));
-    }
-    if !user_agent.trim().is_empty() {
-        req = req.header("User-Agent", user_agent.trim());
-    }
-    if !session_header_key.trim().is_empty() {
-        if let (Ok(name), Ok(val)) = (
-            reqwest::header::HeaderName::from_bytes(session_header_key.trim().as_bytes()),
-            reqwest::header::HeaderValue::from_str(&uuid::Uuid::new_v4().to_string()),
-        ) {
-            req = req.header(name, val);
+    let chat_url = format!("{b}/chat/completions");
+    let responses_url = format!("{b}/responses");
+    let chat_body = json!({
+        "model": model,
+        "max_tokens": 64,
+        "stream": false,
+        "messages": [{"role": "user", "content": "ping"}]
+    });
+    let responses_body = json!({
+        "model": model,
+        "instructions": "You are a connectivity probe. Reply with OK only.",
+        "input": [{"role": "user", "content": [{"type": "input_text", "text": "ping"}]}],
+        "max_output_tokens": 512,
+        "store": false,
+        "stream": false
+    });
+    let anthropic_body = json!({
+        "model": model,
+        "max_tokens": 16,
+        "messages": [{"role": "user", "content": "ping"}]
+    });
+    let send_once = |url: String, body: Value, is_anthropic: bool| {
+        let mut req = client.post(&url).json(&body);
+        if is_anthropic {
+            req = req
+                .header("x-api-key", api_key)
+                .header("anthropic-version", "2023-06-01");
+        } else {
+            req = req.header("Authorization", format!("Bearer {api_key}"));
         }
-    }
-    match req.send().await {
-        Ok(resp) => {
-            let ok_status = resp.status().is_success();
-            let code = resp.status().as_u16() as i64;
-            let text = resp.text().await.unwrap_or_default();
-            if ok_status {
-                (true, String::new())
-            } else {
-                let snippet: String = text.chars().take(200).collect();
-                (
-                    false,
-                    k::sanitize_error(&format!("HTTP {code}: {snippet}"), api_key),
-                )
+        if !user_agent.trim().is_empty() {
+            req = req.header("User-Agent", user_agent.trim());
+        }
+        if !session_header_key.trim().is_empty() {
+            if let (Ok(name), Ok(val)) = (
+                reqwest::header::HeaderName::from_bytes(session_header_key.trim().as_bytes()),
+                reqwest::header::HeaderValue::from_str(&uuid::Uuid::new_v4().to_string()),
+            ) {
+                req = req.header(name, val);
             }
         }
-        Err(e) => (false, k::sanitize_error(&e.to_string(), api_key)),
+        async move {
+            match req.send().await {
+                Ok(resp) => {
+                    let code = resp.status().as_u16() as i64;
+                    let ok_status = resp.status().is_success();
+                    let text = resp.text().await.unwrap_or_default();
+                    if ok_status {
+                        (true, String::new(), String::new(), code)
+                    } else {
+                        let snippet: String = text.chars().take(200).collect();
+                        (
+                            false,
+                            k::sanitize_error(&format!("HTTP {code}: {snippet}"), api_key),
+                            text,
+                            code,
+                        )
+                    }
+                }
+                Err(e) => (
+                    false,
+                    k::sanitize_error(&e.to_string(), api_key),
+                    String::new(),
+                    0,
+                ),
+            }
+        }
+    };
+    if fmt == "anthropic" {
+        let (ok, err, _, _) = send_once(anthropic_url, anthropic_body, true).await;
+        return (ok, err);
     }
+    if fmt == "openai-responses" {
+        let (ok, err, _, _) = send_once(responses_url, responses_body, false).await;
+        return (ok, err);
+    }
+    let (ok, err, raw, code) = send_once(chat_url, chat_body, false).await;
+    if !ok && (code == 400 || code == 404) && ruoyi_harness::provider::is_responses_only_error(&raw)
+    {
+        let (ok2, err2, _, _) = send_once(responses_url, responses_body, false).await;
+        return (ok2, err2);
+    }
+    (ok, err)
 }
 
 /// POST /business/llm/probe — 自动探测可用组合（当前协议 + 备选协议 + 归一地址 + chat 实测）
@@ -335,8 +375,15 @@ pub async fn llm_probe(
             combos.push((provider.to_string(), b));
         }
     };
-    for b in k::base_candidates(&primary, &base).into_iter().take(2) {
+    for (idx, b) in k::base_candidates(&primary, &base)
+        .into_iter()
+        .take(2)
+        .enumerate()
+    {
         add(&primary, &b);
+        if idx == 0 && primary != "openai-responses" {
+            add("openai-responses", &b);
+        }
     }
     let (suggested, _) = k::protocol_hint(&primary, &base, &model);
     if !suggested.is_empty() && suggested != primary {

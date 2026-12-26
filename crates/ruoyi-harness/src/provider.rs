@@ -226,7 +226,7 @@ impl ModelProvider for MockProvider {
 /// 通道级请求选项（对齐 `agent.Config`：协议 / 代理 / UA / 输出上限 / 思考参数）。
 #[derive(Debug, Clone, Default)]
 pub struct ProviderConfig {
-    /// openai（默认）| anthropic
+    /// openai（默认，/chat/completions）| openai-responses（/responses）| anthropic（/messages）
     pub format: String,
     /// 仅 LLM 出站请求走的代理（http/https/socks5，可含 user:pass@）
     pub proxy: String,
@@ -294,6 +294,150 @@ impl OpenAiCompatProvider {
     fn format(&self) -> String {
         let f = self.cfg.format.trim().to_lowercase();
         if f.is_empty() { "openai".into() } else { f }
+    }
+
+    fn is_responses(&self) -> bool {
+        matches!(
+            self.format().as_str(),
+            "openai-responses" | "openai_responses" | "responses"
+        )
+    }
+
+    /// 归一 Base URL 到 `<base>/responses`：兼容传 `<base>`、`.../chat/completions` 或完整 `.../responses`。
+    fn responses_url(&self) -> String {
+        let mut b = self.base_url.trim().trim_end_matches('/');
+        if let Some(x) = b.strip_suffix("/chat/completions") {
+            b = x.trim_end_matches('/');
+        } else if let Some(x) = b.strip_suffix("/responses") {
+            b = x.trim_end_matches('/');
+        }
+        format!("{b}/responses")
+    }
+
+    /// OpenAI Responses 协议（`/v1/responses`）：支持非流式与 SSE 流式，解析文本 / function_call / usage。
+    async fn complete_responses(
+        &self,
+        req: &ModelRequest,
+        tx: Option<tokio::sync::mpsc::Sender<String>>,
+    ) -> Result<ModelResponse, String> {
+        let url = self.responses_url();
+        let stream = tx.is_some();
+        let body = build_responses_body(&self.model, req, stream, &self.cfg);
+        let mut rb = self
+            .client
+            .post(&url)
+            .bearer_auth(&self.api_key)
+            .header(
+                "Accept",
+                if stream {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                },
+            )
+            .json(&body);
+        if !self.cfg.user_agent.trim().is_empty() {
+            rb = rb.header("User-Agent", self.cfg.user_agent.trim());
+        }
+        let resp = rb.send().await.map_err(|e| format!("LLM 请求失败: {e}"))?;
+        let status = resp.status();
+        if !stream {
+            let text = resp
+                .text()
+                .await
+                .map_err(|e| format!("LLM 响应读取失败: {e}"))?;
+            if !status.is_success() {
+                return Err(format!(
+                    "LLM 网关返回 HTTP {}（/responses）: {}",
+                    status.as_u16(),
+                    truncate(&text, 400)
+                ));
+            }
+            let v: Value =
+                serde_json::from_str(&text).map_err(|e| format!("LLM 响应非 JSON: {e}"))?;
+            return parse_responses_value(&v);
+        }
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(format!(
+                "LLM 网关返回 HTTP {}（/responses）: {}",
+                status.as_u16(),
+                truncate(&text, 400)
+            ));
+        }
+        use futures_util::StreamExt;
+        let mut stream_bytes = resp.bytes_stream();
+        let mut buf = String::new();
+        let mut content = String::new();
+        let mut completed: Option<Value> = None;
+        let mut stream_err = String::new();
+        while let Some(chunk) = stream_bytes.next().await {
+            let bytes = chunk.map_err(|e| format!("LLM 流读取失败: {e}"))?;
+            buf.push_str(&String::from_utf8_lossy(&bytes));
+            while let Some(pos) = buf.find('\n') {
+                let line = buf[..pos].trim().trim_end_matches('\r').to_string();
+                buf.drain(..pos + 1);
+                let Some(data) = line.strip_prefix("data:") else {
+                    continue;
+                };
+                let data = data.trim();
+                if data.is_empty() || data == "[DONE]" {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(data) else {
+                    continue;
+                };
+                match v.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+                    "response.output_text.delta" => {
+                        if let Some(d) = v.get("delta").and_then(|d| d.as_str()) {
+                            if !d.is_empty() {
+                                content.push_str(d);
+                                if let Some(tx) = tx.as_ref() {
+                                    let _ = tx.send(d.to_string()).await;
+                                }
+                            }
+                        }
+                    }
+                    "response.completed" => {
+                        if let Some(r) = v.get("response") {
+                            completed = Some(r.clone());
+                        }
+                    }
+                    "response.failed" => {
+                        stream_err = v
+                            .pointer("/response/error/message")
+                            .and_then(|m| m.as_str())
+                            .unwrap_or("response.failed")
+                            .to_string();
+                    }
+                    "error" => {
+                        stream_err = v
+                            .pointer("/error/message")
+                            .or_else(|| v.get("message"))
+                            .and_then(|m| m.as_str())
+                            .unwrap_or("stream error")
+                            .to_string();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(c) = completed {
+            let mut resp = parse_responses_value(&c)?;
+            if resp.content.is_empty() && !content.is_empty() {
+                resp.content = content;
+            }
+            return Ok(resp);
+        }
+        if !stream_err.is_empty() && content.is_empty() {
+            return Err(format!("LLM Responses 流式失败: {stream_err}"));
+        }
+        Ok(ModelResponse {
+            content,
+            tool_calls: vec![],
+            usage: Usage::default(),
+            finish_reason: "stop".into(),
+        })
     }
 
     async fn complete_anthropic(&self, req: &ModelRequest) -> Result<ModelResponse, String> {
@@ -533,6 +677,220 @@ fn build_chat_body(model: &str, req: &ModelRequest, stream: bool, cfg: &Provider
     body
 }
 
+/// 判断错误响应是否为「仅开放 Responses 协议」提示（用于 openai 通道自动回退 /responses）。
+pub fn is_responses_only_error(text: &str) -> bool {
+    let t = text.to_lowercase();
+    let mentions_responses = t.contains("/responses") || t.contains("openai responses");
+    let only_hint = t.contains("仅开放")
+        || t.contains("仅支持")
+        || t.contains("only")
+        || t.contains("切换")
+        || t.contains("switch")
+        || t.contains("use responses");
+    mentions_responses && only_hint
+}
+
+fn responses_args_str(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn build_responses_body(
+    model: &str,
+    req: &ModelRequest,
+    stream: bool,
+    cfg: &ProviderConfig,
+) -> Value {
+    let mut input: Vec<Value> = Vec::new();
+    for m in &req.messages {
+        match m.role.as_str() {
+            "assistant" => {
+                if !m.content.trim().is_empty() {
+                    input.push(json!({
+                        "role": "assistant",
+                        "content": [{ "type": "output_text", "text": m.content }]
+                    }));
+                }
+                for c in &m.tool_calls {
+                    input.push(json!({
+                        "type": "function_call",
+                        "call_id": c.id,
+                        "name": c.name,
+                        "arguments": responses_args_str(&c.arguments),
+                    }));
+                }
+            }
+            "tool" => {
+                input.push(json!({
+                    "type": "function_call_output",
+                    "call_id": m.tool_call_id.clone().unwrap_or_default(),
+                    "output": m.content,
+                }));
+            }
+            role => {
+                let r = if role == "system" || role.is_empty() {
+                    "user"
+                } else {
+                    role
+                };
+                input.push(json!({
+                    "role": r,
+                    "content": [{ "type": "input_text", "text": m.content }]
+                }));
+            }
+        }
+    }
+    if input.is_empty() {
+        input.push(json!({
+            "role": "user",
+            "content": [{ "type": "input_text", "text": "ping" }]
+        }));
+    }
+    let mut body = json!({
+        "model": if model.is_empty() { &req.model } else { model },
+        "input": input,
+        "stream": stream,
+        "store": false,
+    });
+    if !req.system.trim().is_empty() {
+        body["instructions"] = json!(req.system);
+    }
+    if !req.tools.is_empty() {
+        let tools: Vec<Value> = req
+            .tools
+            .iter()
+            .filter_map(|t| {
+                if let Some(f) = t.get("function").filter(|x| x.is_object()) {
+                    let name = f.get("name")?.as_str()?;
+                    Some(json!({
+                        "type": "function",
+                        "name": name,
+                        "description": f.get("description").and_then(|d| d.as_str()).unwrap_or(""),
+                        "parameters": f.get("parameters").cloned().unwrap_or_else(|| json!({"type": "object", "properties": {}})),
+                        "strict": false,
+                    }))
+                } else {
+                    let name = t.get("name")?.as_str()?;
+                    Some(json!({
+                        "type": "function",
+                        "name": name,
+                        "description": t.get("description").and_then(|d| d.as_str()).unwrap_or(""),
+                        "parameters": t.get("parameters").cloned().unwrap_or_else(|| json!({"type": "object", "properties": {}})),
+                        "strict": false,
+                    }))
+                }
+            })
+            .collect();
+        if !tools.is_empty() {
+            body["tools"] = json!(tools);
+            body["tool_choice"] = json!("auto");
+            body["parallel_tool_calls"] = json!(true);
+        }
+    }
+    if cfg.max_tokens > 0 {
+        body["max_output_tokens"] = json!(cfg.max_tokens);
+    }
+    if !cfg.reasoning_effort.trim().is_empty() {
+        body["reasoning"] = json!({ "effort": cfg.reasoning_effort.trim() });
+    }
+    body
+}
+
+fn parse_responses_value(v: &Value) -> Result<ModelResponse, String> {
+    let status = v.get("status").and_then(|s| s.as_str()).unwrap_or("");
+    if status == "failed" {
+        let msg = v
+            .pointer("/error/message")
+            .and_then(|m| m.as_str())
+            .unwrap_or("response failed");
+        return Err(format!("LLM Responses 失败: {msg}"));
+    }
+    let mut content = String::new();
+    let mut tool_calls = Vec::new();
+    if let Some(arr) = v.get("output").and_then(|o| o.as_array()) {
+        for (i, item) in arr.iter().enumerate() {
+            match item.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+                "message" => {
+                    if let Some(blocks) = item.get("content").and_then(|c| c.as_array()) {
+                        for b in blocks {
+                            let ty = b.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                            if ty == "output_text" || ty == "text" {
+                                if let Some(t) = b.get("text").and_then(|x| x.as_str()) {
+                                    content.push_str(t);
+                                }
+                            }
+                        }
+                    }
+                }
+                "function_call" => {
+                    let name = item
+                        .get("name")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let args_raw = item
+                        .get("arguments")
+                        .map(responses_args_str)
+                        .unwrap_or_else(|| "{}".into());
+                    let arguments: Value =
+                        serde_json::from_str(&args_raw).unwrap_or_else(|_| json!({}));
+                    let id = item
+                        .get("call_id")
+                        .and_then(|x| x.as_str())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| item.get("id").and_then(|x| x.as_str()))
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| format!("call-{}", i + 1));
+                    tool_calls.push(ToolCall {
+                        id,
+                        name,
+                        arguments,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    if content.is_empty() {
+        if let Some(t) = v.get("output_text").and_then(|x| x.as_str()) {
+            content = t.to_string();
+        }
+    }
+    let prompt_tokens = v
+        .pointer("/usage/input_tokens")
+        .or_else(|| v.pointer("/usage/prompt_tokens"))
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    let completion_tokens = v
+        .pointer("/usage/output_tokens")
+        .or_else(|| v.pointer("/usage/completion_tokens"))
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    let total_tokens = v
+        .pointer("/usage/total_tokens")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(prompt_tokens + completion_tokens);
+    let finish_reason = if !tool_calls.is_empty() {
+        "tool_calls".to_string()
+    } else if status == "incomplete" {
+        "length".to_string()
+    } else {
+        "stop".to_string()
+    };
+    Ok(ModelResponse {
+        content,
+        tool_calls,
+        usage: Usage {
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
+        },
+        finish_reason,
+    })
+}
+
 #[async_trait]
 impl ModelProvider for OpenAiCompatProvider {
     async fn complete(&self, req: ModelRequest) -> Result<ModelResponse, String> {
@@ -541,6 +899,9 @@ impl ModelProvider for OpenAiCompatProvider {
         }
         if self.format() == "anthropic" {
             return self.complete_anthropic(&req).await;
+        }
+        if self.is_responses() {
+            return self.complete_responses(&req, None).await;
         }
         let body = build_chat_body(&self.model, &req, false, &self.cfg);
         let url = if self.base_url.ends_with("/chat/completions") {
@@ -563,6 +924,10 @@ impl ModelProvider for OpenAiCompatProvider {
             .await
             .map_err(|e| format!("LLM 响应读取失败: {e}"))?;
         if !status.is_success() {
+            if (status.as_u16() == 400 || status.as_u16() == 404) && is_responses_only_error(&text)
+            {
+                return self.complete_responses(&req, None).await;
+            }
             return Err(format!(
                 "LLM 网关返回 HTTP {}: {}",
                 status.as_u16(),
@@ -641,6 +1006,14 @@ impl ModelProvider for OpenAiCompatProvider {
         if self.base_url.is_empty() {
             return Err("LLM base_url 未配置".into());
         }
+        if self.format() == "anthropic" {
+            let r = self.complete_anthropic(&req).await?;
+            let _ = tx.send(r.content.clone()).await;
+            return Ok(r);
+        }
+        if self.is_responses() {
+            return self.complete_responses(&req, Some(tx)).await;
+        }
         let body = build_chat_body(&self.model, &req, true, &self.cfg);
         let url = if self.base_url.ends_with("/chat/completions") {
             self.base_url.clone()
@@ -659,6 +1032,10 @@ impl ModelProvider for OpenAiCompatProvider {
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
+            if (status.as_u16() == 400 || status.as_u16() == 404) && is_responses_only_error(&text)
+            {
+                return self.complete_responses(&req, Some(tx)).await;
+            }
             return Err(format!(
                 "LLM 网关返回 HTTP {}: {}",
                 status.as_u16(),
@@ -726,5 +1103,90 @@ fn truncate(s: &str, n: usize) -> String {
         s.to_string()
     } else {
         s.chars().take(n).collect::<String>() + "…"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn responses_body_maps_messages_tools_and_options() {
+        let req = ModelRequest {
+            model: "gpt-test".into(),
+            system: "sys prompt".into(),
+            messages: vec![
+                TranscriptMessage::user("hi"),
+                TranscriptMessage::assistant(
+                    "let me check",
+                    vec![ToolCall {
+                        id: "call_1".into(),
+                        name: "bash".into(),
+                        arguments: json!({"command": "id"}),
+                    }],
+                ),
+                TranscriptMessage::tool("call_1", "bash", "uid=0"),
+            ],
+            tools: vec![json!({
+                "type": "function",
+                "function": {
+                    "name": "bash",
+                    "description": "run cmd",
+                    "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}
+                }
+            })],
+        };
+        let cfg = ProviderConfig {
+            format: "openai-responses".into(),
+            max_tokens: 512,
+            reasoning_effort: "low".into(),
+            ..Default::default()
+        };
+        let body = build_responses_body("gpt-x", &req, false, &cfg);
+        assert_eq!(body["model"], "gpt-x");
+        assert_eq!(body["instructions"], "sys prompt");
+        assert_eq!(body["stream"], false);
+        assert_eq!(body["store"], false);
+        assert_eq!(body["max_output_tokens"], 512);
+        assert_eq!(body["reasoning"]["effort"], "low");
+        assert_eq!(body["tools"][0]["name"], "bash");
+        assert!(body["tools"][0].get("function").is_none());
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input[2]["type"], "function_call");
+        assert_eq!(input[2]["call_id"], "call_1");
+        assert_eq!(input[2]["arguments"], "{\"command\":\"id\"}");
+        assert_eq!(input[3]["type"], "function_call_output");
+        assert_eq!(input[3]["call_id"], "call_1");
+        assert_eq!(input[3]["output"], "uid=0");
+    }
+
+    #[test]
+    fn responses_parse_text_tool_calls_and_usage() {
+        let v = json!({
+            "status": "completed",
+            "output": [
+                {"type": "message", "content": [{"type": "output_text", "text": "OK"}]},
+                {"type": "function_call", "id": "fc_1", "call_id": "call_abc", "name": "get_weather", "arguments": "{\"city\":\"BJ\"}"}
+            ],
+            "usage": {"input_tokens": 54, "output_tokens": 18, "total_tokens": 72}
+        });
+        let r = parse_responses_value(&v).unwrap();
+        assert_eq!(r.content, "OK");
+        assert_eq!(r.tool_calls.len(), 1);
+        assert_eq!(r.tool_calls[0].id, "call_abc");
+        assert_eq!(r.tool_calls[0].name, "get_weather");
+        assert_eq!(r.tool_calls[0].arguments["city"], "BJ");
+        assert_eq!(r.usage.prompt_tokens, 54);
+        assert_eq!(r.usage.completion_tokens, 18);
+        assert_eq!(r.usage.total_tokens, 72);
+        assert_eq!(r.finish_reason, "tool_calls");
+    }
+
+    #[test]
+    fn detects_responses_only_gateway_error() {
+        let sample = r#"{"error":{"code":"invalid_request_error","message":"本站当前仅开放 OpenAI Responses 协议（/v1/responses），请在客户端切换到 Responses 接口模式（如 Codex CLI / OpenCode）","type":"invalid_request_error"}}"#;
+        assert!(is_responses_only_error(sample));
+        assert!(!is_responses_only_error("invalid model name"));
+        assert!(!is_responses_only_error("model is only available via chat"));
     }
 }

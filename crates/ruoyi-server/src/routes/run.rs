@@ -163,7 +163,21 @@ pub async fn execute_task_pipeline(
         .with_max_turns(12);
     let provider: Box<dyn ModelProvider> = if use_llm {
         let p = active_llm.as_ref().unwrap();
-        Box::new(OpenAiCompatProvider::new(&p.base_url, &p.api_key, &p.model))
+        let cfg = ruoyi_harness::ProviderConfig {
+            format: p.format.clone(),
+            proxy: p.proxy.clone(),
+            user_agent: p.user_agent.clone(),
+            max_tokens: p.max_tokens,
+            max_tokens_field: p.max_tokens_field.clone(),
+            reasoning_effort: p.reasoning_effort.clone(),
+            thinking_type: p.thinking_type.clone(),
+            timeout_secs: 180,
+        };
+        Box::new(
+            OpenAiCompatProvider::new(&p.base_url, &p.api_key, &p.model)
+                .with_config(cfg)
+                .map_err(|e| ApiError::error(format!("LLM 通道初始化失败：{e}")))?,
+        )
     } else {
         Box::new(MockProvider::default_pentest_script().with_model(model))
     };
