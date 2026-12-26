@@ -22,8 +22,9 @@ pub use docx::{
     read_stored_entry,
 };
 pub use ext::{
-    GoalGateResult, JudgeVerdict, PlannedIntent, evaluate_acceptance, evaluate_goal_gate,
-    heuristic_plan, judge_heuristic, version_in_range,
+    GoalGateResult, JudgeVerdict, PlannedIntent, compare_version_str, evaluate_acceptance,
+    evaluate_goal_gate, heuristic_plan, judge_heuristic, version_in_range, version_in_range_bounds,
+    version_in_range_expr,
 };
 pub use intercept::{
     InterceptDecision, check_asset, check_command, check_http, injection_warning, wrap_untrusted,

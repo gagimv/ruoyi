@@ -218,6 +218,50 @@ fn seed_ext(db: &Db) -> Result<(), StoreError> {
             );
         }
     }
+    // 原版技能包文本附件（渐进按需读取）：不覆盖同名技能正文，仅补齐缺失技能与附件文件。
+    for (name, cat, desc, content) in crate::skill_files_data::EXTRA_SKILLS {
+        let exists = db
+            .query_i64(
+                "SELECT COUNT(*) FROM biz_skill WHERE name = ?",
+                &[json!(name)],
+            )
+            .unwrap_or(0);
+        if exists == 0 {
+            db.insert(
+                "biz_skill",
+                &[
+                    ("name", json!(name)),
+                    ("category", json!(cat)),
+                    ("description", json!(desc)),
+                    ("content", json!(content)),
+                    ("enabled", json!(1)),
+                    ("create_time", json!(now_string())),
+                    ("update_time", json!(now_string())),
+                ],
+            )?;
+        }
+    }
+    for (skill_name, file_path, content) in crate::skill_files_data::EXTRA_SKILL_FILES {
+        let exists = db
+            .query_i64(
+                "SELECT COUNT(*) FROM biz_skill_file WHERE skill_name = ? AND file_path = ?",
+                &[json!(skill_name), json!(file_path)],
+            )
+            .unwrap_or(0);
+        if exists == 0 {
+            db.insert(
+                "biz_skill_file",
+                &[
+                    ("skill_name", json!(skill_name)),
+                    ("file_path", json!(file_path)),
+                    ("content", json!(content)),
+                    ("size", json!(content.as_bytes().len() as i64)),
+                    ("create_time", json!(now_string())),
+                    ("update_time", json!(now_string())),
+                ],
+            )?;
+        }
+    }
     if db.count("biz_vuln_intel", "", &[])? == 0 {
         for it in ruoyi_domain::builtin_intel() {
             db.insert(

@@ -44,6 +44,7 @@ pub mod state_md;
 pub mod storage;
 pub mod telemetry;
 pub mod util;
+pub mod vulnintel;
 
 use axum::handler::Handler;
 use axum::http::{HeaderName, HeaderValue, StatusCode};

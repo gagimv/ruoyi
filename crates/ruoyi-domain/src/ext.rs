@@ -358,47 +358,338 @@ pub fn evaluate_acceptance(
     }
 }
 
-/// 语义化版本区间判定（保守）：解析失败返回 None（调用方按「可能受影响」处理）。
-pub fn version_in_range(version: &str, start: &str, end: &str) -> Option<bool> {
-    let v = parse_version(version)?;
-    let mut in_range = true;
-    if !start.trim().is_empty() {
-        let s = parse_version(start)?;
-        in_range &= compare_versions(&v, &s) != std::cmp::Ordering::Less;
-    }
-    if !end.trim().is_empty() {
-        let e = parse_version(end)?;
-        in_range &= compare_versions(&v, &e) != std::cmp::Ordering::Greater;
-    }
-    Some(in_range)
+/// 解析后的可比较版本：数字主段（补零对齐）+ 预发布标识（None 表示正式版）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedVersion {
+    pub nums: Vec<u64>,
+    pub pre: Option<String>,
 }
 
-fn parse_version(s: &str) -> Option<Vec<u64>> {
-    let nums: Vec<u64> = s
-        .trim()
-        .trim_start_matches('v')
-        .split(|c: char| !c.is_ascii_digit())
-        .filter(|p| !p.is_empty())
-        .filter_map(|p| p.parse::<u64>().ok())
-        .collect();
-    if nums.is_empty() { None } else { Some(nums) }
-}
-
-fn compare_versions(a: &[u64], b: &[u64]) -> std::cmp::Ordering {
-    for i in 0..a.len().max(b.len()) {
-        let x = a.get(i).copied().unwrap_or(0);
-        let y = b.get(i).copied().unwrap_or(0);
-        if x != y {
-            return x.cmp(&y);
+impl ParsedVersion {
+    pub fn cmp_version(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        let n = self.nums.len().max(other.nums.len());
+        for i in 0..n {
+            let a = self.nums.get(i).copied().unwrap_or(0);
+            let b = other.nums.get(i).copied().unwrap_or(0);
+            if a != b {
+                return a.cmp(&b);
+            }
+        }
+        match (self.pre.as_deref(), other.pre.as_deref()) {
+            (None, None) => Ordering::Equal,
+            (Some(_), None) => Ordering::Less, // 预发布 < 同号正式版
+            (None, Some(_)) => Ordering::Greater, // 正式版 > 预发布
+            (Some(a), Some(b)) => compare_prerelease(a, b),
         }
     }
-    std::cmp::Ordering::Equal
+}
+
+fn compare_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let pa: Vec<&str> = a.split('.').filter(|s| !s.is_empty()).collect();
+    let pb: Vec<&str> = b.split('.').filter(|s| !s.is_empty()).collect();
+    let n = pa.len().min(pb.len());
+    for i in 0..n {
+        let x = pa[i];
+        let y = pb[i];
+        if x == y {
+            continue;
+        }
+        let xn = x.parse::<u64>();
+        let yn = y.parse::<u64>();
+        match (xn, yn) {
+            (Ok(xu), Ok(yu)) => return xu.cmp(&yu),
+            (Ok(_), Err(_)) => return Ordering::Less, // 数字标识 < 非数字标识
+            (Err(_), Ok(_)) => return Ordering::Greater,
+            (Err(_), Err(_)) => {
+                let c = x.cmp(y);
+                if c != Ordering::Equal {
+                    return c;
+                }
+            }
+        }
+    }
+    // 公共前缀相同时，标识更少的预发布版本更小（alpha < alpha.1）
+    pa.len().cmp(&pb.len())
+}
+
+/// 解析版本号：支持 `1` / `1.2` / `1.2.3` / `v1.2.3` / `1.2.3-alpha1` / `1.2.3-rc.1` /
+/// `2.4.49ubuntu1`（字母数字混合后缀归入 prerelease）。首段非数字（如 `"bad"`）返回 None。
+pub fn parse_semver_like(s: &str) -> Option<ParsedVersion> {
+    let mut s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if (s.starts_with('v') || s.starts_with('V'))
+        && s[1..]
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_digit())
+            .unwrap_or(false)
+    {
+        s = &s[1..];
+    }
+    if s.starts_with('=') {
+        s = s.trim_start_matches('=').trim();
+    }
+    if let Some(idx) = s.find('+') {
+        s = &s[..idx]; // build metadata 不参与优先级比较
+    }
+    let (core, explicit_pre) = match s.find('-') {
+        Some(idx) => (&s[..idx], s[idx + 1..].trim()),
+        None => (s, ""),
+    };
+    let mut nums: Vec<u64> = Vec::new();
+    let mut trailing_alpha = String::new();
+    for part in core.split('.') {
+        let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            if nums.is_empty() {
+                return None;
+            }
+            trailing_alpha.push_str(part);
+            continue;
+        }
+        nums.push(digits.parse::<u64>().ok()?);
+        let rest: String = part.chars().skip(digits.chars().count()).collect();
+        if !rest.is_empty() {
+            trailing_alpha.push_str(&rest);
+        }
+        if nums.len() >= 8 {
+            break;
+        }
+    }
+    if nums.is_empty() {
+        return None;
+    }
+    let pre = if !explicit_pre.is_empty() {
+        Some(explicit_pre.to_string())
+    } else if !trailing_alpha.is_empty() {
+        Some(trailing_alpha)
+    } else {
+        None
+    };
+    Some(ParsedVersion { nums, pre })
+}
+
+/// 比较两个版本字符串：任一无法解析返回 None。
+pub fn compare_version_str(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    let pa = parse_semver_like(a)?;
+    let pb = parse_semver_like(b)?;
+    Some(pa.cmp_version(&pb))
+}
+
+/// 语义化版本区间判定（保守闭区间，兼容既有调用）：解析失败返回 None。
+pub fn version_in_range(version: &str, start: &str, end: &str) -> Option<bool> {
+    version_in_range_bounds(version, start, true, end, true)
+}
+
+/// 严格区分 including / excluding 上下界的版本区间判定；解析失败返回 None（unknown）。
+pub fn version_in_range_bounds(
+    version: &str,
+    start: &str,
+    start_inc: bool,
+    end: &str,
+    end_inc: bool,
+) -> Option<bool> {
+    use std::cmp::Ordering;
+    let v = parse_semver_like(version)?;
+    if !start.trim().is_empty() {
+        let s = parse_semver_like(start)?;
+        let c = v.cmp_version(&s);
+        if !(c == Ordering::Greater || (start_inc && c == Ordering::Equal)) {
+            return Some(false);
+        }
+    }
+    if !end.trim().is_empty() {
+        let e = parse_semver_like(end)?;
+        let c = v.cmp_version(&e);
+        if !(c == Ordering::Less || (end_inc && c == Ordering::Equal)) {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+#[derive(Debug)]
+enum Clause {
+    Op(&'static str, ParsedVersion),
+    Unknown,
+}
+
+fn parse_range_group(group: &str) -> Vec<Clause> {
+    let mut tokens: Vec<String> = Vec::new();
+    for raw in group.split(|c: char| c == ',' || c.is_whitespace()) {
+        let t = raw.trim();
+        if !t.is_empty() {
+            tokens.push(t.to_string());
+        }
+    }
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let t = tokens[i].as_str();
+        if matches!(t, "<" | "<=" | ">" | ">=" | "=" | "==") {
+            if i + 1 >= tokens.len() {
+                out.push(Clause::Unknown);
+                break;
+            }
+            let op: &'static str = match t {
+                "<" => "<",
+                "<=" => "<=",
+                ">" => ">",
+                ">=" => ">=",
+                _ => "=",
+            };
+            match parse_semver_like(&tokens[i + 1]) {
+                Some(v) => out.push(Clause::Op(op, v)),
+                None => out.push(Clause::Unknown),
+            }
+            i += 2;
+            continue;
+        }
+        // `>=1.2.0` 无空格形态或裸版本号或 ~ / ^ 前缀
+        let (op, ver_str) = if let Some(rest) = t.strip_prefix(">=") {
+            (">=", rest)
+        } else if let Some(rest) = t.strip_prefix("<=") {
+            ("<=", rest)
+        } else if let Some(rest) = t.strip_prefix("==") {
+            ("=", rest)
+        } else if let Some(rest) = t.strip_prefix('>') {
+            (">", rest)
+        } else if let Some(rest) = t.strip_prefix('<') {
+            ("<", rest)
+        } else if let Some(rest) = t.strip_prefix('=') {
+            ("=", rest)
+        } else if t.starts_with('~') || t.starts_with('^') {
+            out.push(Clause::Unknown);
+            i += 1;
+            continue;
+        } else {
+            ("=", t)
+        };
+        if op.is_empty() || ver_str.is_empty() {
+            out.push(Clause::Unknown);
+        } else {
+            match parse_semver_like(ver_str) {
+                Some(v) => out.push(Clause::Op(op, v)),
+                None => out.push(Clause::Unknown),
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// GHSA / 文本 `range_expr`（如 `>= 1.2.0, < 1.4.5` 或 `= 1.2.3`）区间判定。
+/// `||` 析取分支；不支持 `~`/`^`/通配简写（保守返回 None = unknown）。
+pub fn version_in_range_expr(version: &str, expr: &str) -> Option<bool> {
+    use std::cmp::Ordering;
+    let v = parse_semver_like(version)?;
+    let expr = expr.trim();
+    if expr.is_empty() {
+        return None;
+    }
+    let mut any_unknown_branch = false;
+    for branch in expr.split("||") {
+        let clauses = parse_range_group(branch);
+        if clauses.is_empty() {
+            any_unknown_branch = true;
+            continue;
+        }
+        let mut all_ok = true;
+        let mut unknown = false;
+        for c in &clauses {
+            match c {
+                Clause::Unknown => unknown = true,
+                Clause::Op(op, target) => {
+                    let ord = v.cmp_version(target);
+                    let pass = match *op {
+                        "<" => ord == Ordering::Less,
+                        "<=" => ord != Ordering::Greater,
+                        ">" => ord == Ordering::Greater,
+                        ">=" => ord != Ordering::Less,
+                        "=" => ord == Ordering::Equal,
+                        _ => false,
+                    };
+                    if !pass {
+                        all_ok = false;
+                    }
+                }
+            }
+        }
+        if all_ok && !unknown {
+            return Some(true);
+        }
+        if unknown && all_ok {
+            any_unknown_branch = true;
+        }
+        // 分支有确定不满足的约束且该分支非 unknown → 该分支为 false，继续看其它 || 分支
+    }
+    if any_unknown_branch {
+        None
+    } else {
+        Some(false)
+    }
+}
+
+/// 从 CPE 字符串提取 (vendor, product, version)：`cpe:2.3:part:vendor:product:version:...`。
+pub fn cpe_vendor_product(cpe: &str) -> (String, String, String) {
+    let parts: Vec<&str> = cpe.split(':').collect();
+    if parts.len() >= 6 {
+        return (
+            parts[3].to_string(),
+            parts[4].replace('\\', ""),
+            parts[5].to_string(),
+        );
+    }
+    (String::new(), String::new(), String::new())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn semver_prerelease_and_bounds_and_expr() {
+        use std::cmp::Ordering;
+        assert_eq!(
+            compare_version_str("1.2.3-alpha1", "1.2.3"),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            compare_version_str("1.0.0-alpha", "1.0.0-beta"),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            compare_version_str("1.0.0-beta", "1.0.0"),
+            Some(Ordering::Less)
+        );
+        assert_eq!(compare_version_str("2.4.9", "2.4.10"), Some(Ordering::Less));
+        assert_eq!(
+            version_in_range_bounds("3.0", "2.0", true, "3.0", false),
+            Some(false)
+        );
+        assert_eq!(
+            version_in_range_bounds("2.0", "2.0", true, "3.0", false),
+            Some(true)
+        );
+        assert_eq!(
+            version_in_range_bounds("2.0", "2.0", false, "3.0", false),
+            Some(false)
+        );
+        assert_eq!(
+            version_in_range_expr("1.3.0", ">= 1.2.0, < 1.4.5"),
+            Some(true)
+        );
+        assert_eq!(
+            version_in_range_expr("1.4.5", ">= 1.2.0, < 1.4.5"),
+            Some(false)
+        );
+        assert_eq!(version_in_range_expr("1.2.3", "^1.2.0"), None);
+        assert_eq!(version_in_range("bad", "5.0.0", "5.3.17"), None);
+    }
     #[test]
     fn judge_blocks_destructive_and_asks_for_writes() {
         assert_eq!(

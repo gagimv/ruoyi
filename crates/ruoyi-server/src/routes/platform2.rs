@@ -1910,7 +1910,7 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-fn intel_sync_state_upsert(
+pub(crate) fn intel_sync_state_upsert(
     state: &AppState,
     source: &str,
     ok: bool,
@@ -1959,7 +1959,7 @@ fn intel_sync_state_upsert(
 
 /// 记录失败状态但**保留 cursor**：原实现在失败时把 cursor 写成空串，导致下一轮从 0 重爬、
 /// 永远追不上 NVD（历史现象：每轮都在 ~40 万偏移处超时，然后游标被清空重来）。
-fn intel_sync_state_fail(state: &AppState, source: &str, err: &str) {
+pub(crate) fn intel_sync_state_fail(state: &AppState, source: &str, err: &str) {
     let now = now_string();
     let exists = state
         .db
@@ -1991,7 +1991,7 @@ fn intel_sync_state_fail(state: &AppState, source: &str, err: &str) {
 }
 
 /// 只更新游标（页级续传用，不动 last_sync/ok/错误状态）。
-fn intel_sync_cursor_save(state: &AppState, source: &str, cursor: &str) {
+pub(crate) fn intel_sync_cursor_save(state: &AppState, source: &str, cursor: &str) {
     let exists = state
         .db
         .query_i64(
@@ -2024,7 +2024,7 @@ fn intel_sync_cursor_save(state: &AppState, source: &str, cursor: &str) {
 /// 单条情报 upsert（按 cve 去重），返回是否写入成功。
 /// 富化字段（GHSA/EPSS/PoC/nuclei/CPE/版本区间/参考链接）只在显式提供且非空时覆盖，
 /// 避免 NVD 全量重同步把 GHSA / KEV / EPSS 等其它来源补上的字段清空。
-fn upsert_intel(state: &AppState, e: &Value) -> bool {
+pub(crate) fn upsert_intel(state: &AppState, e: &Value) -> bool {
     let cve = body_str(e, "cve");
     if cve.is_empty() {
         return false;
@@ -2038,38 +2038,53 @@ fn upsert_intel(state: &AppState, e: &Value) -> bool {
     };
     let sev = body_str(e, "severity");
     let new_source = body_str(e, "source");
-    // KEV 标记只由 KEV 同步写入：NVD/GHSA 重同步不得把 CISA-KEV 来源覆盖回 NVD/GHSA，
-    // 否则「在野利用」标记与 KEV 计数会被全量重同步冲掉。
     let old_source = existing
         .as_ref()
         .and_then(|r| r["source"].as_str())
         .unwrap_or("")
         .to_string();
-    let source_val = if old_source.to_lowercase().contains("kev")
-        && !new_source.to_lowercase().contains("kev")
-    {
+    // 多来源标签合并：KEV 不被后续 NVD/GHSA 冲掉；普通不同来源拼接为 `NVD,GHSA` 形式保留双源标记。
+    let source_val = if old_source.is_empty() {
+        new_source.clone()
+    } else if new_source.is_empty() {
         old_source.clone()
     } else {
-        new_source.clone()
+        let mut tags: Vec<&str> = old_source
+            .split(',')
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !tags.iter().any(|t| t.eq_ignore_ascii_case(&new_source)) {
+            tags.push(new_source.as_str());
+        }
+        tags.join(",")
     };
-    let mut cols: Vec<(&str, Value)> = vec![
-        ("title", json!(body_str(e, "title"))),
-        (
-            "severity",
-            json!(if sev.is_empty() {
-                "medium".to_string()
-            } else {
-                sev
-            }),
-        ),
-        ("source", json!(source_val)),
-        ("published", json!(body_str(e, "published"))),
-        ("summary", json!(body_str(e, "summary"))),
-        (
-            "cvss",
-            json!(e.get("cvss").and_then(|v| v.as_f64()).unwrap_or(0.0)),
-        ),
-    ];
+    let mut cols: Vec<(&str, Value)> = Vec::new();
+    // 非空字段才覆盖：防止 GHSA/部分源缺 summary 时把 NVD 已入库的正文清空
+    for (key, col) in [
+        ("title", "title"),
+        ("published", "published"),
+        ("summary", "summary"),
+        ("source", "source"),
+    ] {
+        let val = if key == "source" {
+            source_val.clone()
+        } else {
+            body_str(e, key)
+        };
+        if !val.trim().is_empty() {
+            cols.push((col, json!(val)));
+        }
+    }
+    if !sev.trim().is_empty() {
+        cols.push(("severity", json!(sev)));
+    } else if existing.is_none() {
+        cols.push(("severity", json!("medium")));
+    }
+    let cvss = e.get("cvss").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    if cvss > 0.0 {
+        cols.push(("cvss", json!(cvss)));
+    }
     if e.get("pocAvailable")
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
@@ -2083,6 +2098,8 @@ fn upsert_intel(state: &AppState, e: &Value) -> bool {
         ("versionStart", "version_start"),
         ("versionEnd", "version_end"),
         ("cpe", "cpe"),
+        ("cwe", "cwe"),
+        ("product", "product"),
     ] {
         let s = body_str(e, key);
         if !s.trim().is_empty() {
@@ -2094,12 +2111,18 @@ fn upsert_intel(state: &AppState, e: &Value) -> bool {
             cols.push(("epss", json!(epss)));
         }
     }
-    if let Some(refs) = e.get("references").and_then(|v| v.as_array()) {
-        if !refs.is_empty() {
-            cols.push(("references_json", json!(Value::Array(refs.clone()))));
+    if let Some(epss_pct) = e.get("epssPercentile").and_then(|v| v.as_f64()) {
+        if epss_pct > 0.0 {
+            cols.push(("epss_percentile", json!(epss_pct)));
         }
     }
-    if let Some(row) = existing {
+    if let Some(refs) = e.get("references").and_then(|v| v.as_array()) {
+        if !refs.is_empty() {
+            let refs_json = serde_json::to_string(refs).unwrap_or_else(|_| "[]".to_string());
+            cols.push(("references_json", json!(refs_json)));
+        }
+    }
+    let ok = if let Some(row) = existing {
         state
             .db
             .update(
@@ -2111,14 +2134,29 @@ fn upsert_intel(state: &AppState, e: &Value) -> bool {
             .is_ok()
     } else {
         let has_poc = cols.iter().any(|(c, _)| *c == "poc_available");
+        let has_title = cols.iter().any(|(c, _)| *c == "title");
         let mut all: Vec<(&str, Value)> = vec![("cve", json!(cve))];
         all.extend(cols);
         if !has_poc {
             all.push(("poc_available", json!(false)));
         }
+        if !has_title {
+            all.push(("title", json!(cve)));
+        }
         all.push(("create_time", json!(now_string())));
         state.db.insert("biz_vuln_intel", &all).is_ok()
+    };
+    if ok {
+        if let Some(ranges) = e.get("ranges").and_then(|v| v.as_array()) {
+            let src_tag = if new_source.is_empty() {
+                "NVD"
+            } else {
+                new_source.as_str()
+            };
+            crate::vulnintel::persist_ranges(state, &cve, src_tag, ranges);
+        }
     }
+    ok
 }
 
 /// NVD API 2.0 限速间隔（对齐原版 PageDelayFor）：匿名约 5 次/30s → 6.5s；带 apiKey 50 次/30s → 0.7s。
@@ -2357,54 +2395,18 @@ fn nvd_to_intel(cve: &Value) -> Option<Value> {
             }
         }
     }
-    // CPE 影响范围：优先取带版本区间（versionStart/versionEnd）的 vulnerable 匹配项，否则取第一个。
+    // CPE 多区间：递归全部 nodes/children，保留所有 vulnerable 区间到子表；主行冗余首条供列表展示。
+    let ranges = crate::vulnintel::extract_nvd_ranges(cve);
     let mut cpe = String::new();
     let mut version_start = String::new();
     let mut version_end = String::new();
-    let mut first_cpe = String::new();
-    if let Some(cfgs) = cve.get("configurations").and_then(|x| x.as_array()) {
-        'outer: for cfg in cfgs {
-            let Some(nodes) = cfg.get("nodes").and_then(|x| x.as_array()) else {
-                continue;
-            };
-            for node in nodes {
-                let Some(ms) = node.get("cpeMatch").and_then(|x| x.as_array()) else {
-                    continue;
-                };
-                for m in ms {
-                    if m.get("vulnerable").and_then(|x| x.as_bool()) != Some(true) {
-                        continue;
-                    }
-                    let crit = m.get("criteria").and_then(|x| x.as_str()).unwrap_or("");
-                    if crit.is_empty() {
-                        continue;
-                    }
-                    if first_cpe.is_empty() {
-                        first_cpe = crit.to_string();
-                    }
-                    let vs = m
-                        .get("versionStartIncluding")
-                        .or_else(|| m.get("versionStartExcluding"))
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("");
-                    let ve = m
-                        .get("versionEndIncluding")
-                        .or_else(|| m.get("versionEndExcluding"))
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("");
-                    if !vs.is_empty() || !ve.is_empty() {
-                        cpe = crit.to_string();
-                        version_start = vs.to_string();
-                        version_end = ve.to_string();
-                        break 'outer;
-                    }
-                }
-            }
-        }
+    if let Some(first) = ranges.first() {
+        cpe = first["cpe"].as_str().unwrap_or("").to_string();
+        version_start = first["versionStart"].as_str().unwrap_or("").to_string();
+        version_end = first["versionEnd"].as_str().unwrap_or("").to_string();
     }
-    if cpe.is_empty() {
-        cpe = first_cpe;
-    }
+    let cwe = crate::vulnintel::extract_nvd_cwes(cve);
+    let first_product = ranges_first_product(&ranges);
     let mut e = json!({
         "cve": id,
         "title": summary.chars().take(80).collect::<String>(),
@@ -2413,6 +2415,7 @@ fn nvd_to_intel(cve: &Value) -> Option<Value> {
         "published": published,
         "summary": summary,
         "cvss": cvss,
+        "ranges": ranges,
     });
     if let Some(o) = e.as_object_mut() {
         if !refs.is_empty() {
@@ -2427,8 +2430,22 @@ fn nvd_to_intel(cve: &Value) -> Option<Value> {
         if !version_end.is_empty() {
             o.insert("versionEnd".into(), json!(version_end));
         }
+        if !cwe.is_empty() {
+            o.insert("cwe".into(), json!(cwe));
+        }
+        if let Some(prod) = first_product {
+            o.insert("product".into(), json!(prod));
+        }
     }
     Some(e)
+}
+
+fn ranges_first_product(ranges: &[Value]) -> Option<String> {
+    ranges
+        .first()
+        .and_then(|r| r.get("product").and_then(|v| v.as_str()))
+        .filter(|s| !s.is_empty() && *s != "*")
+        .map(String::from)
 }
 
 fn build_intel_client(proxy: &str) -> Result<reqwest::Client, String> {
@@ -2544,7 +2561,11 @@ pub async fn run_vulnintel_sync(state: AppState, source: String) {
                 .await
             }
             "ghsa" => sync_ghsa(&state, &client, &gh_token, deadline).await,
-            "epss" => sync_epss(&state, &client, deadline).await,
+            "epss" => {
+                let epss_deadline = std::time::Instant::now()
+                    + std::time::Duration::from_secs((max_minutes.clamp(5, 15) * 60) as u64);
+                sync_epss(&state, &client, epss_deadline).await
+            }
             _ => Ok((0, String::new())),
         };
         match r {
@@ -2563,12 +2584,18 @@ pub async fn run_vulnintel_sync(state: AppState, source: String) {
             }
         }
     }
-    if epss_enabled && !state.vulnintel_cancel.load(SeqCst) && !sources.iter().any(|s| s == "epss")
+    let epss_skip_recent = crate::vulnintel::epss_recently_synced(&state, 6 * 3600);
+    if epss_enabled
+        && !epss_skip_recent
+        && !state.vulnintel_cancel.load(SeqCst)
+        && !sources.iter().any(|s| s == "epss")
     {
         *state.vulnintel_phase.lock() = "导入 EPSS".to_string();
-        match sync_epss(&state, &client, deadline).await {
-            Ok((count, _)) => {
-                intel_sync_state_upsert(&state, "epss", true, count, "", "");
+        // EPSS 使用独立预算（不与 NVD 全量共用剩余 deadline），且 6 小时内已成功则跳过
+        let epss_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15 * 60);
+        match sync_epss(&state, &client, epss_deadline).await {
+            Ok((count, cursor)) => {
+                intel_sync_state_upsert(&state, "epss", true, count, &cursor, "");
                 state.logs.push(
                     "info",
                     "vulnintel",
@@ -2892,89 +2919,7 @@ async fn sync_ghsa(
     token: &str,
     deadline: std::time::Instant,
 ) -> Result<(i64, String), String> {
-    use std::sync::atomic::Ordering::SeqCst;
-    // 续传：上次停在的页码（cursor 存的是下一页），没有则从第 1 页开始。
-    let mut page = state
-        .db
-        .query_json(
-            "SELECT cursor FROM biz_vuln_sync_state WHERE source = 'ghsa'",
-            &[],
-        )
-        .ok()
-        .and_then(|v| {
-            v.first()
-                .and_then(|r| r["cursor"].as_str().map(|s| s.to_string()))
-        })
-        .and_then(|s| s.trim().parse::<i64>().ok())
-        .unwrap_or(1)
-        .max(1);
-    let mut total = 0i64;
-    // cursor 始终指向「尚未处理完的当前页」，被限速/取消/预算打断时下次从该页续传。
-    let mut cursor = page.to_string();
-    loop {
-        if state.vulnintel_cancel.load(SeqCst) || std::time::Instant::now() >= deadline {
-            break;
-        }
-        let url = format!("https://api.github.com/advisories?per_page=100&page={page}");
-        let mut req = client
-            .get(&url)
-            .header("Accept", "application/vnd.github+json");
-        if !token.is_empty() {
-            req = req.header("Authorization", format!("Bearer {token}"));
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| format!("GHSA 请求失败: {e}"))?;
-        let code = resp.status().as_u16();
-        if code == 403 || code == 429 {
-            // 触发限速：保留 cursor，下次续传。
-            break;
-        }
-        if !resp.status().is_success() {
-            return Err(format!("GHSA HTTP {code}"));
-        }
-        let arr: Vec<Value> = resp
-            .json()
-            .await
-            .map_err(|e| format!("GHSA 解析失败: {e}"))?;
-        if arr.is_empty() {
-            cursor.clear();
-            break;
-        }
-        for item in &arr {
-            if state.vulnintel_cancel.load(SeqCst) {
-                break;
-            }
-            let ghsa_id = item.get("ghsa_id").and_then(|x| x.as_str()).unwrap_or("");
-            let cve_id = item.get("cve_id").and_then(|x| x.as_str()).unwrap_or("");
-            let id = if !cve_id.is_empty() { cve_id } else { ghsa_id };
-            if id.is_empty() {
-                continue;
-            }
-            let e = json!({
-                "cve": id,
-                "title": item.get("summary").and_then(|x| x.as_str()).unwrap_or(""),
-                "severity": item.get("severity").and_then(|x| x.as_str()).unwrap_or("medium").to_lowercase(),
-                "source": "GHSA",
-                "published": item.get("published_at").and_then(|x| x.as_str()).unwrap_or("").chars().take(10).collect::<String>(),
-                "summary": item.get("description").and_then(|x| x.as_str()).unwrap_or(""),
-                "ghsa": ghsa_id,
-                "pocAvailable": false
-            });
-            if upsert_intel(state, &e) {
-                total += 1;
-            }
-        }
-        page += 1;
-        cursor = page.to_string();
-        if arr.len() < 100 {
-            cursor.clear();
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-    }
-    Ok((total, cursor))
+    crate::vulnintel::sync_ghsa(state, client, token, deadline).await
 }
 
 async fn sync_epss(
@@ -2982,58 +2927,7 @@ async fn sync_epss(
     client: &reqwest::Client,
     deadline: std::time::Instant,
 ) -> Result<(i64, String), String> {
-    use std::io::Read;
-    use std::sync::atomic::Ordering::SeqCst;
-    let url = "https://epss.empiricalsecurity.com/epss_scores-current.csv.gz";
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("EPSS 请求失败: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("EPSS HTTP {}", resp.status()));
-    }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("EPSS 读取失败: {e}"))?;
-    let mut text = String::new();
-    flate2::read::GzDecoder::new(&bytes[..])
-        .read_to_string(&mut text)
-        .map_err(|e| format!("EPSS 解压失败: {e}"))?;
-    let mut updated = 0i64;
-    for line in text.lines() {
-        if state.vulnintel_cancel.load(SeqCst) || std::time::Instant::now() >= deadline {
-            break;
-        }
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with("cve,") {
-            continue;
-        }
-        let parts: Vec<&str> = line.split(',').collect();
-        if parts.len() < 2 {
-            continue;
-        }
-        let cve = parts[0].trim().trim_matches('"');
-        let score: f64 = match parts[1].trim().trim_matches('"').parse() {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        if cve.is_empty() {
-            continue;
-        }
-        let n = state
-            .db
-            .execute(
-                "UPDATE biz_vuln_intel SET epss = ? WHERE cve = ?",
-                &[json!(score), json!(cve)],
-            )
-            .unwrap_or(0);
-        if n > 0 {
-            updated += 1;
-        }
-    }
-    Ok((updated, String::new()))
+    crate::vulnintel::sync_epss(state, client, deadline).await
 }
 
 // ==================== 知识库 ====================

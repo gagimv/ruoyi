@@ -148,7 +148,7 @@ views.intel = async (el) => {
       stat("KEV 在野利用", fmtNum(cnt.kev), "") +
       stat("PoC 仓库", fmtNum(cnt.pocs), "") +
       stat("EPSS 已评分", fmtNum(cnt.epssScored), "") +
-      stat("覆盖率", pct1((cov.pct || 0) / 100), "分母 " + fmtNum(cov.total || cnt.cves || 0)) +
+      stat("EPSS 覆盖率", pct1((cov.pct || 0) / 100), "有 EPSS 评分的 CVE 占比（分母 " + fmtNum(cov.total || cnt.cves || 0) + "，与渗透测试覆盖率无关）") +
       "</div>" +
       '<div class="card" id="vi-section"><div class="card-head"><b>漏洞情报</b><span class="hint">NVD / KEV / GHSA + EPSS / PoC / nuclei 模板</span>' +
       '<span class="ops">' +

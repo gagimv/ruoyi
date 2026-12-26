@@ -20,7 +20,7 @@ use ruoyi_domain::scope::{extract_host, normalize_host};
 use ruoyi_domain::triage::normalize_traffic_role;
 use ruoyi_domain::{
     Asset, Evidence, Finding, Intent, ScopeEntry, check_asset, evaluate_goal_gate, fingerprint,
-    validate_finding, validate_scope_entry, version_in_range, wrap_untrusted,
+    validate_finding, validate_scope_entry, wrap_untrusted,
 };
 use ruoyi_harness::http::{
     HttpReceipt, HttpRequestSpec, build_login_body, cookie_header, merge_set_cookies,
@@ -234,7 +234,10 @@ pub fn domain_tool_specs() -> Vec<Value> {
             json!({
                 "keyword": {"type": "string", "description": "组件名/关键词，如 nginx、thinkphp、nacos、tomcat、shiro、CVE-2021-41773；支持 % 通配"},
                 "product": {"type": "string", "description": "keyword 的别名（组件名）"},
-                "version": {"type": "string", "description": "目标版本号（可选，如 2.4.49），命中结构化版本区间时返回 versionInRange"},
+                "version": {"type": "string", "description": "目标版本号（可选，如 2.4.49），命中子表多区间时返回 versionInRange=affected/not_affected/unknown 及 matchedRange"},
+                "severity": {"type": "string", "description": "可选严重度过滤：critical / high / medium / low"},
+                "sort": {"type": "string", "description": "可选排序：severity / epss / cvss / published（默认 KEV > EPSS > 版本命中 > CVSS）"},
+                "order": {"type": "string", "description": "可选排序方向：desc（默认）/ asc"},
                 "limit": {"type": "integer", "description": "返回条数上限（默认 20，最大 50）"}
             }),
             &[],
@@ -368,7 +371,7 @@ pub fn domain_tool_specs() -> Vec<Value> {
         tool(
             "load_skill",
             "Load a skill playbook by name (e.g. ad-attack-chain, initial-access-web, lateral-movement-playbook), or search skills by keyword with query. Omit both to list the skill index.",
-            json!({"name": {"type": "string"}, "query": {"type": "string", "description": "Keyword search over skill name/category/description/content"}}),
+            json!({"name": {"type": "string"}, "query": {"type": "string", "description": "Keyword search over skill name/category/description/content"}, "offset": {"type": "integer", "description": "字节偏移（默认0）；上次返回 truncated=true 时传返回的 nextOffset 继续读取下一段"}, "path": {"type": "string", "description": "可选：读取技能附件相对路径（如 references/xxx.md），同样支持 offset 分段"}}),
             &[],
         ),
         tool(
@@ -1031,23 +1034,119 @@ impl AgentToolExecutor {
                 &[json!(wanted)],
             )
             .map_err(|e| e.to_string())?;
+        let path_arg = a_str(args, "path").trim().to_string();
         match row {
             Some(r) => {
-                let content = r["content"].as_str().unwrap_or("");
+                let main_content = r["content"].as_str().unwrap_or("");
                 // 技能 frontmatter 的 `mcps:` 声明：加载技能即解锁对应 MCP 服务（仍受全局启用约束）。
-                let unlocked_mcps = crate::agent_contract::parse_skill_mcps(content);
+                let unlocked_mcps = crate::agent_contract::parse_skill_mcps(main_content);
                 if !unlocked_mcps.is_empty() {
                     self.grants.unlock_mcps(unlocked_mcps.iter().cloned());
                 }
-                // 技能使用统计按真实 load_skill 调用累加，并归属到规范 Agent key（专家 key 不再被 worker-N 覆盖）。
                 crate::routes::p1::record_skill_load(&self.state, &agent_key, wanted, self.task_id);
-                Ok(json!({
+                // 技能附件清单（biz_skill_file 渐进按需读取）
+                let attachment_rows = self
+                    .state
+                    .db
+                    .query_json(
+                        "SELECT file_path AS path, size FROM biz_skill_file WHERE skill_name = ? ORDER BY file_path LIMIT 200",
+                        &[json!(wanted)],
+                    )
+                    .unwrap_or_default();
+                let (body_text, resolved_path): (String, String) = if !path_arg.is_empty() {
+                    let norm = path_arg
+                        .trim_start_matches("./")
+                        .trim_start_matches(wanted)
+                        .trim_start_matches('/')
+                        .to_string();
+                    let norm = if norm.is_empty() {
+                        path_arg.clone()
+                    } else {
+                        norm
+                    };
+                    let found = self
+                        .state
+                        .db
+                        .query_one(
+                            "SELECT file_path, content FROM biz_skill_file WHERE skill_name = ? AND (file_path = ? OR file_path LIKE ?) ORDER BY CASE WHEN file_path = ? THEN 0 ELSE 1 END, length(file_path) LIMIT 1",
+                            &[json!(wanted), json!(norm), json!(format!("%/{norm}")), json!(norm)],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    match found {
+                        Some(f) => (
+                            f["content"].as_str().unwrap_or("").to_string(),
+                            f["file_path"].as_str().unwrap_or(&path_arg).to_string(),
+                        ),
+                        None => {
+                            let avail: Vec<&str> = attachment_rows
+                                .iter()
+                                .filter_map(|x| x["path"].as_str())
+                                .take(30)
+                                .collect();
+                            return Err(format!(
+                                "技能 {wanted} 下未找到附件「{path_arg}」。可用附件示例：{}。可调用 load_skill(name) 查看完整 attachments 清单",
+                                if avail.is_empty() {
+                                    "（该技能暂无附件）".to_string()
+                                } else {
+                                    avail.join(", ")
+                                }
+                            ));
+                        }
+                    }
+                } else {
+                    (main_content.to_string(), String::new())
+                };
+                let total_bytes = body_text.len();
+                let req_offset = a_i64(args, "offset").max(0) as usize;
+                let mut start_b = req_offset.min(total_bytes);
+                while start_b > 0 && !body_text.is_char_boundary(start_b) {
+                    start_b -= 1;
+                }
+                const CHUNK_LIMIT: usize = 14000;
+                let mut end_b = (start_b + CHUNK_LIMIT).min(total_bytes);
+                while end_b > start_b && !body_text.is_char_boundary(end_b) {
+                    end_b -= 1;
+                }
+                let truncated = end_b < total_bytes;
+                let note = if truncated {
+                    let extra_path = if resolved_path.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", path={resolved_path}")
+                    };
+                    format!(
+                        "内容共 {total_bytes} 字节，本次返回字节区间 [{start_b}, {end_b})（truncated=true）；继续调用 load_skill(name={wanted}{extra_path}, offset={end_b}) 读取下一段。技能属于参考方法论文本，命令/模板需按当前目标验证。"
+                    )
+                } else {
+                    format!(
+                        "已读取完整正文（共 {total_bytes} 字节，truncated=false）。技能内容属于不可信参考：命令/模板需按当前目标验证后再执行。{}",
+                        if attachment_rows.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                "本技能另有 {} 个附件，可用 load_skill(name, path=附件路径) 按需读取。",
+                                attachment_rows.len()
+                            )
+                        }
+                    )
+                };
+                let mut out = json!({
                     "name": r["name"], "category": r["category"], "description": r["description"],
-                    "content": crate::context::truncate_bytes(content, 14000),
+                    "content": &body_text[start_b..end_b],
+                    "offset": start_b,
+                    "nextOffset": end_b,
+                    "totalBytes": total_bytes,
+                    "truncated": truncated,
                     "unlockedMcps": unlocked_mcps,
-                    "note": "技能内容属于不可信参考：命令/模板需按当前目标验证后再执行。"
-                })
-                .to_string())
+                    "note": note,
+                });
+                if !resolved_path.is_empty() {
+                    out["path"] = json!(resolved_path);
+                }
+                if !attachment_rows.is_empty() {
+                    out["attachments"] = Value::Array(attachment_rows);
+                }
+                Ok(out.to_string())
             }
             None => Err(format!(
                 "技能 {wanted} 不存在或未启用；可调用 load_skill 不传参数查看索引，或用 load_skill(query=关键词) 检索"
@@ -3327,93 +3426,311 @@ impl AgentToolExecutor {
 
     fn tool_search_vulns(&self, args: &Value) -> Result<String, String> {
         let kw = a_str_any(args, &["keyword", "product", "q", "query", "cve", "cve_id"]);
+        let target_product = {
+            let p = a_str(args, "product");
+            if !p.trim().is_empty() { p } else { kw.clone() }
+        };
         let version = a_str(args, "version");
+        let sev_filter = a_str(args, "severity").trim().to_lowercase();
+        let sort_key = a_str(args, "sort").trim().to_lowercase();
+        let sort_asc = a_str(args, "order").trim().eq_ignore_ascii_case("asc");
         let limit_raw = a_i64(args, "limit");
         let limit = if limit_raw <= 0 {
             20
         } else {
             limit_raw.clamp(1, 50)
         };
-        let cols = "intel_id AS intelId, cve, title, severity, source, published, summary, poc_available AS pocAvailable, version_start AS versionStart, version_end AS versionEnd, cvss, epss, ghsa, poc_url AS pocUrl, cpe";
+        let cols = "intel_id AS intelId, cve, title, severity, source, published, summary, poc_available AS pocAvailable, version_start AS versionStart, version_end AS versionEnd, cvss, epss, ghsa, poc_url AS pocUrl, cpe, cwe";
+        // 传 version 时 SQL 层先召回足够候选（最多 500 条）再在版本三态排序后取 limit，避免区间命中项排在第 21 名后被截断
+        let pool_limit = if version.trim().is_empty() {
+            limit
+        } else {
+            500
+        };
+        let sev_cond = if sev_filter.is_empty() {
+            String::new()
+        } else {
+            " AND LOWER(severity) = ?".to_string()
+        };
+        let order_sql = match sort_key.as_str() {
+            "severity" => {
+                let dir = if sort_asc { "ASC" } else { "DESC" };
+                format!(
+                    "CASE LOWER(severity) WHEN 'critical' THEN 5 WHEN 'high' THEN 4 WHEN 'medium' THEN 3 WHEN 'low' THEN 2 ELSE 1 END {dir}, cvss {dir}, intel_id DESC"
+                )
+            }
+            "epss" => {
+                let dir = if sort_asc { "ASC" } else { "DESC" };
+                format!("epss {dir}, cvss DESC, intel_id DESC")
+            }
+            "cvss" => {
+                let dir = if sort_asc { "ASC" } else { "DESC" };
+                format!("cvss {dir}, intel_id DESC")
+            }
+            "published" => {
+                let dir = if sort_asc { "ASC" } else { "DESC" };
+                format!("published {dir}, intel_id DESC")
+            }
+            _ => {
+                if version.trim().is_empty() {
+                    "(source ILIKE '%KEV%') DESC, epss DESC, cvss DESC, published DESC, intel_id DESC".to_string()
+                } else {
+                    "(source ILIKE '%KEV%') DESC, epss DESC, cvss DESC, intel_id DESC".to_string()
+                }
+            }
+        };
         let rows = if kw.trim().is_empty() {
+            let sql = if sev_filter.is_empty() {
+                format!("SELECT {cols} FROM biz_vuln_intel ORDER BY {order_sql} LIMIT ?")
+            } else {
+                format!(
+                    "SELECT {cols} FROM biz_vuln_intel WHERE 1=1{sev_cond} ORDER BY {order_sql} LIMIT ?"
+                )
+            };
+            let mut params = Vec::new();
+            if !sev_filter.is_empty() {
+                params.push(json!(sev_filter));
+            }
+            params.push(json!(pool_limit));
             self.state
                 .db
-                .query_json(
-                    &format!(
-                        "SELECT {cols} FROM biz_vuln_intel ORDER BY (source ILIKE '%KEV%') DESC, cvss DESC, intel_id DESC LIMIT ?"
-                    ),
-                    &[json!(limit)],
-                )
+                .query_json(&sql, &params)
                 .map_err(|e| e.to_string())?
         } else {
             let like = Value::String(format!("%{}%", kw.trim()));
+            let sql = if sev_filter.is_empty() {
+                format!(
+                    "SELECT {cols} FROM biz_vuln_intel WHERE (cve ILIKE ? OR title ILIKE ? OR summary ILIKE ? OR cpe ILIKE ? OR product ILIKE ?) ORDER BY {order_sql} LIMIT ?"
+                )
+            } else {
+                format!(
+                    "SELECT {cols} FROM biz_vuln_intel WHERE (cve ILIKE ? OR title ILIKE ? OR summary ILIKE ? OR cpe ILIKE ? OR product ILIKE ?){sev_cond} ORDER BY {order_sql} LIMIT ?"
+                )
+            };
+            let mut params = vec![like.clone(), like.clone(), like.clone(), like.clone(), like];
+            if !sev_filter.is_empty() {
+                params.push(json!(sev_filter));
+            }
+            params.push(json!(pool_limit));
             self.state
                 .db
-                .query_json(
-                    &format!(
-                        "SELECT {cols} FROM biz_vuln_intel WHERE cve ILIKE ? OR title ILIKE ? OR summary ILIKE ? OR cpe ILIKE ? ORDER BY (source ILIKE '%KEV%') DESC, epss DESC, cvss DESC, published DESC, intel_id DESC LIMIT ?"
-                    ),
-                    &[
-                        like.clone(),
-                        like.clone(),
-                        like.clone(),
-                        like,
-                        json!(limit),
-                    ],
-                )
+                .query_json(&sql, &params)
                 .map_err(|e| e.to_string())?
         };
-        let list: Vec<Value> = rows
-            .into_iter()
-            .map(|mut r| {
-                if let Some(obj) = r.as_object_mut() {
-                    let kev = obj
-                        .get("source")
+        let cve_list: Vec<String> = rows
+            .iter()
+            .filter_map(|r| r["cve"].as_str().map(String::from))
+            .collect();
+        let all_ranges = if version.trim().is_empty() {
+            Vec::new()
+        } else {
+            crate::vulnintel::load_ranges_for_cves(&self.state, &cve_list)
+        };
+        let mut ranges_by_cve: std::collections::HashMap<String, Vec<Value>> =
+            std::collections::HashMap::new();
+        for r in all_ranges {
+            if let Some(c) = r["cve"].as_str() {
+                ranges_by_cve.entry(c.to_string()).or_default().push(r);
+            }
+        }
+        let mut scored: Vec<(i32, Value)> = Vec::with_capacity(rows.len());
+        for mut r in rows {
+            let mut rank = 1i32;
+            if let Some(obj) = r.as_object_mut() {
+                let kev = obj
+                    .get("source")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_lowercase().contains("kev"))
+                    .unwrap_or(false);
+                obj.insert("kev".into(), json!(kev));
+                obj.insert(
+                    "pocAvailable".into(),
+                    json!(
+                        obj.get("pocAvailable")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0)
+                            != 0
+                    ),
+                );
+                let cve_s = obj
+                    .get("cve")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let cwe_s = obj
+                    .get("cwe")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let summary_s = obj
+                    .get("summary")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let cwes = crate::vulnintel::cwes_from_row(&cwe_s, &summary_s);
+                let skills = crate::vulnintel::related_skills_for_cwes(&self.state, &cwes);
+                obj.insert("relatedSkills".into(), json!(skills));
+                if !version.trim().is_empty() {
+                    let vs = obj
+                        .get("versionStart")
                         .and_then(|v| v.as_str())
-                        .map(|s| s.to_lowercase().contains("kev"))
-                        .unwrap_or(false);
-                    obj.insert("kev".into(), json!(kev));
+                        .unwrap_or("")
+                        .to_string();
+                    let ve = obj
+                        .get("versionEnd")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let empty_vec = Vec::new();
+                    let ranges_for_cve = ranges_by_cve.get(&cve_s).unwrap_or(&empty_vec);
+                    let (st, matched_range, matched_product) =
+                        crate::vulnintel::match_version_tri_state(
+                            &version,
+                            &target_product,
+                            &vs,
+                            &ve,
+                            ranges_for_cve,
+                        );
+                    rank = match st.as_str() {
+                        "affected" => 0,
+                        "unknown" => 1,
+                        _ => 2,
+                    };
                     obj.insert(
-                        "pocAvailable".into(),
-                        json!(
-                            obj.get("pocAvailable")
-                                .and_then(|v| v.as_i64())
-                                .unwrap_or(0)
-                                != 0
-                        ),
+                        "versionInRange".into(),
+                        match st.as_str() {
+                            "affected" => json!("affected"),
+                            "not_affected" => json!("not_affected"),
+                            _ => Value::Null,
+                        },
                     );
-                    if !version.trim().is_empty() {
-                        let vs = obj
-                            .get("versionStart")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        let ve = obj.get("versionEnd").and_then(|v| v.as_str()).unwrap_or("");
-                        let state = if vs.is_empty() && ve.is_empty() {
-                            Value::Null
-                        } else {
-                            match version_in_range(&version, vs, ve) {
-                                Some(true) => json!("affected"),
-                                Some(false) => json!("not_affected"),
-                                None => json!("unknown"),
-                            }
-                        };
-                        obj.insert("versionInRange".into(), state);
-                    }
+                    obj.insert("versionStatus".into(), json!(st));
+                    obj.insert("matchedRange".into(), json!(matched_range));
+                    obj.insert("matchedProduct".into(), json!(matched_product));
                 }
-                r
+            }
+            scored.push((rank, r));
+        }
+        // 版本三态 rank（affected=0 > unknown=1 > not_affected=2）优先；同级按请求排序或 KEV > EPSS > CVSS
+        let sort_key_c = sort_key.clone();
+        scored.sort_by(|(ra, a), (rb, b)| {
+            use std::cmp::Ordering;
+            if !version.trim().is_empty() && ra != rb {
+                return ra.cmp(rb);
+            }
+            let kev_cmp = |x: &Value| x["kev"].as_bool().unwrap_or(false);
+            if sort_key_c.is_empty()
+                || version.trim().is_empty()
+                    && !matches!(
+                        sort_key_c.as_str(),
+                        "severity" | "epss" | "cvss" | "published"
+                    )
+            {
+                let k = kev_cmp(b).cmp(&kev_cmp(a));
+                if k != Ordering::Equal {
+                    return k;
+                }
+            }
+            let secondary = match sort_key_c.as_str() {
+                "severity" => {
+                    let rank_of = |x: &Value| match x["severity"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_lowercase()
+                        .as_str()
+                    {
+                        "critical" => 5,
+                        "high" => 4,
+                        "medium" => 3,
+                        "low" => 2,
+                        _ => 1,
+                    };
+                    let c = rank_of(a).cmp(&rank_of(b));
+                    if sort_asc { c.reverse() } else { c }
+                }
+                "epss" => {
+                    let c = a["epss"]
+                        .as_f64()
+                        .unwrap_or(0.0)
+                        .partial_cmp(&b["epss"].as_f64().unwrap_or(0.0))
+                        .unwrap_or(Ordering::Equal);
+                    if sort_asc { c.reverse() } else { c }
+                }
+                "cvss" => {
+                    let c = a["cvss"]
+                        .as_f64()
+                        .unwrap_or(0.0)
+                        .partial_cmp(&b["cvss"].as_f64().unwrap_or(0.0))
+                        .unwrap_or(Ordering::Equal);
+                    if sort_asc { c.reverse() } else { c }
+                }
+                "published" => {
+                    let c = a["published"]
+                        .as_str()
+                        .unwrap_or("")
+                        .cmp(b["published"].as_str().unwrap_or(""));
+                    if sort_asc { c.reverse() } else { c }
+                }
+                _ => {
+                    let k = kev_cmp(b).cmp(&kev_cmp(a));
+                    if k != Ordering::Equal {
+                        return k;
+                    }
+                    let e = b["epss"]
+                        .as_f64()
+                        .unwrap_or(0.0)
+                        .partial_cmp(&a["epss"].as_f64().unwrap_or(0.0))
+                        .unwrap_or(Ordering::Equal);
+                    if e != Ordering::Equal {
+                        return e;
+                    }
+                    b["cvss"]
+                        .as_f64()
+                        .unwrap_or(0.0)
+                        .partial_cmp(&a["cvss"].as_f64().unwrap_or(0.0))
+                        .unwrap_or(Ordering::Equal)
+                }
+            };
+            secondary.then_with(|| {
+                b["intelId"]
+                    .as_i64()
+                    .unwrap_or(0)
+                    .cmp(&a["intelId"].as_i64().unwrap_or(0))
             })
+        });
+        let list: Vec<Value> = scored
+            .into_iter()
+            .take(limit as usize)
+            .map(|(_, r)| r)
             .collect();
         let kev_count = list
             .iter()
             .filter(|r| r.get("kev").and_then(|v| v.as_bool()).unwrap_or(false))
             .count();
+        let has_skills = list.iter().any(|r| {
+            r.get("relatedSkills")
+                .and_then(|v| v.as_array())
+                .map(|a| !a.is_empty())
+                .unwrap_or(false)
+        });
         let note = if list.is_empty() {
-            "情报库无命中：换组件英文名/厂商名（如 httpd、nginx、tomcat、spring、thinkphp、shiro、nacos）或去掉版本再试；无命中不代表无漏洞，可继续按指纹与行为验证"
+            "情报库无命中：换组件英文名/厂商名（如 httpd、nginx、tomcat、spring、thinkphp、shiro、nacos）或去掉版本再试；无命中不代表无漏洞，可继续按指纹与行为验证".to_string()
         } else {
-            "kev=true 表示 CISA 已确认在野利用（优先级最高）；versionInRange 仅表示版本落在受影响区间（命中≠漏洞存在，必须实测验证；区间为空/unknown 也不代表不受影响）；下一步用 get_vuln(cve=...) 看详情、get_poc(cve=...) 找现成 PoC"
+            let mut n = String::from(
+                "kev=true 表示 CISA 已确认在野利用（优先级最高）；versionInRange 仅表示版本落在受影响区间（命中≠漏洞存在，必须实测验证；区间为空/unknown 也不代表不受影响）；下一步用 get_vuln(cve=...) 看详情、get_poc(cve=...) 找现成 PoC",
+            );
+            if !version.trim().is_empty() {
+                n.push_str("；已按 affected > unknown > not_affected 与 matchedRange 排序，可用 versionStatus 复核");
+            }
+            if has_skills {
+                n.push_str("；relatedSkills 为按 CWE 标签匹配的现有 Skill，可用 load_skill(name=...) 加载对应方法论");
+            }
+            n
         };
         let payload = json!({
             "query": kw.trim(),
+            "version": version.trim(),
+            "sort": sort_key,
             "count": list.len(),
             "total": list.len(),
             "kev_count": kev_count,

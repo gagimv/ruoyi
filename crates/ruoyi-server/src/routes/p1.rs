@@ -2570,73 +2570,86 @@ pub async fn vulnintel_epss_import(
 ) -> ApiResp {
     require(&user, "business:task:edit")?;
     let url = body_str(&body, "url");
-    let entries: Vec<Value> = if let Some(arr) = body.get("entries").and_then(|v| v.as_array()) {
-        arr.clone()
+    let deadline = std::time::Instant::now() + Duration::from_secs(300);
+    let (entries, score_date) = if let Some(arr) = body.get("entries").and_then(|v| v.as_array()) {
+        let mut list: Vec<Value> = Vec::new();
+        for e in arr {
+            let cve = body_str(e, "cve");
+            if cve.is_empty() {
+                continue;
+            }
+            let score = e
+                .get("epss")
+                .and_then(|v| v.as_f64())
+                .or_else(|| {
+                    e.get("epss")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse().ok())
+                })
+                .unwrap_or(0.0);
+            let pct = e
+                .get("percentile")
+                .and_then(|v| v.as_f64())
+                .or_else(|| e.get("pct").and_then(|v| v.as_f64()))
+                .unwrap_or(0.0);
+            let dt = body_str(e, "scoreDate");
+            list.push(json!({"cve": cve, "epss": score, "pct": pct, "dt": if dt.is_empty() { "" } else { dt.as_str() }}));
+        }
+        let sd = body_str(&body, "scoreDate");
+        (list, sd)
     } else if !url.is_empty() {
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
+            .timeout(Duration::from_secs(120))
             .build()
             .map_err(|e| ApiError::error(e.to_string()))?;
-        let text = client
+        let bytes = client
             .get(&url)
             .send()
             .await
             .map_err(|e| ApiError::error(format!("EPSS 拉取失败: {e}")))?
-            .text()
+            .bytes()
             .await
             .map_err(|e| ApiError::error(e.to_string()))?;
-        // 支持 CSV（cve,epss,percentile）或 JSON
-        if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&text) {
-            arr
+        let text = if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
+            use std::io::Read;
+            let mut s = String::new();
+            flate2::read::GzDecoder::new(&bytes[..])
+                .read_to_string(&mut s)
+                .map_err(|e| ApiError::error(format!("EPSS 解压失败: {e}")))?;
+            s
         } else {
+            String::from_utf8_lossy(&bytes).to_string()
+        };
+        if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&text) {
             let mut list = Vec::new();
-            for line in text.lines().skip(1).take(50000) {
-                let parts: Vec<&str> = line.split(',').collect();
-                if parts.len() >= 2 {
-                    if let Ok(score) = parts[1].trim().parse::<f64>() {
-                        list.push(json!({ "cve": parts[0].trim(), "epss": score }));
-                    }
+            for e in arr {
+                let cve = body_str(&e, "cve");
+                if cve.is_empty() {
+                    continue;
                 }
+                let score = e.get("epss").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let pct = e.get("percentile").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                list.push(json!({"cve": cve, "epss": score, "pct": pct, "dt": ""}));
             }
-            list
+            (list, String::new())
+        } else {
+            let (sd, list) = crate::vulnintel::parse_epss_csv(&text);
+            (list, sd)
         }
     } else {
-        Vec::new()
+        (Vec::new(), String::new())
     };
     if entries.is_empty() {
         return Err(ApiError::bad_request(
             "需要 entries 数组或可解析的 EPSS url",
         ));
     }
-    let mut updated = 0usize;
-    for e in entries.iter().take(50000) {
-        let cve = body_str(e, "cve");
-        if cve.is_empty() {
-            continue;
-        }
-        let score = e
-            .get("epss")
-            .and_then(|v| v.as_f64())
-            .or_else(|| {
-                e.get("epss")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| s.parse().ok())
-            })
-            .unwrap_or(0.0);
-        let n = state
-            .db
-            .execute(
-                "UPDATE biz_vuln_intel SET epss = ? WHERE cve = ?",
-                &[json!(score), json!(cve)],
-            )
-            .unwrap_or(0);
-        if n > 0 {
-            updated += 1;
-        }
-    }
+    let updated =
+        crate::vulnintel::apply_epss_entries_manual(&state, &entries, &score_date, deadline)
+            .map_err(ApiError::error)?;
     json_ok(RuoYi::ok_msg_data(
         &format!("EPSS 导入完成，更新 {updated} 条"),
-        json!({ "processed": entries.len(), "updated": updated }),
+        json!({ "processed": entries.len(), "updated": updated, "scoreDate": score_date }),
     ))
 }
 

@@ -1048,6 +1048,8 @@ impl ModelProvider for OpenAiCompatProvider {
         let mut content = String::new();
         let mut usage = Usage::default();
         let mut finish_reason = "stop".to_string();
+        let mut saw_done = false;
+        let mut saw_finish = false;
         while let Some(chunk) = stream.next().await {
             let bytes = chunk.map_err(|e| format!("LLM 流读取失败: {e}"))?;
             buf.push_str(&String::from_utf8_lossy(&bytes));
@@ -1058,7 +1060,11 @@ impl ModelProvider for OpenAiCompatProvider {
                     continue;
                 };
                 let data = data.trim();
-                if data.is_empty() || data == "[DONE]" {
+                if data == "[DONE]" {
+                    saw_done = true;
+                    continue;
+                }
+                if data.is_empty() {
                     continue;
                 }
                 if let Ok(v) = serde_json::from_str::<Value>(data) {
@@ -1070,7 +1076,10 @@ impl ModelProvider for OpenAiCompatProvider {
                             }
                         }
                         if let Some(f) = choice.get("finish_reason").and_then(|x| x.as_str()) {
-                            finish_reason = f.to_string();
+                            if !f.is_empty() {
+                                finish_reason = f.to_string();
+                                saw_finish = true;
+                            }
                         }
                     }
                     if let Some(u) = v.get("usage") {
@@ -1084,6 +1093,15 @@ impl ModelProvider for OpenAiCompatProvider {
                     }
                 }
             }
+        }
+        if buf.trim() == "data: [DONE]" {
+            saw_done = true;
+        }
+        if !saw_done && !saw_finish {
+            return Err(
+                "LLM 流式响应提前中断（EOF 前未收到 [DONE] 或 finish_reason，疑似上游断流）"
+                    .to_string(),
+            );
         }
         Ok(ModelResponse {
             content,

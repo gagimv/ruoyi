@@ -140,51 +140,114 @@ pub fn is_transient_llm_error(msg: &str) -> bool {
     .any(|k| m.contains(k))
 }
 
-/// 明确额度不足类错误：触发任务 LLM 配置链故障转移到下一项（对齐原版：仅额度错误推进任务链）。
+/// 明确额度/欠费类错误：触发任务 LLM 配置链故障转移到下一项（仅真实欠费推进任务链）。
+/// 收窄原则（对齐原版 `docs/03-LLM接入层.md`）：普通 429 / RPM 限流绝不算欠费；
+/// 排除限流措辞与 401/5xx 状态码，只认 `insufficient_quota` / `billing_hard_limit` /
+/// `credit balance` / `余额不足` 等确定性余额耗尽信号。
 pub fn is_quota_llm_error(msg: &str) -> bool {
     let m = msg.to_lowercase();
-    [
+    if let Some(code) = http_status_of(msg) {
+        if code == 401 || (500..=599).contains(&code) {
+            return false;
+        }
+    }
+    let strong_billing = [
         "insufficient_quota",
         "insufficient quota",
-        "quota exceeded",
+        "billing_hard_limit",
+        "billing hard limit",
+        "credit balance",
+        "insufficient_credit",
+        "insufficient credit",
+        "out of credit",
+        "credits exhausted",
+        "credit exhausted",
         "exceeded your current quota",
-        "rate_limit_exceeded",
-        "model_rate_limit_exceeded",
-        "http 429",
-        "too many requests",
-        "limit for this model",
-        "quota",
-        "额度",
-        "配额",
         "余额不足",
-        "balance",
-        "billing",
-        "credit",
-        "请求过于频繁",
-        "限流",
+        "账户余额",
+        "余额已用尽",
+        "欠费",
+        "额度已耗尽",
+        "额度已用尽",
     ]
     .iter()
-    .any(|k| m.contains(k))
+    .any(|k| m.contains(k));
+    if strong_billing {
+        return true;
+    }
+    (m.contains("quota exceeded") || m.contains("配额耗尽") || m.contains("配额已耗尽"))
+        && !m.contains("rate limit")
+        && !m.contains("rate_limit")
+        && !m.contains("限流")
+}
+
+/// 任务 LLM 配置链硬停错误标记：引擎凭该稳定标记将意图落 `blocked` + `llm_quota_exhausted`。
+pub const CHAIN_EXHAUSTED_MARKER: &str = "[llm_chain_exhausted]";
+
+pub fn is_chain_exhausted_error(msg: &str) -> bool {
+    msg.contains(CHAIN_EXHAUSTED_MARKER)
+}
+
+/// 任务链耗尽是否允许静默回退全局池（默认 false：限定任务预算/账号边界，绝不静默烧全局 Key）。
+pub fn chain_fallback_global(state: &AppState) -> bool {
+    state
+        .settings
+        .lock()
+        .get("biz.llm.chain_fallback_global")
+        .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
+        .unwrap_or(false)
 }
 
 /// 任务 LLM 配置链故障转移：把当前生效通道推进到链中的下一项并记录活动。
-/// 返回下一项 profileId；链已耗尽返回 None。
+/// 使用 `active_llm_profile_id` + `llm_chain_revision` 条件更新（CAS），避免并发 worker
+/// 基于同一旧快照互相覆盖游标或跳项；链已耗尽时持久化 `llm_chain_exhausted` 并返回 None。
 fn chain_advance(
     state: &AppState,
     task_id: i64,
     chain: &[i64],
     from_idx: usize,
+    expected_active: i64,
+    revision: i64,
     reason: &str,
 ) -> Option<i64> {
     if from_idx + 1 >= chain.len() {
+        let _ = state.db.execute(
+            "UPDATE biz_task SET llm_chain_exhausted = ?::text WHERE task_id = ?::bigint AND COALESCE(active_llm_profile_id, 0) = ?::bigint AND COALESCE(llm_chain_revision, 1) = ?::bigint",
+            &[
+                json!(format!("{} | {reason}", now_string())),
+                json!(task_id),
+                json!(expected_active),
+                json!(revision),
+            ],
+        );
         return None;
     }
     let prev = chain[from_idx];
     let next = chain[from_idx + 1];
-    let _ = state.db.execute(
-        "UPDATE biz_task SET active_llm_profile_id = ?::bigint, llm_profile_id = ?::bigint WHERE task_id = ?::bigint",
-        &[json!(next), json!(next), json!(task_id)],
-    );
+    let affected = state
+        .db
+        .execute(
+            "UPDATE biz_task SET active_llm_profile_id = ?::bigint, llm_profile_id = ?::bigint, llm_chain_exhausted = '' WHERE task_id = ?::bigint AND COALESCE(active_llm_profile_id, 0) = ?::bigint AND COALESCE(llm_chain_revision, 1) = ?::bigint",
+            &[
+                json!(next),
+                json!(next),
+                json!(task_id),
+                json!(expected_active),
+                json!(revision),
+            ],
+        )
+        .unwrap_or(0);
+    if affected == 0 {
+        // 游标已被并发 worker 推进或用户通过 task_llm_put 修改（revision 变化）：不覆盖
+        let cur = state
+            .db
+            .query_i64(
+                "SELECT COALESCE(active_llm_profile_id, 0) FROM biz_task WHERE task_id = ?",
+                &[json!(task_id)],
+            )
+            .unwrap_or(0);
+        return if cur > 0 { Some(cur) } else { Some(next) };
+    }
     crate::engine::record_activity(
         state,
         task_id,
@@ -278,7 +341,7 @@ fn record_call(
     request_json: &str,
     response_json: &str,
 ) {
-    let cost = if status == "success" {
+    let cost = if matches!(status, "success" | "guard_retry") {
         model_cost(state, &p.model, prompt_tokens, completion_tokens)
     } else {
         0.0
@@ -476,12 +539,13 @@ pub fn is_fatal_llm_pool_error(msg: &str) -> bool {
 
 /// 通过通道池调用模型：按角色路由 + 优先级/轮询顺序尝试，跳过冷却中或配额耗尽的通道。
 ///
-/// 故障转移语义（对齐原版 llmpool）：
-/// - 任务 LLM 配置链内的通道按顺序尝试；任一可转移错误（认证/额度/限流/5xx/网络）都会
-///   推进到链内下一项并更新 `active_llm_profile_id`，不再因单个 403/401 直接终止任务；
-/// - 配置链耗尽后回退全局通道池其余启用通道（可用性优先），避免单通道故障拖死任务；
-/// - 健康熔断：硬错误首次即熔断，瞬时错误连续 3 次熔断，冷却阶梯 1 分钟 → 5 分钟 → 30 分钟；
-/// - 所有通道都在冷却时仍探测首个通道（避免整体停摆）。
+/// 故障转移语义：
+/// - 任务 LLM 配置链内的通道按顺序尝试；仅确认欠费/配额耗尽才通过 CAS 推进并持久化
+///   `active_llm_profile_id`，瞬时 5xx/超时/限流在本次调用内顺延尝试下一项但不改写任务游标；
+/// - 配置链耗尽默认硬停（返回稳定标记 `[llm_chain_exhausted]`，由引擎把意图标为
+///   `blocked` / `llm_quota_exhausted`，用户保存任务链后批量重开），绝不静默烧全局 Key；
+///   仅当显式开启 `biz.llm.chain_fallback_global=true` 时才回退全局通道池其余启用通道；
+/// - 健康熔断：硬错误首次即熔断，瞬时错误连续 3 次熔断，冷却阶梯 1 分钟 → 5 分钟 → 30 分钟。
 pub async fn complete_with_pool(
     state: &AppState,
     task_id: i64,
@@ -497,12 +561,33 @@ pub async fn complete_with_pool(
     }
     let role = agent.split('-').next().unwrap_or(agent).to_lowercase();
     let (_pid, chain, active) = crate::routes::workbench::task_llm_chain(state, task_id);
-    let chain_mode = !chain.is_empty();
+    let chain_mode = task_id > 0 && !chain.is_empty();
+    let fallback_global = chain_fallback_global(state);
+    let (revision, prior_exhausted) = state
+        .db
+        .query_one(
+            "SELECT COALESCE(llm_chain_revision, 1) AS rev, COALESCE(llm_chain_exhausted, '') AS ex FROM biz_task WHERE task_id = ?",
+            &[json!(task_id)],
+        )
+        .ok()
+        .flatten()
+        .map(|r| {
+            (
+                r["rev"].as_i64().unwrap_or(1),
+                !r["ex"].as_str().unwrap_or("").is_empty(),
+            )
+        })
+        .unwrap_or((1, false));
     let chain_start = if chain_mode {
         chain.iter().position(|id| *id == active).unwrap_or(0)
     } else {
         0
     };
+    if chain_mode && !fallback_global && prior_exhausted {
+        return Err(ApiError::error(format!(
+            "{CHAIN_EXHAUSTED_MARKER} 任务 LLM 配置链已耗尽（自上次耗尽后尚未更新配置链，已停止重复请求上游，未回退全局通道池）。请在任务设置中重新保存 LLM 配置链以自动重开阻塞意图"
+        )));
+    }
     let candidates = role_candidates(&profiles, agent);
     // (profile, 在任务配置链中的下标；None = 全局池回退通道)
     let mut ordered: Vec<(PoolProfile, Option<usize>)> = Vec::new();
@@ -512,15 +597,29 @@ pub async fn complete_with_pool(
                 ordered.push((p.clone(), Some(chain_start + offset)));
             }
         }
-        for p in &candidates {
-            if !ordered.iter().any(|(c, _)| c.profile_id == p.profile_id) {
-                ordered.push((p.clone(), None));
+        if fallback_global {
+            for p in &candidates {
+                if !ordered.iter().any(|(c, _)| c.profile_id == p.profile_id) {
+                    ordered.push((p.clone(), None));
+                }
             }
         }
         if ordered.is_empty() {
-            return Err(ApiError::error(
-                "任务 LLM 配置链中的通道均不可用或已删除，请在任务设置中重新选择配置链，或到「LLM 通道池」检查通道状态",
-            ));
+            if fallback_global {
+                return Err(ApiError::error(
+                    "任务 LLM 配置链中的通道均不可用或已删除，且全局池无可用通道，请在任务设置中重新选择配置链",
+                ));
+            }
+            let _ = state.db.execute(
+                "UPDATE biz_task SET llm_chain_exhausted = ? WHERE task_id = ?",
+                &[
+                    json!(format!("{} | 配置链通道均不可用/已删除", now_string())),
+                    json!(task_id),
+                ],
+            );
+            return Err(ApiError::error(format!(
+                "{CHAIN_EXHAUSTED_MARKER} 任务 LLM 配置链中的通道均不可用或已删除（已硬停，未回退全局通道池），请在任务设置中重新选择配置链"
+            )));
         }
     } else {
         // 兼容旧逻辑：任务指定了单个 profile 且可用时优先使用，其余按角色路由轮询
@@ -567,21 +666,7 @@ pub async fn complete_with_pool(
             let cd = state.llm_pool.cooldown_secs(p.profile_id);
             last_err = format!("通道「{}」熔断冷却中（剩余 {cd} 秒）", p.profile_name);
             all_errors.push(last_err.clone());
-            if let Some(idx) = ci {
-                if chain_advance(state, task_id, &chain, idx, "当前通道熔断冷却中").is_none()
-                    && !chain_exhausted_notified
-                {
-                    chain_exhausted_notified = true;
-                    crate::engine::record_activity(
-                        state,
-                        task_id,
-                        "llm_failover",
-                        "llm-pool",
-                        "LLM 配置链内通道均不可用，回退全局通道池",
-                        json!({ "reason": last_err }),
-                    );
-                }
-            }
+            // 冷却属于瞬时状态：本次调用顺延尝试后续通道，但不改写持久化游标
             cooling.push((p, ci));
             continue;
         }
@@ -615,7 +700,8 @@ pub async fn complete_with_pool(
             );
             all_errors.push(last_err.clone());
             if let Some(idx) = ci {
-                if chain_advance(state, task_id, &chain, idx, "配额已用尽").is_none()
+                if chain_advance(state, task_id, &chain, idx, active, revision, "配额已用尽")
+                    .is_none()
                     && !chain_exhausted_notified
                 {
                     chain_exhausted_notified = true;
@@ -624,8 +710,12 @@ pub async fn complete_with_pool(
                         task_id,
                         "llm_failover",
                         "llm-pool",
-                        "LLM 配置链内通道均不可用，回退全局通道池",
-                        json!({ "reason": last_err }),
+                        if fallback_global {
+                            "LLM 配置链内通道配额均不可用，按配置回退全局通道池"
+                        } else {
+                            "LLM 配置链内通道配额均不可用，准备硬停（不回退全局通道池）"
+                        },
+                        json!({ "reason": last_err, "fallbackGlobal": fallback_global }),
                     );
                 }
             }
@@ -637,21 +727,6 @@ pub async fn complete_with_pool(
                 p.profile_name
             );
             all_errors.push(last_err.clone());
-            if let Some(idx) = ci {
-                if chain_advance(state, task_id, &chain, idx, "通道未配置 Base URL").is_none()
-                    && !chain_exhausted_notified
-                {
-                    chain_exhausted_notified = true;
-                    crate::engine::record_activity(
-                        state,
-                        task_id,
-                        "llm_failover",
-                        "llm-pool",
-                        "LLM 配置链内通道均不可用，回退全局通道池",
-                        json!({ "reason": last_err }),
-                    );
-                }
-            }
             continue;
         }
         if p.base_url.trim().is_empty() {
@@ -743,8 +818,33 @@ pub async fn complete_with_pool(
                             req2.messages.push(TranscriptMessage::user(
                                 crate::llmguard::hint(gi).to_string(),
                             ));
-                            match provider.complete(req2.clone()).await {
+                            let g_started = std::time::Instant::now();
+                            let g_permit = state.llm_sem.acquire().await.ok();
+                            let g_res = provider.complete(req2.clone()).await;
+                            drop(g_permit);
+                            let g_req_json = request_summary(&req2);
+                            let g_latency = g_started.elapsed().as_millis() as i64;
+                            match g_res {
                                 Ok(r2) => {
+                                    let _ = state.db.execute(
+                                        "UPDATE biz_llm_profile SET quota_used = quota_used + 1 WHERE profile_id = ?",
+                                        &[json!(p.profile_id)],
+                                    );
+                                    record_call(
+                                        state,
+                                        task_id,
+                                        agent,
+                                        &role,
+                                        &p,
+                                        "guard_retry",
+                                        "",
+                                        r2.usage.prompt_tokens as i64,
+                                        r2.usage.completion_tokens as i64,
+                                        r2.usage.total_tokens as i64,
+                                        g_latency,
+                                        &g_req_json,
+                                        &response_summary(&r2),
+                                    );
                                     resp = r2;
                                     if resp.tool_calls.is_empty()
                                         && crate::llmguard::is_refusal(&resp.content)
@@ -754,7 +854,24 @@ pub async fn complete_with_pool(
                                     }
                                     break;
                                 }
-                                Err(_) => break,
+                                Err(ge) => {
+                                    record_call(
+                                        state,
+                                        task_id,
+                                        agent,
+                                        &role,
+                                        &p,
+                                        "failed",
+                                        &format!("guard_retry: {ge}"),
+                                        0,
+                                        0,
+                                        0,
+                                        g_latency,
+                                        &g_req_json,
+                                        "",
+                                    );
+                                    break;
+                                }
                             }
                         }
                         crate::engine::record_activity(
@@ -871,26 +988,27 @@ pub async fn complete_with_pool(
                 last_err = format!("{last_err}；该通道已熔断冷却 {secs} 秒");
             }
             all_errors.push(last_err.clone());
-            if let Some(idx) = ci {
-                let reason = if profile_quota {
-                    "额度不足"
-                } else if is_fatal_llm_error(&raw_err) {
-                    "认证/权限错误"
-                } else {
-                    "调用失败"
-                };
-                if chain_advance(state, task_id, &chain, idx, reason).is_none()
-                    && !chain_exhausted_notified
-                {
-                    chain_exhausted_notified = true;
-                    crate::engine::record_activity(
-                        state,
-                        task_id,
-                        "llm_failover",
-                        "llm-pool",
-                        "LLM 配置链内通道均不可用，回退全局通道池",
-                        json!({ "reason": last_err }),
-                    );
+            // 仅额度耗尽推进并持久化任务链游标；认证/瞬时错误只在本次调用内顺延下一项
+            if profile_quota {
+                if let Some(idx) = ci {
+                    if chain_advance(state, task_id, &chain, idx, active, revision, "额度不足")
+                        .is_none()
+                        && !chain_exhausted_notified
+                    {
+                        chain_exhausted_notified = true;
+                        crate::engine::record_activity(
+                            state,
+                            task_id,
+                            "llm_failover",
+                            "llm-pool",
+                            if fallback_global {
+                                "LLM 配置链额度耗尽，按配置回退全局通道池"
+                            } else {
+                                "LLM 配置链额度耗尽，按硬停策略停止（未回退全局通道池）"
+                            },
+                            json!({ "reason": last_err, "fallbackGlobal": fallback_global }),
+                        );
+                    }
                 }
             }
             continue;
@@ -913,8 +1031,17 @@ pub async fn complete_with_pool(
         ""
     };
     if chain_mode {
+        if fallback_global {
+            return Err(ApiError::error(format!(
+                "{retry_tag}任务 LLM 配置链及回退的全局通道池均尝试失败：{detail}。请检查通道 Key / 模型权限 / 网关状态，或在任务设置中重新选择配置链"
+            )));
+        }
+        let _ = state.db.execute(
+            "UPDATE biz_task SET llm_chain_exhausted = ? WHERE task_id = ? AND COALESCE(llm_chain_revision, 1) = ?",
+            &[json!(format!("{} | {detail}", now_string())), json!(task_id), json!(revision)],
+        );
         return Err(ApiError::error(format!(
-            "{retry_tag}任务 LLM 配置链已耗尽（已回退全局通道池）：{detail}。请检查通道 Key / 模型权限 / 网关状态，或在任务设置中重新选择配置链"
+            "{CHAIN_EXHAUSTED_MARKER} 任务 LLM 配置链已耗尽（已硬停，未回退全局通道池）：{detail}。请在任务设置中更新/保存配置链以自动重开阻塞意图，或开启 biz.llm.chain_fallback_global"
         )));
     }
     Err(ApiError::error(format!(
@@ -957,7 +1084,7 @@ pub fn pool_status(state: &AppState) -> Result<Value, ApiError> {
     let calls = state
         .db
         .query_one(
-            "SELECT COUNT(*) AS calls, COALESCE(SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END),0)::BIGINT AS success, COALESCE(SUM(total_tokens),0)::BIGINT AS totalTokens, COALESCE(SUM(cost_usd),0) AS costUsd FROM biz_llm_call",
+            "SELECT COUNT(*) AS calls, COALESCE(SUM(CASE WHEN status IN ('success', 'guard_retry') THEN 1 ELSE 0 END),0)::BIGINT AS success, COALESCE(SUM(total_tokens),0)::BIGINT AS totalTokens, COALESCE(SUM(cost_usd),0) AS costUsd FROM biz_llm_call",
             &[],
         )
         .map_err(db_err)?
@@ -972,7 +1099,7 @@ pub fn pool_status(state: &AppState) -> Result<Value, ApiError> {
         "now": now,
         "calls": calls,
         "byRole": by_role,
-        "strategy": "角色路由（planner/worker/mainagent/judge/reporter）+ priority DESC + default DESC，轮询起点递增；任务配置链内故障转移 + 链耗尽回退全局通道池；认证/权限/额度硬错误首次即熔断，瞬时错误连续 3 次熔断，冷却阶梯 1 分钟 → 5 分钟 → 30 分钟；支持配额、重试与按模型定价统计成本"
+        "strategy": "角色路由（planner/worker/mainagent/judge/reporter）+ priority DESC + default DESC，轮询起点递增；任务配置链内故障转移，链耗尽默认硬停并阻塞意图（biz.llm.chain_fallback_global=true 时可回退全局池）；认证/权限/欠费硬错误首次即熔断，瞬时错误连续 3 次熔断，冷却阶梯 1 分钟 → 5 分钟 → 30 分钟；支持配额、重试与按模型定价统计成本"
     }))
 }
 
@@ -984,11 +1111,53 @@ pub async fn chat_stream(
     req: ModelRequest,
     tx: tokio::sync::mpsc::Sender<String>,
 ) -> Result<ModelResponse, ApiError> {
+    chat_stream_for_task(state, 0, agent, req, tx).await
+}
+
+/// 带任务配置链优先级的流式对话补全。
+/// committed 保护：先经内部 channel 接收并转发给外部 `tx`，只有尚未收到/交付任何上游增量
+/// 时才允许切换下一通道；一旦已交付任何增量即视为 committed，立即返回断流错误，绝不换通道重发拼接。
+pub async fn chat_stream_for_task(
+    state: &AppState,
+    task_id: i64,
+    agent: &str,
+    req: ModelRequest,
+    tx: tokio::sync::mpsc::Sender<String>,
+) -> Result<ModelResponse, ApiError> {
     ensure_llm_budget(state)?;
     let profiles = load_pool(state)?;
+    let mut ordered_profiles: Vec<&PoolProfile> = Vec::new();
+    if task_id > 0 {
+        let (_pid, chain, active) = crate::routes::workbench::task_llm_chain(state, task_id);
+        if !chain.is_empty() {
+            let start = chain.iter().position(|id| *id == active).unwrap_or(0);
+            for id in chain[start..].iter().chain(chain[..start].iter()) {
+                if let Some(p) = profiles
+                    .iter()
+                    .filter(|p| !p.base_url.trim().is_empty())
+                    .find(|p| p.profile_id == *id)
+                {
+                    if !ordered_profiles
+                        .iter()
+                        .any(|q| q.profile_id == p.profile_id)
+                    {
+                        ordered_profiles.push(p);
+                    }
+                }
+            }
+        }
+    }
+    for p in profiles.iter().filter(|p| !p.base_url.trim().is_empty()) {
+        if !ordered_profiles
+            .iter()
+            .any(|q| q.profile_id == p.profile_id)
+        {
+            ordered_profiles.push(p);
+        }
+    }
     let mut last_err = String::new();
     let mut tried_any = false;
-    for p in profiles.iter().filter(|p| !p.base_url.trim().is_empty()) {
+    for p in ordered_profiles {
         if state.llm_pool.is_cooling(p.profile_id)
             || (p.quota_limit > 0 && p.quota_used >= p.quota_limit)
         {
@@ -1004,7 +1173,29 @@ pub async fn chat_stream(
         };
         let req_json = request_summary(&req);
         let started = std::time::Instant::now();
-        match provider.complete_stream(req.clone(), tx.clone()).await {
+        let _permit = state.llm_sem.acquire().await.ok();
+        let (inner_tx, mut inner_rx) = tokio::sync::mpsc::channel::<String>(64);
+        let received_chunks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rcnt = received_chunks.clone();
+        let out_tx = tx.clone();
+        let mut fwd_handle = tokio::spawn(async move {
+            while let Some(chunk) = inner_rx.recv().await {
+                rcnt.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if out_tx.send(chunk).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let stream_res = provider.complete_stream(req.clone(), inner_tx).await;
+        drop(_permit);
+        let flushed = tokio::time::timeout(std::time::Duration::from_secs(2), &mut fwd_handle)
+            .await
+            .is_ok();
+        if !flushed {
+            fwd_handle.abort();
+        }
+        let committed = received_chunks.load(std::sync::atomic::Ordering::SeqCst) > 0;
+        match stream_res {
             Ok(resp) => {
                 let _ = state.db.execute(
                     "UPDATE biz_llm_profile SET quota_used = quota_used + 1 WHERE profile_id = ?",
@@ -1012,7 +1203,7 @@ pub async fn chat_stream(
                 );
                 record_call(
                     state,
-                    0,
+                    task_id,
                     agent,
                     "chat",
                     p,
@@ -1031,7 +1222,7 @@ pub async fn chat_stream(
             Err(e) => {
                 record_call(
                     state,
-                    0,
+                    task_id,
                     agent,
                     "chat",
                     p,
@@ -1044,11 +1235,19 @@ pub async fn chat_stream(
                     &req_json,
                     "",
                 );
+                if tx.is_closed() {
+                    return Err(ApiError::error("流式客户端已断开，停止生成"));
+                }
                 let hard = is_hard_llm_failure(&e);
                 let cooled = state.llm_pool.record_failure(p.profile_id, hard, &e);
                 last_err = format!("通道「{}」流式调用失败：{e}", p.profile_name);
                 if let Some(secs) = cooled {
                     last_err = format!("{last_err}；该通道已熔断冷却 {secs} 秒");
+                }
+                if committed {
+                    return Err(ApiError::error(format!(
+                        "LLM 流式输出中断（已输出部分内容，为避免拼接重复不自动切换通道，请重新生成）：{e}"
+                    )));
                 }
                 if !should_failover_llm(&e) {
                     return Err(ApiError::error(format!("LLM 流式调用失败: {e}")));

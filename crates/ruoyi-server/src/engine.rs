@@ -2316,6 +2316,48 @@ async fn execute_intent(
             // LLM 暂不可用（中转 provider_error / 限流 / 超时 / 熔断）：不把意图判死，
             // 回退为 open 由下一轮重试（对齐 model_error 退避重跑）。
             // 认证/权限硬错误（401/403）不再重试，避免整任务无意义地空转三轮。
+            if crate::llm::is_chain_exhausted_error(&e) {
+                let mut blocked = intent.clone();
+                blocked.state = "blocked".into();
+                blocked.stop_reason = format!("llm_quota_exhausted: {e}");
+                let _ = state.db.update_intent(&blocked);
+                let _ = state.db.execute(
+                    "UPDATE biz_intent SET blocked_reason = 'llm_quota_exhausted' WHERE intent_id = ?",
+                    &[json!(intent.intent_id)],
+                );
+                save_intent_checkpoint(
+                    state,
+                    task_id,
+                    intent.intent_id,
+                    round,
+                    prior_turns,
+                    "blocked",
+                    &transcript_path,
+                );
+                record_activity(
+                    state,
+                    task_id,
+                    "intent_failed",
+                    &worker,
+                    &format!(
+                        "意图 #{} 因任务 LLM 配置链耗尽硬停（blocked/llm_quota_exhausted，未回退全局池；更新配置链后自动重开）",
+                        intent.intent_id
+                    ),
+                    json!({ "intentId": intent.intent_id, "blockedReason": "llm_quota_exhausted", "error": e }),
+                );
+                record_agent_babel(
+                    state,
+                    task_id,
+                    &worker,
+                    "planner",
+                    &format!(
+                        "意图 #{} 执行被阻塞（LLM 配置链已耗尽，未消耗全局 Key，等待更新任务 LLM 链）",
+                        intent.intent_id
+                    ),
+                    tier,
+                );
+                return false;
+            }
             let llm_unavailable = !fatal
                 && (e.contains("LLM 通道池全部失败")
                     || e.contains("配置链已耗尽")

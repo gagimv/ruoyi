@@ -1259,12 +1259,24 @@ fn task_llm_value(
             .cloned()
             .or_else(|| safe.iter().find(|p| p["status"] == "0").cloned())
     };
+    let meta = state
+        .db
+        .query_one(
+            "SELECT COALESCE(llm_chain_revision, 1) AS rev, COALESCE(llm_chain_exhausted, '') AS ex FROM biz_task WHERE task_id = ?",
+            &[json!(task_id)],
+        )
+        .ok()
+        .flatten();
+    let revision = meta.as_ref().and_then(|m| m["rev"].as_i64()).unwrap_or(1);
+    let chain_exhausted = meta.as_ref().and_then(|m| m["ex"].as_str()).unwrap_or("");
     json!({
         "taskId": task_id,
         "boundProfileId": effective_active,
         "bound": bound,
         "profileIds": chain_ids,
         "activeProfileId": effective_active,
+        "revision": revision,
+        "chainExhausted": chain_exhausted,
         "chain": chain,
         "resolution": {
             "planner": bound.clone().or_else(|| by_role("planner")),
@@ -1349,14 +1361,48 @@ pub async fn task_llm_put(
     } else {
         serde_json::to_string(&raw_ids).unwrap_or_default()
     };
-    state
+    let expected_rev = body.get("revision").and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+    });
+    let affected = if let Some(rev) = expected_rev {
+        state
+            .db
+            .execute(
+                "UPDATE biz_task SET llm_profile_id = ?::bigint, llm_profile_ids = ?::text, active_llm_profile_id = ?::bigint, llm_chain_revision = COALESCE(llm_chain_revision, 1) + 1, llm_chain_exhausted = '' WHERE task_id = ? AND COALESCE(llm_chain_revision, 1) = ?",
+                &[
+                    json!(active),
+                    json!(chain_json),
+                    json!(active),
+                    json!(task_id),
+                    json!(rev),
+                ],
+            )
+            .map_err(db_err)?
+    } else {
+        state
+            .db
+            .execute(
+                "UPDATE biz_task SET llm_profile_id = ?::bigint, llm_profile_ids = ?::text, active_llm_profile_id = ?::bigint, llm_chain_revision = COALESCE(llm_chain_revision, 1) + 1, llm_chain_exhausted = '' WHERE task_id = ?",
+                &[json!(active), json!(chain_json), json!(active), json!(task_id)],
+            )
+            .map_err(db_err)?
+    };
+    if affected == 0 {
+        return Err(ApiError::new(
+            409,
+            "任务 LLM 配置链已被并发修改（revision 冲突），请刷新最新配置后重试",
+        ));
+    }
+    // ReopenIntentsByBlockedReason：用户保存/重置任务链后，批量重开因 LLM 链耗尽/认证硬错误阻塞的意图
+    let reopened = state
         .db
         .execute(
-            "UPDATE biz_task SET llm_profile_id = ?::bigint, llm_profile_ids = ?::text, active_llm_profile_id = ?::bigint WHERE task_id = ?",
-            &[json!(active), json!(chain_json), json!(active), json!(task_id)],
+            "UPDATE biz_intent SET state = 'open', stop_reason = '', blocked_reason = '', worker = '', update_time = ? WHERE task_id = ? AND state = 'blocked' AND (blocked_reason = 'llm_quota_exhausted' OR blocked_reason = 'llm_auth_error' OR stop_reason LIKE 'llm_quota_exhausted%' OR stop_reason LIKE 'llm_auth_error%')",
+            &[json!(now_string()), json!(task_id)],
         )
-        .map_err(db_err)?;
-    let summary = if raw_ids.is_empty() {
+        .unwrap_or(0);
+    let mut summary = if raw_ids.is_empty() {
         "解除任务级 LLM 配置链（按角色/通道池路由）".to_string()
     } else {
         format!(
@@ -1365,18 +1411,25 @@ pub async fn task_llm_put(
             active
         )
     };
+    if reopened > 0 {
+        summary.push_str(&format!("；已重开 {reopened} 条 LLM 阻塞意图"));
+    }
     record_activity(
         &state,
         task_id,
         "llm_binding",
         &user.user_name,
         &summary,
-        json!({ "profileIds": raw_ids, "activeProfileId": active }),
+        json!({ "profileIds": raw_ids, "activeProfileId": active, "reopenedIntents": reopened }),
     );
-    json_ok(RuoYi::ok_msg_data(
-        "任务级 LLM 配置链已保存",
-        task_llm_value(&state, task_id, active, &raw_ids, active),
-    ))
+    if reopened > 0 || state.db.get_task(task_id).ok().flatten().is_some() {
+        state.wake_task(task_id);
+    }
+    let mut data = task_llm_value(&state, task_id, active, &raw_ids, active);
+    if let Some(obj) = data.as_object_mut() {
+        obj.insert("reopenedIntents".into(), json!(reopened));
+    }
+    json_ok(RuoYi::ok_msg_data("任务级 LLM 配置链已保存", data))
 }
 
 // ==================== 任务级意图控制 / 消息 ====================
@@ -2593,6 +2646,10 @@ const EDITABLE_KEYS: &[(&str, &str)] = &[
         "出口严格代理（true/false，默认 true：配置了出口代理但代理不可达时拒绝直连，防止泄露真实出口 IP）",
     ),
     (
+        "biz.llm.chain_fallback_global",
+        "LLM 任务配置链耗尽时允许回退全局通道池（true/false，默认 false：链耗尽硬停并落 blocked 意图，绝不静默消耗全局 Key）",
+    ),
+    (
         "biz.egress.global_proxy",
         "全局出口代理（代理池为空时所有目标流量走它；留空直连，支持 http:// / https:// / socks5://）",
     ),
@@ -2717,6 +2774,13 @@ pub async fn settings_put(
             return Err(ApiError::bad_request(
                 "biz.scope.auto_approve 仅支持 all/covered/off",
             ));
+        }
+        if matches!(
+            key.as_str(),
+            "biz.llm.chain_fallback_global" | "biz.egress.strict_proxy"
+        ) && !matches!(sval.as_str(), "" | "true" | "false")
+        {
+            return Err(ApiError::bad_request(format!("{key} 仅支持 true/false")));
         }
         if key == "biz.search.provider"
             && !sval.is_empty()

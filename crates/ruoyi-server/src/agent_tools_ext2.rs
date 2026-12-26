@@ -347,7 +347,7 @@ impl AgentToolExecutor {
         let intel_id = a_i64(args, "intel_id");
         let cve = a_str_any(args, &["cve", "cve_id", "cveId"]);
         let kw = a_str(args, "keyword");
-        let cols = "intel_id AS intelId, cve, title, severity, source, published, summary, poc_available AS pocAvailable, version_start AS versionStart, version_end AS versionEnd, cpe, cvss, matched_assets AS matchedAssets, epss, ghsa, poc_url AS pocUrl, references_json AS referencesJson, nuclei_template AS nucleiTemplate, create_time AS createTime";
+        let cols = "intel_id AS intelId, cve, title, severity, source, published, summary, poc_available AS pocAvailable, version_start AS versionStart, version_end AS versionEnd, cpe, cvss, matched_assets AS matchedAssets, epss, epss_percentile AS epssPercentile, epss_date AS epssDate, cwe, ghsa, poc_url AS pocUrl, references_json AS referencesJson, nuclei_template AS nucleiTemplate, create_time AS createTime";
         let row = if intel_id > 0 {
             self.state
                 .db
@@ -405,6 +405,27 @@ impl AgentToolExecutor {
                         != 0
                 ),
             );
+        }
+        let cve_key = r["cve"].as_str().unwrap_or("").to_string();
+        let ranges = crate::vulnintel::load_ranges_for_cves(&self.state, &[cve_key.clone()]);
+        let ranges: Vec<Value> = ranges
+            .into_iter()
+            .map(|mut x| {
+                if let Some(o) = x.as_object_mut() {
+                    o.remove("cve");
+                }
+                x
+            })
+            .collect();
+        let cwe_s = r["cwe"].as_str().unwrap_or("").to_string();
+        let sum_s = r["summary"].as_str().unwrap_or("").to_string();
+        let cwes = crate::vulnintel::cwes_from_row(&cwe_s, &sum_s);
+        let skills = crate::vulnintel::related_skills_for_cwes(&self.state, &cwes);
+        if let Some(obj) = r.as_object_mut() {
+            if !ranges.is_empty() {
+                obj.insert("ranges".into(), Value::Array(ranges));
+            }
+            obj.insert("relatedSkills".into(), json!(skills));
         }
         Ok(wrap_untrusted("get_vuln", &r.to_string()))
     }

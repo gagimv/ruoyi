@@ -222,6 +222,8 @@ pub fn pk_of(table: &str) -> Option<&'static str> {
         "biz_notify_delivery" => "delivery_id",
         "biz_app_log" => "log_id",
         "biz_vuln_intel" => "intel_id",
+        "biz_vuln_range" => "id",
+        "biz_skill_file" => "file_id",
         "biz_knowledge" => "knowledge_id",
         "biz_proxy" => "proxy_id",
         "biz_egress_ssh" => "egress_id",
@@ -310,6 +312,8 @@ pub const SERIAL_TABLES: &[(&str, &str)] = &[
     ("biz_notify_delivery", "delivery_id"),
     ("biz_app_log", "log_id"),
     ("biz_vuln_intel", "intel_id"),
+    ("biz_vuln_range", "id"),
+    ("biz_skill_file", "file_id"),
     ("biz_knowledge", "knowledge_id"),
     ("biz_proxy", "proxy_id"),
     ("biz_egress_ssh", "egress_id"),
@@ -475,6 +479,50 @@ impl Db {
                     Err(e)
                 }
             }
+        })
+    }
+
+    /// EPSS 单批（<=5000 条）事务更新：json_to_recordset 一次 JOIN 批量写 epss / epss_percentile / epss_date。
+    pub fn update_epss_json_batch(&self, rows_json: &str) -> Result<u64, StoreError> {
+        let sql = pg_sql(
+            "UPDATE biz_vuln_intel v SET epss = s.epss, epss_percentile = s.pct, epss_date = CASE WHEN s.dt <> '' THEN s.dt ELSE v.epss_date END FROM json_to_recordset(?::json) AS s(cve text, epss double precision, pct double precision, dt text) WHERE v.cve = s.cve",
+        );
+        let rows_owned = rows_json.to_string();
+        self.run_in_tx(move |c| {
+            let p0 = SqlParam(Value::String(rows_owned.clone()));
+            Ok(c.execute(sql.as_str(), &[&p0 as &(dyn postgres::types::ToSql + Sync)])?)
+        })
+    }
+
+    /// 在单事务内按 `(cve, source)` 原子替换 `biz_vuln_range` 子表区间（一次 DELETE + 一次 recordset INSERT）。
+    pub fn replace_vuln_ranges_json(
+        &self,
+        cve: &str,
+        source: &str,
+        rows_json: &str,
+    ) -> Result<u64, StoreError> {
+        let del_sql = pg_sql("DELETE FROM biz_vuln_range WHERE cve = ? AND source = ?");
+        let ins_sql = pg_sql(
+            "INSERT INTO biz_vuln_range (intel_id, cve, vendor, product, cpe, ecosystem, package_name, version_start, version_end, start_inclusive, end_inclusive, range_expr, source, create_time) SELECT s.intel_id, s.cve, s.vendor, s.product, s.cpe, s.ecosystem, s.package_name, s.version_start, s.version_end, s.start_inclusive, s.end_inclusive, s.range_expr, s.source, s.ct FROM json_to_recordset(?::json) AS s(intel_id bigint, cve text, vendor text, product text, cpe text, ecosystem text, package_name text, version_start text, version_end text, start_inclusive boolean, end_inclusive boolean, range_expr text, source text, ct text)",
+        );
+        let cve_owned = cve.to_string();
+        let src_owned = source.to_string();
+        let rows_owned = rows_json.to_string();
+        self.run_in_tx(move |c| {
+            let p0 = SqlParam(Value::String(cve_owned.clone()));
+            let p1 = SqlParam(Value::String(src_owned.clone()));
+            c.execute(
+                del_sql.as_str(),
+                &[
+                    &p0 as &(dyn postgres::types::ToSql + Sync),
+                    &p1 as &(dyn postgres::types::ToSql + Sync),
+                ],
+            )?;
+            let p2 = SqlParam(Value::String(rows_owned.clone()));
+            Ok(c.execute(
+                ins_sql.as_str(),
+                &[&p2 as &(dyn postgres::types::ToSql + Sync)],
+            )?)
         })
     }
 

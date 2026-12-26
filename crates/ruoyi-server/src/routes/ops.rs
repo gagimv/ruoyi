@@ -2199,7 +2199,16 @@ pub async fn vulnintel_check_version(
         .ok_or_else(|| ApiError::not_found("未找到该 CVE 情报"))?;
     let vs = row["versionStart"].as_str().unwrap_or("");
     let ve = row["versionEnd"].as_str().unwrap_or("");
-    let in_range = if vs.is_empty() && ve.is_empty() {
+    let child_ranges = crate::vulnintel::load_ranges_for_cves(&state, &[cve.clone()]);
+    let in_range = if !child_ranges.is_empty() {
+        let (st, _mr, _mp) =
+            crate::vulnintel::match_version_tri_state(&version, "", vs, ve, &child_ranges);
+        match st.as_str() {
+            "affected" => json!(true),
+            "not_affected" => json!(false),
+            _ => Value::Null,
+        }
+    } else if vs.is_empty() && ve.is_empty() {
         Value::Null
     } else {
         match version_in_range(&version, vs, ve) {

@@ -1481,4 +1481,45 @@ ALTER TABLE biz_goal ADD COLUMN IF NOT EXISTS proof_evidence TEXT NOT NULL DEFAU
 ALTER TABLE biz_task ADD COLUMN IF NOT EXISTS first_run_at BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE biz_task ADD COLUMN IF NOT EXISTS deadline_at BIGINT NOT NULL DEFAULT 0;
 
+-- 2026-12-26 第二批：漏洞版本区间子表、EPSS percentile/date、CWE/商品冗余、LLM 链耗尽与版本 CAS、技能附件表
+CREATE TABLE IF NOT EXISTS biz_vuln_range (
+  id BIGSERIAL PRIMARY KEY,
+  intel_id BIGINT NOT NULL DEFAULT 0,
+  cve VARCHAR(32) NOT NULL DEFAULT '',
+  vendor VARCHAR(200) NOT NULL DEFAULT '',
+  product VARCHAR(200) NOT NULL DEFAULT '',
+  cpe VARCHAR(500) NOT NULL DEFAULT '',
+  ecosystem VARCHAR(50) NOT NULL DEFAULT '',
+  package_name VARCHAR(200) NOT NULL DEFAULT '',
+  version_start VARCHAR(100) NOT NULL DEFAULT '',
+  version_end VARCHAR(100) NOT NULL DEFAULT '',
+  start_inclusive BOOLEAN NOT NULL DEFAULT TRUE,
+  end_inclusive BOOLEAN NOT NULL DEFAULT TRUE,
+  range_expr TEXT NOT NULL DEFAULT '',
+  source VARCHAR(30) NOT NULL DEFAULT '',
+  create_time VARCHAR(40) NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_biz_vuln_range_cve_product ON biz_vuln_range(cve, product);
+CREATE INDEX IF NOT EXISTS idx_biz_vuln_range_product ON biz_vuln_range(product);
+CREATE INDEX IF NOT EXISTS idx_biz_vuln_range_cve_source ON biz_vuln_range(cve, source);
+CREATE INDEX IF NOT EXISTS idx_biz_vuln_range_intel ON biz_vuln_range(intel_id);
+ALTER TABLE biz_vuln_intel ADD COLUMN IF NOT EXISTS epss_percentile DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE biz_vuln_intel ADD COLUMN IF NOT EXISTS epss_date VARCHAR(32) NOT NULL DEFAULT '';
+ALTER TABLE biz_vuln_intel ADD COLUMN IF NOT EXISTS cwe VARCHAR(200) NOT NULL DEFAULT '';
+ALTER TABLE biz_vuln_intel ADD COLUMN IF NOT EXISTS product VARCHAR(200) NOT NULL DEFAULT '';
+ALTER TABLE biz_task ADD COLUMN IF NOT EXISTS llm_chain_exhausted TEXT NOT NULL DEFAULT '';
+ALTER TABLE biz_task ADD COLUMN IF NOT EXISTS llm_chain_revision BIGINT NOT NULL DEFAULT 1;
+ALTER TABLE biz_intent ADD COLUMN IF NOT EXISTS blocked_reason TEXT NOT NULL DEFAULT '';
+CREATE TABLE IF NOT EXISTS biz_skill_file (
+  file_id BIGSERIAL PRIMARY KEY,
+  skill_name VARCHAR(200) NOT NULL DEFAULT '',
+  file_path VARCHAR(500) NOT NULL DEFAULT '',
+  content TEXT NOT NULL DEFAULT '',
+  size BIGINT NOT NULL DEFAULT 0,
+  create_time VARCHAR(40) NOT NULL DEFAULT '',
+  update_time VARCHAR(40) NOT NULL DEFAULT '',
+  CONSTRAINT uq_biz_skill_file UNIQUE (skill_name, file_path)
+);
+CREATE INDEX IF NOT EXISTS idx_biz_skill_file_skill ON biz_skill_file(skill_name);
+
 "#;

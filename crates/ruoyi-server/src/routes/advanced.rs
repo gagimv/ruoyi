@@ -976,8 +976,15 @@ pub async fn llm_chat_stream(
     let (tx, rx) = tokio::sync::mpsc::channel::<String>(64);
     let st = state.clone();
     let agent = format!("chat-{}", user.user_name);
+    let task_id = body
+        .get("taskId")
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        })
+        .unwrap_or(0);
     tokio::spawn(async move {
-        match crate::llm::chat_stream(&st, &agent, req, tx.clone()).await {
+        match crate::llm::chat_stream_for_task(&st, task_id, &agent, req, tx.clone()).await {
             Ok(resp) => {
                 let _ = tx
                     .send(format!(
