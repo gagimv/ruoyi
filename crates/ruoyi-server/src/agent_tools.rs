@@ -878,11 +878,12 @@ impl AgentToolExecutor {
                 }
             }
             Ok(Some(p)) if !p.trim().is_empty() => {
+                let for_sandbox = crate::sandbox::proxy_for_container(p.trim());
                 for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
                     proxy_env_obj.insert(k.to_string(), json!(p.trim()));
                     proxy_prefix.push_str(&format!(
                         "export {k}='{}'; ",
-                        p.trim().replace('\'', "'\''")
+                        for_sandbox.replace('\'', "'\''")
                     ));
                 }
             }

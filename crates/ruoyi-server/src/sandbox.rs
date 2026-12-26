@@ -98,6 +98,9 @@ pub fn docker_run_args(
         name.into(),
         "--network".into(),
         network.into(),
+        // 容器内回环代理（如宿主 127.0.0.1 的 ProxyCat）通过 host.docker.internal 寻址宿主网关
+        "--add-host".into(),
+        "host.docker.internal:host-gateway".into(),
         // 能力最小化：默认仅 NET_RAW（nmap SYN 扫描等）
         "--cap-drop".into(),
         "ALL".into(),
@@ -214,6 +217,33 @@ async fn ensure_network(network: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// 将指向宿主回环地址（127.0.0.1 / localhost / [::1]）的代理 URL 重写为容器可达的
+/// `host.docker.internal`（与 `docker_run_args` 的 `--add-host host.docker.internal:host-gateway` 配套）。
+/// 非回环代理与无法识别的字符串原样返回；宿主侧 bash 不使用此转换。
+pub fn proxy_for_container(proxy: &str) -> String {
+    let t = proxy.trim();
+    for scheme in ["http://", "https://", "socks5://", "socks5h://"] {
+        if let Some(rest) = t.strip_prefix(scheme) {
+            let auth_end = rest.find('/').unwrap_or(rest.len());
+            let auth = &rest[..auth_end];
+            let (userinfo, hostport) = match auth.rfind('@') {
+                Some(i) => (&auth[..=i], &auth[i + 1..]),
+                None => ("", auth),
+            };
+            for loop_h in ["127.0.0.1", "localhost", "[::1]"] {
+                if hostport == loop_h || hostport.starts_with(&format!("{loop_h}:")) {
+                    return format!(
+                        "{scheme}{userinfo}host.docker.internal{}{}",
+                        &hostport[loop_h.len()..],
+                        &rest[auth_end..]
+                    );
+                }
+            }
+        }
+    }
+    t.to_string()
 }
 
 fn host_data_dir(state: &AppState) -> std::path::PathBuf {
@@ -505,6 +535,37 @@ mod tests {
             !args.contains(&"NET_ADMIN".to_string()),
             "NET_ADMIN must be opt-in"
         );
+    }
+
+    #[test]
+    fn run_args_add_host_gateway_and_loopback_proxy_rewrite() {
+        let args = docker_run_args(
+            "ruoyi-sandbox:local",
+            "ruoyi-sandbox-net",
+            "",
+            "ruoyi-sbx-9",
+            Path::new("/data/tasks/9"),
+        );
+        assert!(args.contains(&"--add-host".to_string()));
+        assert!(args.contains(&"host.docker.internal:host-gateway".to_string()));
+
+        assert_eq!(
+            proxy_for_container("http://127.0.0.1:8080"),
+            "http://host.docker.internal:8080"
+        );
+        assert_eq!(
+            proxy_for_container("socks5h://user:pass@localhost:1080/path"),
+            "socks5h://user:pass@host.docker.internal:1080/path"
+        );
+        assert_eq!(
+            proxy_for_container("http://[::1]:7890"),
+            "http://host.docker.internal:7890"
+        );
+        assert_eq!(
+            proxy_for_container("http://10.0.0.5:8080"),
+            "http://10.0.0.5:8080"
+        );
+        assert_eq!(proxy_for_container("  "), "");
     }
 
     #[test]
