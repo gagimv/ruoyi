@@ -7,8 +7,9 @@
 use crate::context::{add_graph_edge, bm25_search_tools, graph_overview, upsert_graph_node};
 use crate::engine::record_activity;
 use crate::routes::tools::{
-    evaluate_action, load_cookies, parse_headers, persist_traffic_with_role, pick_proxy,
-    program_extra_headers, program_max_concurrent, record_proxy_failure, save_cookies, scope_guard,
+    evaluate_action_smart, load_cookies, parse_headers, persist_traffic_with_role, pick_proxy,
+    program_extra_headers, program_max_concurrent, record_proxy_failure, save_cookies,
+    scope_guard_paced,
 };
 use crate::state::AppState;
 use crate::util::db_err;
@@ -1192,6 +1193,39 @@ impl AgentToolExecutor {
     }
 
     /// 统一的外部工具执行：scope 校验 → 三层拦截 → UA/横向 OPSEC 适配 → 沙箱/宿主执行 → 不可信输出包裹。
+    pub(crate) async fn guard_eval(
+        &self,
+        tool_name: &str,
+        kind: &str,
+        text: &str,
+        use_judge: bool,
+        approval_id: Option<i64>,
+    ) -> Result<crate::routes::tools::EvalOutcome, String> {
+        let cwd = self.workdir.to_string_lossy().to_string();
+        let outcome = evaluate_action_smart(
+            &self.state,
+            self.task_id,
+            kind,
+            text,
+            &self.actor,
+            use_judge,
+            approval_id,
+            tool_name,
+            &cwd,
+        )
+        .await
+        .map_err(|e| e.msg)?;
+        if self.intent_id > 0 {
+            if let Some(pid) = outcome.pending_id {
+                let _ = self.state.db.execute(
+                    "UPDATE biz_intercept_pending SET intent_id = ? WHERE pending_id = ? AND intent_id = 0",
+                    &[json!(self.intent_id), json!(pid)],
+                );
+            }
+        }
+        Ok(outcome)
+    }
+
     async fn run_external_tool(
         &self,
         tool_name: &str,
@@ -1201,19 +1235,14 @@ impl AgentToolExecutor {
     ) -> Result<String, String> {
         if let Some(t) = target {
             if !t.trim().is_empty() {
-                scope_guard(&self.state, self.task_id, t).map_err(|e| e.msg)?;
+                scope_guard_paced(&self.state, self.task_id, t)
+                    .await
+                    .map_err(|e| e.msg)?;
             }
         }
-        let outcome = evaluate_action(
-            &self.state,
-            self.task_id,
-            "command",
-            command,
-            &self.actor,
-            true,
-            None,
-        )
-        .map_err(|e| e.msg)?;
+        let outcome = self
+            .guard_eval("run_tool", "command", command, true, None)
+            .await?;
         if outcome.action == "block" {
             return Err(format!("被拦截：{}", outcome.reason));
         }
@@ -1500,7 +1529,9 @@ impl AgentToolExecutor {
         } else {
             host
         };
-        scope_guard(&self.state, self.task_id, host_only).map_err(|e| e.msg)?;
+        scope_guard_paced(&self.state, self.task_id, host_only)
+            .await
+            .map_err(|e| e.msg)?;
         let cmd = format!(
             "if command -v testssl.sh >/dev/null 2>&1; then testssl.sh --fast --color 0 {}:{}; else nmap -Pn -T2 --max-rate 10 -p {} --script ssl-enum-ciphers,ssl-cert {}; fi",
             shell_quote(host_only),
@@ -1823,14 +1854,30 @@ impl AgentToolExecutor {
                 ],
             )
             .map_err(|e| e.to_string())?;
-        let base = if !self.state.config.public_base_url.is_empty() {
-            self.state.config.public_base_url.clone()
-        } else {
-            format!("http://{}", self.state.config.addr)
-        };
+        let base = crate::routes::p2::oast_public_base(&self.state);
+        let fixed = crate::routes::p2::oast_public_base_is_fixed(&self.state);
+        let base_lc = base.to_ascii_lowercase();
+        let is_local_base = base_lc.contains("127.0.0.1")
+            || base_lc.contains("0.0.0.0")
+            || base_lc.contains("localhost");
+        let runner_tunnel = crate::c2_relay::is_runner_tunnel_env(&self.state);
+        let ephemeral = base_lc.contains("trycloudflare.com") && !fixed;
+        if runner_tunnel && is_local_base {
+            return Ok(json!({
+                "configured": false,
+                "token": token,
+                "capability": "oast_callback",
+                "reason": "当前处于无公网入站的环境（runner-tunnel），且未配置固定域名 OAST 基地址（biz.oast.public_base），本地 127.0.0.1/0.0.0.0 回调地址外部目标不可达。",
+                "hint": "请配置固定域名 Cloudflare Tunnel HTTP ingress 指向本服务 8080 端口，并把该固定域名（https://...）写入系统设置 biz.oast.public_base 或环境变量 RUOYI_OAST_PUBLIC_BASE；或设置 RUOYI_PUBLIC_INGRESS_ADDR 指向公网入口后重试。"
+            }).to_string());
+        }
         Ok(json!({
+            "configured": true,
             "token": token,
             "url": format!("{base}/oast/{token}"),
+            "fixedDomain": fixed,
+            "ephemeralDomain": ephemeral,
+            "warning": if ephemeral { "当前 OAST 使用 Quick Tunnel 临时域名，跨接棒换 VM 后域名失效会导致后续回连丢失；建议配置 biz.oast.public_base 固定域名 Tunnel ingress。" } else { "" },
             "usage": "将回调 URL 放入 SSRF/盲注/Log4j/XXE payload，触发后用 oast_poll(token) 查看命中"
         })
         .to_string())
@@ -1860,7 +1907,9 @@ impl AgentToolExecutor {
         if !url.starts_with("http://") && !url.starts_with("https://") {
             return Err("url 需为 http(s) URL".into());
         }
-        scope_guard(&self.state, self.task_id, &url).map_err(|e| e.msg)?;
+        scope_guard_paced(&self.state, self.task_id, &url)
+            .await
+            .map_err(|e| e.msg)?;
         let wait_ms = a_i64(args, "wait_ms").clamp(500, 15000);
         let bin = if self.state.config.sandbox_enabled {
             "chromium".to_string()
@@ -2343,23 +2392,18 @@ impl AgentToolExecutor {
         if url.is_empty() {
             return Err("url is required".into());
         }
-        scope_guard(&self.state, self.task_id, &url).map_err(|e| e.msg)?;
+        scope_guard_paced(&self.state, self.task_id, &url)
+            .await
+            .map_err(|e| e.msg)?;
         let req_body = a_str(args, "body");
         let text = format!("{method} {url} {req_body}");
         let approval_id = args
             .get("approval_id")
             .and_then(|v| v.as_i64())
             .or_else(|| args.get("approvalId").and_then(|v| v.as_i64()));
-        let outcome = evaluate_action(
-            &self.state,
-            self.task_id,
-            "http",
-            &text,
-            &self.actor,
-            true,
-            approval_id,
-        )
-        .map_err(|e| e.msg)?;
+        let outcome = self
+            .guard_eval("http_request", "http", &text, true, approval_id)
+            .await?;
         if outcome.action == "block" {
             return Err(format!("被拦截：{}", outcome.reason));
         }
@@ -2593,17 +2637,19 @@ impl AgentToolExecutor {
         if username.is_empty() {
             return Err("username or credential_id is required".into());
         }
-        scope_guard(&self.state, self.task_id, &url).map_err(|e| e.msg)?;
-        let outcome = evaluate_action(
-            &self.state,
-            self.task_id,
-            "http",
-            &format!("POST {url} login"),
-            &self.actor,
-            true,
-            args.get("approval_id").and_then(|v| v.as_i64()),
-        )
-        .map_err(|e| e.msg)?;
+        scope_guard_paced(&self.state, self.task_id, &url)
+            .await
+            .map_err(|e| e.msg)?;
+        let login_eval_text = format!("POST {url} login");
+        let outcome = self
+            .guard_eval(
+                "session_login",
+                "http",
+                &login_eval_text,
+                true,
+                args.get("approval_id").and_then(|v| v.as_i64()),
+            )
+            .await?;
         if outcome.action != "allow" {
             return Err(format!(
                 "登录被拦截/待审批：{}（pendingId={}）",
@@ -2977,6 +3023,7 @@ impl AgentToolExecutor {
             &format!("登记事实：{}", crate::context::truncate_bytes(&title, 80)),
             json!({ "evidenceId": ev_id, "nodeId": node }),
         );
+        self.state.wake_task(self.task_id);
         Ok(json!({ "evidenceId": ev_id, "nodeId": node }).to_string())
     }
 
@@ -3145,6 +3192,7 @@ impl AgentToolExecutor {
             ),
             json!({ "findingId": finding_id, "fingerprint": fp }),
         );
+        self.state.wake_task(self.task_id);
         Ok(json!({ "findingId": finding_id, "fingerprint": fp, "assetId": asset_id, "evidenceLevel": level, "severity": severity }).to_string())
     }
 
@@ -3350,7 +3398,7 @@ impl AgentToolExecutor {
             .map_err(|e| e.to_string())?;
         let mut results = Vec::new();
         for u in urls.into_iter().take(20) {
-            if let Err(e) = scope_guard(&self.state, self.task_id, &u) {
+            if let Err(e) = scope_guard_paced(&self.state, self.task_id, &u).await {
                 results.push(json!({ "url": u, "ok": false, "error": e.msg }));
                 continue;
             }
@@ -3827,16 +3875,9 @@ impl AgentToolExecutor {
         if command.trim().is_empty() {
             return Err("command is required".into());
         }
-        let outcome = evaluate_action(
-            &self.state,
-            self.task_id,
-            "command",
-            &command,
-            &self.actor,
-            true,
-            None,
-        )
-        .map_err(|e| e.msg)?;
+        let outcome = self
+            .guard_eval("job_start", "command", &command, true, None)
+            .await?;
         if outcome.action == "block" {
             return Err(format!("被拦截：{}", outcome.reason));
         }
@@ -4113,16 +4154,9 @@ impl AgentToolExecutor {
         let name = Self::safe_script_name(&a_str(args, "name"))?;
         let path = self.scripts_dir().join(&name);
         let content = std::fs::read_to_string(&path).map_err(|e| format!("读取脚本失败: {e}"))?;
-        let outcome = evaluate_action(
-            &self.state,
-            self.task_id,
-            "command",
-            &content,
-            &self.actor,
-            true,
-            None,
-        )
-        .map_err(|e| e.msg)?;
+        let outcome = self
+            .guard_eval("run_script", "command", &content, true, None)
+            .await?;
         if outcome.action == "block" {
             return Err(format!("被拦截：{}", outcome.reason));
         }
@@ -4295,7 +4329,9 @@ impl AgentToolExecutor {
     // ---------------- 专项审计 ----------------
 
     async fn fetch_text(&self, url: &str, max_bytes: usize) -> Result<String, String> {
-        scope_guard(&self.state, self.task_id, url).map_err(|e| e.msg)?;
+        scope_guard_paced(&self.state, self.task_id, url)
+            .await
+            .map_err(|e| e.msg)?;
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(12))
             .redirect(reqwest::redirect::Policy::limited(3))
@@ -4897,15 +4933,16 @@ impl AgentToolExecutor {
     ) -> Receipt {
         let started = Instant::now();
         // bash 也经过规则层与安全裁判；被拦截时返回错误回执（不真正执行）
-        if let Ok(outcome) = evaluate_action(
-            &self.state,
-            self.task_id,
-            "command",
-            command,
-            &self.actor,
-            true,
-            arguments.get("approval_id").and_then(|v| v.as_i64()),
-        ) {
+        if let Ok(outcome) = self
+            .guard_eval(
+                "bash",
+                "command",
+                command,
+                true,
+                arguments.get("approval_id").and_then(|v| v.as_i64()),
+            )
+            .await
+        {
             if outcome.action == "block" {
                 let msg = format!("[intercept] 命令被拦截：{}", outcome.reason);
                 self.audit(

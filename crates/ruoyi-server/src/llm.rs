@@ -341,6 +341,41 @@ fn record_call(
     request_json: &str,
     response_json: &str,
 ) {
+    record_call_lane(
+        state,
+        task_id,
+        agent,
+        role,
+        "",
+        p,
+        status,
+        error,
+        prompt_tokens,
+        completion_tokens,
+        total_tokens,
+        latency_ms,
+        request_json,
+        response_json,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_call_lane(
+    state: &AppState,
+    task_id: i64,
+    agent: &str,
+    role: &str,
+    lane: &str,
+    p: &PoolProfile,
+    status: &str,
+    error: &str,
+    prompt_tokens: i64,
+    completion_tokens: i64,
+    total_tokens: i64,
+    latency_ms: i64,
+    request_json: &str,
+    response_json: &str,
+) {
     let cost = if matches!(status, "success" | "guard_retry") {
         model_cost(state, &p.model, prompt_tokens, completion_tokens)
     } else {
@@ -362,6 +397,7 @@ fn record_call(
             ("latency_ms", json!(latency_ms)),
             ("cost_usd", json!(cost)),
             ("role", json!(role)),
+            ("lane", json!(lane)),
             (
                 "request_json",
                 json!(crate::context::truncate_bytes(request_json, 4000)),

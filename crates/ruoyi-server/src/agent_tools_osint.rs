@@ -3050,17 +3050,19 @@ impl AgentToolExecutor {
         if login_url.trim().is_empty() {
             return Err("login_url 必填".into());
         }
-        scope_guard(&self.state, self.task_id, &login_url).map_err(|e| e.msg)?;
-        let outcome = evaluate_action(
-            &self.state,
-            self.task_id,
-            "http",
-            &format!("POST {login_url} login"),
-            &self.actor,
-            true,
-            args.get("approval_id").and_then(|v| v.as_i64()),
-        )
-        .map_err(|e| e.msg)?;
+        scope_guard_paced(&self.state, self.task_id, &login_url)
+            .await
+            .map_err(|e| e.msg)?;
+        let eval_text = format!("POST {login_url} login");
+        let outcome = self
+            .guard_eval(
+                "weak_password_test",
+                "http",
+                &eval_text,
+                true,
+                args.get("approval_id").and_then(|v| v.as_i64()),
+            )
+            .await?;
         if outcome.action != "allow" {
             return Err(format!(
                 "弱口令测试被拦截/待审批：{}（pendingId={}）",

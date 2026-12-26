@@ -844,6 +844,7 @@ impl AppState {
     }
 
     pub fn wake_task(&self, task_id: i64) {
-        self.task_notifier(task_id).notify_waiters();
+        // notify_one 在无人等待时也会留存一个 permit，避免 planner 尚未进入 .notified() 时丢唤醒。
+        self.task_notifier(task_id).notify_one();
     }
 }

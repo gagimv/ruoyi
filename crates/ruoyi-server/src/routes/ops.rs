@@ -10,7 +10,7 @@ use crate::llm::has_real_llm;
 use crate::routes::business::record_babel_message;
 use crate::routes::tools::{
     evaluate_action, load_cookies, pick_proxy, record_egress_fallback, record_proxy_failure,
-    save_cookies, scope_guard,
+    save_cookies, scope_guard_paced,
 };
 use crate::state::AppState;
 use crate::util::{ApiResp, body_i64, body_str, db_err, json_ok};
@@ -897,7 +897,7 @@ pub async fn finding_regression_replay(
         ));
     }
     let url = b["url"].as_str().unwrap_or("").to_string();
-    scope_guard(&state, f.task_id, &url)?;
+    scope_guard_paced(&state, f.task_id, &url).await?;
     let outcome = evaluate_action(
         &state,
         f.task_id,

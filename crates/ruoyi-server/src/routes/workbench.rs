@@ -2556,6 +2556,38 @@ const EDITABLE_KEYS: &[(&str, &str)] = &[
         "范围强制开关（true/false，默认 false=开放授权：所有 IPv4/IPv6/域名默认已授权）",
     ),
     (
+        "biz.oast.public_base",
+        "OAST 固定域名基地址（如 https://oast.example.com，留空跟随 public_base_url）",
+    ),
+    (
+        "biz.llm_judge.enabled",
+        "LLM 策略裁判开关（true/false，默认 false）",
+    ),
+    (
+        "biz.llm_judge.profile_id",
+        "LLM 策略裁判指定通道 ID（0/空=自动选择默认高优通道）",
+    ),
+    (
+        "biz.llm_judge.fail_action",
+        "LLM 策略裁判失败兜底（allow/ask/deny，默认 ask）",
+    ),
+    (
+        "biz.deploy.mode",
+        "部署形态（runner-tunnel 表示无公网裸端口入站，留空为常规部署）",
+    ),
+    (
+        "biz.public_ingress_addr",
+        "公网裸端口转发入口地址（host 或 host:port）",
+    ),
+    (
+        "biz.cold_digest.enabled",
+        "冷图摘要自动折叠开关（true/false，默认 true）",
+    ),
+    (
+        "biz.planner.wake_debounce_ms",
+        "Planner 运行中提前唤醒去抖毫秒数（默认 1500）",
+    ),
+    (
         "biz.backup.plaintext",
         "明文显示/普通导出开关（true/false，默认 true：列表与普通导出不加密不脱敏；false 恢复脱敏。全量备份 /system/backup/export 始终明文全量，不受此开关影响）",
     ),
@@ -2796,6 +2828,51 @@ pub async fn settings_put(
         if key == "biz.traffic.retention_days" && sval.parse::<i64>().is_err() {
             return Err(ApiError::bad_request(
                 "biz.traffic.retention_days 必须为整数",
+            ));
+        }
+        if matches!(
+            key.as_str(),
+            "biz.llm_judge.enabled" | "biz.cold_digest.enabled"
+        ) && !matches!(sval.as_str(), "" | "true" | "false")
+        {
+            return Err(ApiError::bad_request(format!("{key} 仅支持 true/false")));
+        }
+        if key == "biz.llm_judge.fail_action"
+            && !matches!(sval.as_str(), "" | "allow" | "ask" | "deny")
+        {
+            return Err(ApiError::bad_request(
+                "biz.llm_judge.fail_action 仅支持 allow/ask/deny",
+            ));
+        }
+        if key == "biz.llm_judge.profile_id"
+            && !sval.trim().is_empty()
+            && sval.trim().parse::<i64>().is_err()
+        {
+            return Err(ApiError::bad_request("biz.llm_judge.profile_id 必须为整数"));
+        }
+        if key == "biz.planner.wake_debounce_ms"
+            && !sval.trim().is_empty()
+            && sval
+                .trim()
+                .parse::<u64>()
+                .map(|n| n > 60000)
+                .unwrap_or(true)
+        {
+            return Err(ApiError::bad_request(
+                "biz.planner.wake_debounce_ms 须为 0-60000 的整数毫秒数",
+            ));
+        }
+        if key == "biz.oast.public_base"
+            && !sval.trim().is_empty()
+            && !(sval.trim().starts_with("http://") || sval.trim().starts_with("https://"))
+        {
+            return Err(ApiError::bad_request(
+                "biz.oast.public_base 须以 http:// 或 https:// 开头",
+            ));
+        }
+        if key == "biz.deploy.mode" && !matches!(sval.trim(), "" | "runner-tunnel" | "standard") {
+            return Err(ApiError::bad_request(
+                "biz.deploy.mode 仅支持 runner-tunnel/standard/空",
             ));
         }
         if key == "biz.honeyguard.mode" && !matches!(sval.as_str(), "audit" | "ask" | "block") {

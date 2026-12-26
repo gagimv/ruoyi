@@ -11,16 +11,18 @@ RUN cargo build --release -p ruoyi-cli --locked
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates libssl3 curl bash openssl \
+      ca-certificates libssl3 curl bash openssl nmap dnsutils netcat-openbsd \
     && rm -rf /var/lib/apt/lists/* \
     && useradd -m -u 10001 ruoyi \
     && mkdir -p /data && chown -R ruoyi:ruoyi /data
 COPY --from=builder /src/target/release/ruoyi /usr/local/bin/ruoyi
-USER ruoyi
+USER 10001:10001
 ENV RUOYI_ADDR=0.0.0.0:8080 \
     RUOYI_DATA_DIR=/data \
     RUST_LOG=info
 EXPOSE 8080
 VOLUME ["/data"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:8080/health || exit 1
 ENTRYPOINT ["ruoyi"]
 CMD ["serve"]

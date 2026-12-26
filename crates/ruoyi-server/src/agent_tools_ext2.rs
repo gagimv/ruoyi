@@ -1003,7 +1003,33 @@ impl AgentToolExecutor {
             &format!("C2 listener #{id} 状态更新为 {status}"),
             json!({ "listenerId": id, "status": status }),
         );
-        Ok(json!({ "listenerId": id, "status": status }).to_string())
+        let oast_base = crate::routes::p2::oast_public_base(&self.state);
+        let fixed_domain = crate::routes::p2::oast_public_base_is_fixed(&self.state);
+        let runner_tunnel = crate::c2_relay::is_runner_tunnel_env(&self.state);
+        let ingress = crate::c2_relay::public_ingress_addr(&self.state);
+        let base_lc = oast_base.to_ascii_lowercase();
+        let local_only = base_lc.contains("127.0.0.1")
+            || base_lc.contains("0.0.0.0")
+            || base_lc.contains("localhost");
+        let configured = !active || !runner_tunnel || fixed_domain || !ingress.is_empty();
+        let warning_msg = if !configured {
+            format!(
+                "当前无公网固定域名入口（beaconUrl={oast_base}），外部目标无法稳定回连该 HTTP C2 listener；请配置 biz.oast.public_base 固定域名 Tunnel ingress 或 RUOYI_PUBLIC_INGRESS_ADDR。"
+            )
+        } else if active && (!fixed_domain && runner_tunnel || local_only) {
+            "当前 C2 使用临时隧道域名或本地回环地址，跨接棒换 VM 或外部目标访问可能失效；建议为 HTTP C2 配置 biz.oast.public_base 固定域名。".to_string()
+        } else {
+            String::new()
+        };
+        Ok(json!({
+            "listenerId": id,
+            "status": status,
+            "configured": configured,
+            "beaconUrl": format!("{oast_base}/c2/beacon"),
+            "fixedDomain": fixed_domain,
+            "warning": warning_msg,
+            "hint": if configured { "外部回连请使用 beaconUrl 拼接 listener token 路径；可用 tool_c2_payload 获取完整载荷。" } else { "当前仅本地可访问；HTTP C2 需配置公网固定域名 ingress 后才对公网目标可用。" }
+        }).to_string())
     }
 
     pub(super) fn tool_c2_payload(&self, args: &Value) -> Result<String, String> {

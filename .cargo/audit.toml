@@ -1,0 +1,10 @@
+# cargo-audit 精确治理策略：
+# 1. 默认策略是在 Cargo.lock 中升级到已修复版本（quinn-proto/quinn-udp/rustls/rustls-webpki/url/webpki-roots），
+#    不使用 CI continue-on-error 全局放水，也不批量忽略未来新发布的漏洞。
+# 2. 仅在“上游确实无补丁且已评估实际不可利用性”时，把具体 RUSTSEC ID 单独加入 ignore，并必须附评估原因与到期复核日期。
+# 3. 当前忽略列表为空：升级后的依赖树不存在未修复的安全漏洞（informational 维护状态提示不忽略、保持可见）。
+[advisories]
+ignore = []
+
+# 模板示例（仅说明格式，非当前忽略项）：
+# - RUSTSEC-XXXX-XXXX: 原因=上游无维护，到期复核日期=YYYY-MM-DD

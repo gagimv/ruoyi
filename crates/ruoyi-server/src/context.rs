@@ -357,6 +357,11 @@ pub fn build_index(state: &AppState, task_id: i64) -> String {
     let mut lines: Vec<String> = Vec::new();
     // 纪律字段优先
     lines.extend(discipline_lines(state, task_id));
+    let digests = crate::cold_digest::active_digest_lines(state, task_id, 12);
+    if !digests.is_empty() {
+        lines.push("冷图摘要（active digest，展开用 expand_digest）：".into());
+        lines.extend(digests.into_iter().map(|s| format!("  - {s}")));
+    }
     let open: Vec<String> = intents
         .iter()
         .filter(|i| matches!(i.state.as_str(), "open" | "pending" | "claimed"))
@@ -458,6 +463,15 @@ pub fn build_summary(state: &AppState, task_id: i64) -> String {
 
     let mut lines: Vec<String> = Vec::new();
     lines.extend(discipline_lines(state, task_id));
+    let (_, covered_intent_ids, _) = crate::cold_digest::covered_sets(state, task_id);
+    let digests = crate::cold_digest::active_digest_lines(state, task_id, 20);
+    if !digests.is_empty() {
+        lines.push(format!(
+            "冷图摘要（active digest {} 个，成员可用 expand_digest 展开）：",
+            digests.len()
+        ));
+        lines.extend(digests.into_iter().map(|s| format!("  - {s}")));
+    }
     if !goals.is_empty() {
         lines.push("验收目标：".into());
         for g in &goals {
@@ -472,16 +486,27 @@ pub fn build_summary(state: &AppState, task_id: i64) -> String {
         }
     }
     if !intents.is_empty() {
-        lines.push(format!("意图（{}）：", intents.len()));
-        for i in intents.iter().take(20) {
+        let visible: Vec<_> = intents
+            .iter()
+            .filter(|i| !covered_intent_ids.contains(&i.intent_id))
+            .take(20)
+            .collect();
+        if !visible.is_empty() {
             lines.push(format!(
-                "  - #{}[{}|{}] {} tokens={}",
-                i.intent_id,
-                i.state,
-                truncate_bytes(i.stop_reason.trim(), 40),
-                truncate_bytes(&i.summary, 120),
-                i.tokens
+                "热意图（{} 条可见 / 总 {}）：",
+                visible.len(),
+                intents.len()
             ));
+            for i in &visible {
+                lines.push(format!(
+                    "  - #{}[{}|{}] {} tokens={}",
+                    i.intent_id,
+                    i.state,
+                    truncate_bytes(i.stop_reason.trim(), 40),
+                    truncate_bytes(&i.summary, 120),
+                    i.tokens
+                ));
+            }
         }
     }
     let facts = fact_lines(state, task_id, 12, 220);
@@ -531,15 +556,24 @@ pub fn build_summary(state: &AppState, task_id: i64) -> String {
 
 /// 最近登记的 facts（record_fact 写入 biz_evidence kind='fact'）摘要列表。
 fn fact_lines(state: &AppState, task_id: i64, limit: usize, content_bytes: usize) -> Vec<String> {
+    let take = limit.clamp(1, 30);
     let sql = format!(
-        "SELECT title, content FROM biz_evidence WHERE task_id = ? AND kind = 'fact' ORDER BY evidence_id DESC LIMIT {}",
-        limit.clamp(1, 30)
+        "SELECT evidence_id AS eid, title, content FROM biz_evidence WHERE task_id = ? AND kind = 'fact' ORDER BY evidence_id DESC LIMIT {}",
+        take * 5
     );
+    let covered_ev = crate::cold_digest::covered_sets(state, task_id).2;
     state
         .db
         .query_json(&sql, &[json!(task_id)])
         .unwrap_or_default()
         .into_iter()
+        .filter(|r| {
+            !r["eid"]
+                .as_i64()
+                .map(|id| covered_ev.contains(&id))
+                .unwrap_or(false)
+        })
+        .take(take)
         .map(|r| {
             let title = r["title"].as_str().unwrap_or("").trim().to_string();
             let content = r["content"]

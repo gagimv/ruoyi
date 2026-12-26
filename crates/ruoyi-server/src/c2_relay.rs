@@ -425,6 +425,32 @@ pub async fn start_callback_listener(
             "端口须为 {MIN_FIXED_PORT}-65535（0=自动分配临时端口；低端口绑定需特权，请走端口转发）"
         ));
     }
+    let pre_explicit_mode = params.mode.trim().to_lowercase();
+    if !pre_explicit_mode.is_empty()
+        && !matches!(pre_explicit_mode.as_str(), "direct" | "manual" | "ssh")
+    {
+        return Err("mode 仅支持 direct/manual/ssh".into());
+    }
+    let effective_mode = if pre_explicit_mode.is_empty() {
+        load_c2_config(state).mode
+    } else {
+        pre_explicit_mode.clone()
+    };
+    // 能力边界：Runner Quick Tunnel 临时环境只暴露 HTTP(S)，未配置公网入站地址时裸 TCP 监听外部不可达，
+    // 不返回看似成功实则外部打不通的假监听器（SSH 反向隧道模式仍可走 VPS 中继）。
+    if is_runner_tunnel_env(state)
+        && public_ingress_addr(state).is_empty()
+        && effective_mode != "ssh"
+    {
+        return Ok(json!({
+            "configured": false,
+            "capability": "raw_tcp_listener",
+            "name": name,
+            "mode": effective_mode,
+            "reason": "当前部署处于无公网入站的环境（Runner Tunnel 仅转发 HTTP 流量），未配置公网入口地址 RUOYI_PUBLIC_INGRESS_ADDR / biz.public_ingress_addr，裸 TCP 回连监听无法从外部到达。",
+            "hint": "改用以下任一真实可用通道：1) 配置外部 VPS 中继（SSH 反向隧道 mode='ssh' 并配置 biz.egress.active SSH 出口）；2) 设置 RUOYI_PUBLIC_INGRESS_ADDR 指向具备公网入站的转发入口；3) C2 使用 HTTP(S) beacon 监听（c2_listener_start）并配置固定域名 Tunnel HTTP ingress。"
+        }));
+    }
     let listener = TcpListener::bind(("0.0.0.0", port))
         .await
         .map_err(|e| format!("监听失败: {e}"))?;
@@ -600,6 +626,7 @@ pub async fn start_callback_listener(
     }
 
     Ok(json!({
+        "configured": true,
         "name": name,
         "port": local_port,
         "started_at": started_at,
@@ -686,4 +713,36 @@ pub fn list_running_listeners(state: &AppState) -> Vec<Value> {
         .iter()
         .map(|(name, h)| listener_summary_json(name, h))
         .collect()
+}
+
+/// 当前是否处于“无公网裸端口入站”的 Runner Tunnel 部署模式。
+pub fn is_runner_tunnel_env(state: &AppState) -> bool {
+    let env_mode = std::env::var("RUOYI_DEPLOY_MODE").unwrap_or_default();
+    let setting_mode = state
+        .settings
+        .lock()
+        .get("biz.deploy.mode")
+        .cloned()
+        .unwrap_or_default();
+    if env_mode.trim() == "runner-tunnel" || setting_mode.trim() == "runner-tunnel" {
+        return true;
+    }
+    state.config.public_base_url.contains("trycloudflare.com")
+        && public_ingress_addr(state).is_empty()
+}
+
+/// 显式配置的公网 TCP 入口地址（host 或 host:port，由外部端口转发到本机）。
+pub fn public_ingress_addr(state: &AppState) -> String {
+    let env_val = std::env::var("RUOYI_PUBLIC_INGRESS_ADDR").unwrap_or_default();
+    if !env_val.trim().is_empty() {
+        return env_val.trim().to_string();
+    }
+    state
+        .settings
+        .lock()
+        .get("biz.public_ingress_addr")
+        .cloned()
+        .unwrap_or_default()
+        .trim()
+        .to_string()
 }

@@ -37,11 +37,15 @@ services:
       RUOYI_PG_SSL_ACCEPT_INVALID: ${RUOYI_PG_SSL_ACCEPT_INVALID:-false}
       RUOYI_DATA_DIR: /data
       RUOYI_JWT_SECRET: ${RUOYI_JWT_SECRET:-ruoyi-rust-jwt-secret-change-me-in-production-0123456789abcdef}
+      RUOYI_DATA_KEY: ${RUOYI_DATA_KEY:-}
+      RUOYI_OAST_PUBLIC_BASE: ${RUOYI_OAST_PUBLIC_BASE:-}
+      RUOYI_PUBLIC_INGRESS_ADDR: ${RUOYI_PUBLIC_INGRESS_ADDR:-}
+      RUOYI_DEPLOY_MODE: ${RUOYI_DEPLOY_MODE:-}
       RUOYI_CAPTCHA_ENABLED: ${RUOYI_CAPTCHA_ENABLED:-true}
       RUOYI_ADMIN_HOST_ALLOW: ${RUOYI_ADMIN_HOST_ALLOW:-}
       RUOYI_ADMIN_PATH_PREFIX: ${RUOYI_ADMIN_PATH_PREFIX:-}
       RUOYI_PUBLIC_BASE_URL: ${RUOYI_PUBLIC_BASE_URL:-}
-      RUOYI_CORS_ORIGINS: ${RUOYI_CORS_ORIGINS:-*}
+      RUOYI_CORS_ORIGINS: ${RUOYI_CORS_ORIGINS:-http://localhost:8080,http://127.0.0.1:8080}
       RUOYI_BABELTELE_TIER: ${RUOYI_BABELTELE_TIER:-BT-L2}
       # LLM 通道（可空，mock 模式离线可用）
       RUOYI_LLM_BASE_URL: ${RUOYI_LLM_BASE_URL:-}
@@ -55,6 +59,17 @@ services:
       RUOYI_UPDATE_EXEC: ${RUOYI_UPDATE_EXEC:-false}
       RUOYI_HOSTD_ENABLED: ${RUOYI_HOSTD_ENABLED:-false}
       RUST_LOG: ${RUST_LOG:-info}
+    user: "10001:10001"
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+      - NET_RAW
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
     ports:
       - "${RUOYI_PORT:-8080}:8080"
     volumes:

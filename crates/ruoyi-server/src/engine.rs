@@ -178,6 +178,7 @@ pub fn planner_allowed_tools(state: &AppState) -> std::collections::BTreeSet<Str
         "list_tasks",
         "get_task_graph",
         "get_task_node_detail",
+        "expand_digest",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -196,6 +197,7 @@ pub fn planner_allowed_tools(state: &AppState) -> std::collections::BTreeSet<Str
             "get_vuln",
             "graph_overview",
             "search_tools",
+            "expand_digest",
         ] {
             set.insert(k.to_string());
         }
@@ -922,6 +924,8 @@ async fn plan_round(
     let facts_txt = facts_block(state, task_id, 12, 240);
     let failed_txt = failed_intents_block(&existing, 12);
     let coverage_txt = coverage_gaps_block(&existing);
+    let todo_items = crate::planner_todo::sync_with_progress(state, task_id, round, gate);
+    let todo_txt = crate::planner_todo::todo_block(&todo_items);
     let mut assigned: Vec<Option<String>> = Vec::new();
     let summaries: Vec<String> = if use_llm {
         let unmet: Vec<String> = gate
@@ -948,7 +952,7 @@ async fn plan_round(
             .filter_map(|r| r["k"].as_str().map(|s| s.to_string()))
             .collect();
         let planner_prompt = format!(
-            "{}\n{}\n\n【Planner 只读工具】你可以直接调用只读工具补齐情报后再规划（kb_search/kb_get/load_skill/search_vulns/get_vuln/search_recent_critical/get_poc/graph_overview/list_assets/get_findings/traffic_search/goal_status/search_tools）；你不能执行 bash、不能发包、不能写回资产/事实/漏洞。\n【专家指派】启用中的专家 key：{}。若某条意图明确由特定专家执行，可在行首写 `@专家key 意图正文`（如 `@recon 对目标做全端口扫描与服务指纹识别`）；不写则引擎按关键词自动路由。",
+            "{}\n{}\n\n【Planner 只读工具】你可以直接调用只读工具补齐情报后再规划（kb_search/kb_get/load_skill/search_vulns/get_vuln/search_recent_critical/get_poc/graph_overview/list_assets/get_findings/traffic_search/goal_status/search_tools/expand_digest）；可用 expand_digest(node_id=...) 展开冷图摘要；如需跨轮持久待办可另起一行写 `TODO: <具体待办>`（不派单）；你不能执行 bash、不能发包、不能写回资产/事实/漏洞。\n【专家指派】启用中的专家 key：{}。若某条意图明确由特定专家执行，可在行首写 `@专家key 意图正文`（如 `@recon 对目标做全端口扫描与服务指纹识别`）；不写则引擎按关键词自动路由。",
             crate::routes::p1::agent_prompt_for(state, "planner", &vars),
             crate::routes::p1::agent_tool_note_for_mode(state, "planner", false),
             planner_experts.join(", ")
@@ -962,7 +966,8 @@ async fn plan_round(
             "{planner_prompt}\n基于任务图谱索引、已登记事实与未达成目标，输出 1-4 条新的中文探索意图，每行一条，不要编号与多余解释。不要重复已完成的意图。即使目标闸门已达成，只要还有未覆盖的攻击面（越权/IDOR、支付与资金逻辑、验证码/密码重置、文件上传/读取、注入、SSRF、配置泄露等）或已登记事实指向的深挖方向，必须继续输出新意图；只有在所有可测方向都已 exhausted 且无新线索时才停止产出。{wildcard_note}\n{PLANNER_EASY_FIRST_RULE}\n{PLANNER_QUALITY_RULE}\n{COVERAGE_RULE}\n{PLANNER_DELEGATE_RULE}"
         );
         let planner_user = format!(
-            "任务目标：{}\n授权目标：{}\n{}\n{}\n{}\n{}\n未达成目标：{}\n已有意图：{}\n请输出下一轮意图（每行一条，必须具体到接口/账号/验证方法与成功判据）。",
+            "任务目标：{}\n授权目标：{}\n{}\n{}\n{}\n{}\n未达成目标：{}\n已有意图：{}\n请输出下一轮意图（每行一条，必须具体到接口/账号/验证方法与成功判据）。
+{todo_txt}",
             goal_text,
             task.target,
             index,
@@ -1026,6 +1031,42 @@ async fn plan_round(
         {
             Ok(outcome) => {
                 let resp_content = outcome.text;
+                let todo_texts: Vec<String> = resp_content
+                    .lines()
+                    .map(|l| {
+                        l.trim()
+                            .trim_start_matches(['-', '*', '•', ' '])
+                            .trim_start_matches(|c: char| {
+                                c.is_ascii_digit() || c == '.' || c == '、' || c == ')'
+                            })
+                            .trim()
+                    })
+                    .filter_map(|l| {
+                        let up = l.to_ascii_uppercase();
+                        if let Some(rest) = up.strip_prefix("TODO:") {
+                            let orig_rest = &l[l.len() - rest.len()..];
+                            Some(orig_rest.trim().to_string())
+                        } else {
+                            l.strip_prefix("待办：")
+                                .or_else(|| l.strip_prefix("待办:"))
+                                .map(|s| s.trim().to_string())
+                        }
+                    })
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !todo_texts.is_empty() {
+                    let added = crate::planner_todo::add_todos(state, task_id, round, &todo_texts);
+                    if added > 0 {
+                        record_activity(
+                            state,
+                            task_id,
+                            "planner_todo_added",
+                            "planner",
+                            &format!("跨唤醒 Todo 新增 {added} 条持久待办"),
+                            json!({ "round": round, "added": added }),
+                        );
+                    }
+                }
                 let raw_lines: Vec<String> = resp_content
                     .lines()
                     .map(|l| {
@@ -1036,6 +1077,12 @@ async fn plan_round(
                             })
                             .trim()
                             .to_string()
+                    })
+                    .filter(|l| {
+                        let up = l.to_ascii_uppercase();
+                        !up.starts_with("TODO:")
+                            && !l.starts_with("待办：")
+                            && !l.starts_with("待办:")
                     })
                     .filter(|l| l.chars().count() >= 4)
                     .take(4)
@@ -1096,13 +1143,40 @@ async fn plan_round(
     } else {
         fallback_plan(task, gate, asset_ids.clone(), round)
     };
+    // 意图去重：与现有 open/pending/claimed/done/exhausted/blocked 意图归一化正文比对，避免 planner 反复派重同一方向。
+    let latest_existing = state.db.list_intents(task_id, None).unwrap_or(existing);
+    let mut known_keys: std::collections::HashSet<String> = latest_existing
+        .iter()
+        .map(|i| norm_intent_summary(&i.summary))
+        .filter(|k| !k.is_empty())
+        .collect();
+    let mut deduped: Vec<(String, Option<String>)> = Vec::new();
+    let mut dup_count = 0usize;
     for (idx, s) in summaries.iter().enumerate() {
-        let explicit_agent = assigned.get(idx).cloned().flatten();
+        let key = norm_intent_summary(s);
+        if !key.is_empty() && !known_keys.insert(key) {
+            dup_count += 1;
+            continue;
+        }
+        deduped.push((s.clone(), assigned.get(idx).cloned().flatten()));
+    }
+    if dup_count > 0 {
+        record_activity(
+            state,
+            task_id,
+            "intent_dedup",
+            "planner",
+            &format!("过滤 {dup_count} 条与历史/进行中重复的规划意图"),
+            json!({ "round": round, "dropped": dup_count }),
+        );
+    }
+    let mut created_summaries: Vec<String> = Vec::new();
+    for (idx, (s, explicit_agent)) in deduped.iter().enumerate() {
         let id = state
             .db
             .create_intent(&Intent {
                 task_id,
-                summary: s.clone(),
+                summary: s.to_string(),
                 state: "open".into(),
                 asset_ids: asset_ids.clone(),
                 parents: vec![],
@@ -1113,12 +1187,13 @@ async fn plan_round(
             })
             .unwrap_or(0);
         if id > 0 {
-            if let Some(ak) = &explicit_agent {
+            if let Some(ak) = explicit_agent {
                 let _ = state.db.execute(
                     "UPDATE biz_intent SET agent_key = ? WHERE intent_id = ?",
                     &[json!(ak), json!(id)],
                 );
             }
+            created_summaries.push(s.clone());
         }
         record_activity(
             state,
@@ -1133,7 +1208,15 @@ async fn plan_round(
         "UPDATE biz_task SET progress = GREATEST(progress, 25), update_time = ? WHERE task_id = ?",
         &[json!(now_string()), json!(task_id)],
     );
-    (summaries, planner_err)
+    (created_summaries, planner_err)
+}
+
+fn norm_intent_summary(s: &str) -> String {
+    s.trim()
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 fn fallback_plan(
@@ -1375,7 +1458,7 @@ pub fn spawn_recovery(state: AppState) {
     });
 }
 
-fn save_intent_checkpoint(
+pub fn save_intent_checkpoint(
     state: &AppState,
     task_id: i64,
     intent_id: i64,
@@ -1388,6 +1471,59 @@ fn save_intent_checkpoint(
         "INSERT INTO biz_intent_checkpoint (intent_id, task_id, round, turns, state, transcript_path, update_time) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (intent_id) DO UPDATE SET task_id = EXCLUDED.task_id, round = EXCLUDED.round, turns = EXCLUDED.turns, state = EXCLUDED.state, transcript_path = EXCLUDED.transcript_path, update_time = EXCLUDED.update_time",
         &[json!(intent_id), json!(task_id), json!(round), json!(turns), json!(cstate), json!(transcript_path.to_string_lossy()), json!(now_string())],
     );
+    backup_transcript_blob(state, task_id, intent_id, transcript_path);
+}
+
+/// 将非空 transcript 备份写入 PG（`biz_transcript_blob`），跨 Runner VM 接棒/崩溃后仍可恢复。
+pub fn backup_transcript_blob(
+    state: &AppState,
+    task_id: i64,
+    intent_id: i64,
+    transcript_path: &std::path::Path,
+) {
+    let Ok(meta) = std::fs::metadata(transcript_path) else {
+        return;
+    };
+    if meta.len() == 0 || meta.len() > 32 * 1024 * 1024 {
+        return;
+    }
+    if let Ok(content) = std::fs::read_to_string(transcript_path) {
+        if !content.trim().is_empty() {
+            let bytes = content.len() as i64;
+            let _ = state.db.execute(
+                "INSERT INTO biz_transcript_blob (task_id, intent_id, content, bytes, update_time) VALUES (?, ?, ?, ?, ?) ON CONFLICT (task_id, intent_id) DO UPDATE SET content = EXCLUDED.content, bytes = EXCLUDED.bytes, update_time = EXCLUDED.update_time",
+                &[json!(task_id), json!(intent_id), json!(content), json!(bytes), json!(now_string())],
+            );
+        }
+    }
+}
+
+/// 本地 transcript 文件丢失时从 PG 备份恢复；返回是否成功恢复非空文件。
+pub fn restore_transcript_from_pg(
+    state: &AppState,
+    task_id: i64,
+    intent_id: i64,
+    transcript_path: &std::path::Path,
+) -> bool {
+    let content = state
+        .db
+        .query_one(
+            "SELECT content FROM biz_transcript_blob WHERE task_id = ? AND intent_id = ? AND COALESCE(length(content), 0) > 0",
+            &[json!(task_id), json!(intent_id)],
+        )
+        .ok()
+        .flatten()
+        .and_then(|r| r["content"].as_str().map(|s| s.to_string()))
+        .unwrap_or_default();
+    if content.trim().is_empty() {
+        return false;
+    }
+    if let Some(parent) = transcript_path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return false;
+        }
+    }
+    std::fs::write(transcript_path, content).is_ok()
 }
 
 /// 意图 → 专家 Agent 路由：按任务/意图关键词选择最合适的 Agent 档案；
@@ -1902,6 +2038,21 @@ async fn execute_intent(
         .as_ref()
         .and_then(|c| c["turns"].as_i64())
         .unwrap_or(0);
+    if !transcript_path.exists() && checkpoint.is_some() && prior_state != "done" {
+        if restore_transcript_from_pg(state, task_id, intent.intent_id, &transcript_path) {
+            record_activity(
+                state,
+                task_id,
+                "transcript_restored",
+                &worker,
+                &format!(
+                    "意图 #{} 本地轨迹缺失，已从 PG 备份恢复 transcript",
+                    intent.intent_id
+                ),
+                json!({ "intentId": intent.intent_id, "round": round }),
+            );
+        }
+    }
     let can_resume = checkpoint.is_some() && transcript_path.exists() && prior_state != "done";
     if can_resume {
         record_activity(
@@ -1921,6 +2072,7 @@ async fn execute_intent(
     let obs_state = state.clone();
     let obs_worker = worker.clone();
     let obs_intent = intent.intent_id;
+    let obs_transcript = transcript_path.clone();
     let observer: ruoyi_harness::RunObserver = std::sync::Arc::new(move |kind, payload| {
         match kind {
             "model_turn" => {
@@ -1945,6 +2097,12 @@ async fn execute_intent(
                     ),
                     json!({ "intentId": obs_intent, "turn": turn, "toolCalls": n, "promptTokens": pt, "completionTokens": ct, "durationMs": ms }),
                 );
+                // 每个模型回合落一次 PG 检查点 + transcript 备份（进程崩溃/换机后最多只丢半回合）
+                let _ = obs_state.db.execute(
+                    "INSERT INTO biz_intent_checkpoint (intent_id, task_id, round, turns, state, transcript_path, update_time) VALUES (?, ?, ?, ?, 'running', ?, ?) ON CONFLICT (intent_id) DO UPDATE SET task_id = EXCLUDED.task_id, round = EXCLUDED.round, turns = EXCLUDED.turns, state = EXCLUDED.state, transcript_path = EXCLUDED.transcript_path, update_time = EXCLUDED.update_time",
+                    &[json!(obs_intent), json!(task_id), json!(round), json!(turn as i64), json!(obs_transcript.to_string_lossy()), json!(now_string())],
+                );
+                backup_transcript_blob(&obs_state, task_id, obs_intent, &obs_transcript);
             }
             "tool_call" => {
                 let name = payload["name"].as_str().unwrap_or("tool");
@@ -2740,6 +2898,8 @@ async fn run_engine(
         // （最小轮数 + 连续无新增且无待执行意图 / 最大轮数）决定，避免一个高危漏洞
         // 就让任务在第一轮后提前结束。
         let (gate_now, _all_met_now) = evaluate_and_persist_gate(&state, task_id);
+        // 冷图自动折叠：仅折叠非热窗口的 fact 与已完成且过冷却期的 intent；成员变化会 supersede 旧摘要。
+        let _ = crate::cold_digest::sync_cold_digests(&state, task_id, round);
 
         // 规划（无待执行意图时）
         *handle.phase.lock() = "planning".into();
@@ -2792,77 +2952,14 @@ async fn run_engine(
             }
         }
         sync_graph(&state, task_id, &task.task_name);
+        let mut last_plan_at = std::time::Instant::now();
 
-        // ---------- 执行本轮意图（Worker，受并发上限约束并行执行） ----------
+        // ---------- 执行本轮意图（Worker，非屏障并行 + 事件驱动 Planner 提前唤醒） ----------
         *handle.phase.lock() = "running".into();
-        loop {
-            if wait_if_paused(&state, task_id, &handle).await {
-                stopped = true;
-                break 'outer;
-            }
-            if handle.stop.load(Ordering::SeqCst) {
-                stopped = true;
-                break 'outer;
-            }
-            if deadline_at_ms > 0 && ruoyi_core::time::now_millis() >= deadline_at_ms {
-                final_status = "timeout";
-                stop_reason = "timeout_seconds".into();
-                record_activity(
-                    &state,
-                    task_id,
-                    "timeout",
-                    "engine",
-                    &format!("任务超过墙钟预算 {} 秒，已终止", timeout_s),
-                    json!({ "timeoutSeconds": timeout_s }),
-                );
-                break 'outer;
-            }
-            let budget = budget_snapshot(&state, task_id, started.elapsed().as_secs());
-            if budget["warn"].as_bool().unwrap_or(false) && !budget_warned {
-                budget_warned = true;
-                record_activity(
-                    &state,
-                    task_id,
-                    "budget_warn",
-                    "engine",
-                    &format!(
-                        "预算已使用 {}%（警告阈值 {}%），请收敛验证并尽快收尾",
-                        (budget["ratio"].as_f64().unwrap_or(0.0) * 100.0).round(),
-                        budget["warnRatio"].as_f64().unwrap_or(0.8) * 100.0
-                    ),
-                    budget.clone(),
-                );
-            }
-            if budget["exceeded"].as_bool().unwrap_or(false) {
-                final_status = "timeout";
-                stop_reason = budget["reason"]
-                    .as_str()
-                    .unwrap_or("budget_exhausted")
-                    .to_string();
-                record_activity(
-                    &state,
-                    task_id,
-                    "budget_exhausted",
-                    "engine",
-                    &format!("预算耗尽（{}），强制收尾", stop_reason),
-                    budget.clone(),
-                );
-                break 'outer;
-            }
-
-            let all = state.db.list_intents(task_id, None).unwrap_or_default();
-            let claimable: Vec<Intent> = all
-                .into_iter()
-                .filter(|i| i.state == "open" || i.state == "pending")
-                .collect();
-            if claimable.is_empty() {
-                break;
-            }
-            // 每轮重置错误槽，避免上一轮的临时错误掩盖本轮结果。
-            last_error_slot
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clear();
+        {
+            use futures_util::StreamExt as _;
+            type WorkerFut =
+                std::pin::Pin<Box<dyn std::future::Future<Output = (i64, bool)> + Send>>;
             let worker_conc = state
                 .settings
                 .lock()
@@ -2870,45 +2967,14 @@ async fn run_engine(
                 .and_then(|v| v.parse::<i64>().ok())
                 .unwrap_or(3)
                 .clamp(1, 16) as usize;
-            let mut prepared: Vec<(String, Intent)> = Vec::new();
-            for mut intent in claimable.into_iter().take(worker_conc) {
-                worker_seq += 1;
-                let worker = format!("worker-{}", ((worker_seq - 1) % worker_conc) + 1);
-                // 原子条件领取（CAS）：只有仍处于 open/pending 的意图才能被认领，防止多引擎/接棒重复执行同一意图。
-                let claimed = state.db.execute(
-                    "UPDATE biz_intent SET state = 'claimed', worker = ?, update_time = ? WHERE intent_id = ? AND state IN ('open','pending')",
-                    &[json!(worker), json!(now_string()), json!(intent.intent_id)],
-                ).unwrap_or(0);
-                if claimed != 1 {
-                    continue;
-                }
-                intent.state = "claimed".into();
-                intent.worker = worker.clone();
-                let _ = state.db.execute(
-                    "UPDATE biz_task SET progress = GREATEST(progress, 20), update_time = ? WHERE task_id = ?",
-                    &[json!(now_string()), json!(task_id)],
-                );
-                sync_graph(&state, task_id, &task.task_name);
-                record_activity(
-                    &state,
-                    task_id,
-                    "intent_claim",
-                    &worker,
-                    &format!("认领意图 #{}：{}", intent.intent_id, intent.summary),
-                    json!({ "intentId": intent.intent_id, "worker": worker, "round": round, "parallel": worker_conc }),
-                );
-                record_agent_babel(
-                    &state,
-                    task_id,
-                    "planner",
-                    &worker,
-                    &format!("认领并执行意图 #{}：{}", intent.intent_id, intent.summary),
-                    tier,
-                );
-                prepared.push((worker, intent));
-            }
-            let task_ref = task.clone();
-            let st = state.clone();
+            let wake_debounce_ms = state
+                .settings
+                .lock()
+                .get("biz.planner.wake_debounce_ms")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(1500)
+                .min(60000);
+            let wake_notifier = state.task_notifier(task_id);
             let done_before = state
                 .db
                 .query_i64(
@@ -2916,51 +2982,253 @@ async fn run_engine(
                     &[json!(task_id)],
                 )
                 .unwrap_or(0);
-            let results: Vec<bool> = {
-                use futures_util::stream::{self, StreamExt};
-                let task_remaining_secs = {
-                    let budget = budget_snapshot(&st, task_id, started.elapsed().as_secs());
-                    let minute_budget = budget["minuteBudget"].as_i64().unwrap_or(0);
-                    let mut rem = if minute_budget > 0 {
-                        (minute_budget * 60 - started.elapsed().as_secs() as i64).max(1)
-                    } else {
-                        0
-                    };
-                    if deadline_at_ms > 0 {
-                        let wall_rem =
-                            ((deadline_at_ms - ruoyi_core::time::now_millis()) / 1000).max(1);
-                        rem = if rem > 0 { rem.min(wall_rem) } else { wall_rem };
+            last_error_slot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear();
+            let mut in_flight: futures_util::stream::FuturesUnordered<WorkerFut> =
+                Default::default();
+            let mut in_flight_ids: std::collections::HashSet<i64> =
+                std::collections::HashSet::new();
+            let mut results: Vec<bool> = Vec::new();
+            let mut llm_fail_streak: usize = 0;
+            let mut pending_wake = false;
+
+            loop {
+                if wait_if_paused(&state, task_id, &handle).await {
+                    stopped = true;
+                    break 'outer;
+                }
+                if handle.stop.load(Ordering::SeqCst) {
+                    stopped = true;
+                    break 'outer;
+                }
+                if deadline_at_ms > 0 && ruoyi_core::time::now_millis() >= deadline_at_ms {
+                    final_status = "timeout";
+                    stop_reason = "timeout_seconds".into();
+                    record_activity(
+                        &state,
+                        task_id,
+                        "timeout",
+                        "engine",
+                        &format!("任务超过墙钟预算 {} 秒，已终止", timeout_s),
+                        json!({ "timeoutSeconds": timeout_s }),
+                    );
+                    break 'outer;
+                }
+                let budget = budget_snapshot(&state, task_id, started.elapsed().as_secs());
+                if budget["warn"].as_bool().unwrap_or(false) && !budget_warned {
+                    budget_warned = true;
+                    record_activity(
+                        &state,
+                        task_id,
+                        "budget_warn",
+                        "engine",
+                        &format!(
+                            "预算已使用 {}%（警告阈值 {}%），请收敛验证并尽快收尾",
+                            (budget["ratio"].as_f64().unwrap_or(0.0) * 100.0).round(),
+                            budget["warnRatio"].as_f64().unwrap_or(0.8) * 100.0
+                        ),
+                        budget.clone(),
+                    );
+                }
+                if budget["exceeded"].as_bool().unwrap_or(false) {
+                    final_status = "timeout";
+                    stop_reason = budget["reason"]
+                        .as_str()
+                        .unwrap_or("budget_exhausted")
+                        .to_string();
+                    record_activity(
+                        &state,
+                        task_id,
+                        "budget_exhausted",
+                        "engine",
+                        &format!("预算耗尽（{}），强制收尾", stop_reason),
+                        budget.clone(),
+                    );
+                    break 'outer;
+                }
+
+                // 1) 补充空闲 worker 槽位（连续纯 LLM 失败达到阈值且无在飞 worker 时不再空转重领，交给退避阶梯）。
+                let llm_spin_capped = llm_fail_streak >= worker_conc * 2 && llm_fail_streak > 0;
+                let mut claimed_any = false;
+                if !llm_spin_capped {
+                    let slots = worker_conc.saturating_sub(in_flight_ids.len());
+                    if slots > 0 {
+                        let all = state.db.list_intents(task_id, None).unwrap_or_default();
+                        let candidates: Vec<Intent> = all
+                            .into_iter()
+                            .filter(|i| {
+                                (i.state == "open" || i.state == "pending")
+                                    && !in_flight_ids.contains(&i.intent_id)
+                            })
+                            .collect();
+                        let task_remaining_secs = {
+                            let minute_budget = budget["minuteBudget"].as_i64().unwrap_or(0);
+                            let mut rem = if minute_budget > 0 {
+                                (minute_budget * 60 - started.elapsed().as_secs() as i64).max(1)
+                            } else {
+                                0
+                            };
+                            if deadline_at_ms > 0 {
+                                let wall_rem = ((deadline_at_ms - ruoyi_core::time::now_millis())
+                                    / 1000)
+                                    .max(1);
+                                rem = if rem > 0 { rem.min(wall_rem) } else { wall_rem };
+                            }
+                            rem
+                        };
+                        let mut spawned = 0usize;
+                        for mut intent in candidates {
+                            if spawned >= slots {
+                                break;
+                            }
+                            worker_seq += 1;
+                            let worker = format!("worker-{}", ((worker_seq - 1) % worker_conc) + 1);
+                            let claimed = state.db.execute(
+                                "UPDATE biz_intent SET state = 'claimed', worker = ?, update_time = ? WHERE intent_id = ? AND state IN ('open','pending')",
+                                &[json!(worker), json!(now_string()), json!(intent.intent_id)],
+                            ).unwrap_or(0);
+                            if claimed != 1 {
+                                continue;
+                            }
+                            intent.state = "claimed".into();
+                            intent.worker = worker.clone();
+                            in_flight_ids.insert(intent.intent_id);
+                            let iid = intent.intent_id;
+                            let intent_summary_log = intent.summary.clone();
+                            let worker_log = worker.clone();
+                            let st = state.clone();
+                            let tref = task.clone();
+                            let slot = last_error_slot.clone();
+                            let tround = round;
+                            let ttier = tier;
+                            in_flight.push(Box::pin(async move {
+                                let r = execute_intent(
+                                    &st,
+                                    &tref,
+                                    task_id,
+                                    ttier,
+                                    tround,
+                                    worker,
+                                    intent,
+                                    &slot,
+                                    task_remaining_secs,
+                                )
+                                .await;
+                                (iid, r)
+                            }));
+                            spawned += 1;
+                            claimed_any = true;
+                            record_activity(
+                                &state,
+                                task_id,
+                                "intent_claim",
+                                &worker_log,
+                                &format!("认领意图 #{}：{}", iid, intent_summary_log),
+                                json!({ "intentId": iid, "worker": worker_log, "round": round, "parallel": worker_conc, "nonBlocking": true }),
+                            );
+                            record_agent_babel(
+                                &state,
+                                task_id,
+                                "planner",
+                                &worker_log,
+                                &format!("认领并执行意图 #{}：{}", iid, intent_summary_log),
+                                tier,
+                            );
+                        }
+                        if claimed_any {
+                            let _ = state.db.execute(
+                                "UPDATE biz_task SET progress = GREATEST(progress, 20), update_time = ? WHERE task_id = ?",
+                                &[json!(now_string()), json!(task_id)],
+                            );
+                            sync_graph(&state, task_id, &task.task_name);
+                        }
                     }
-                    rem
-                };
-                stream::iter(prepared.into_iter().map(|(worker, intent)| {
-                    let st = st.clone();
-                    let task_ref = task_ref.clone();
-                    let slot = last_error_slot.clone();
-                    async move {
-                        execute_intent(
-                            &st,
-                            &task_ref,
+                }
+
+                // 2) 运行中 Planner 提前唤醒（去抖后触发；不增加 round / engine_rounds，不等待慢 worker 屏障）。
+                if pending_wake
+                    && round < max_rounds
+                    && last_plan_at.elapsed().as_millis() as u64 >= wake_debounce_ms
+                {
+                    pending_wake = false;
+                    last_plan_at = std::time::Instant::now();
+                    let wake_hints = consume_hints(&state, task_id);
+                    let mut stop_hint = false;
+                    for h in &wake_hints {
+                        record_activity(
+                            &state,
                             task_id,
-                            tier,
-                            round,
-                            worker,
-                            intent,
-                            &slot,
-                            task_remaining_secs,
-                        )
-                        .await
+                            "hint_consumed",
+                            h["actor"].as_str().unwrap_or("operator"),
+                            &format!(
+                                "运行中唤醒消费提示：{}",
+                                crate::context::truncate_bytes(
+                                    h["content"].as_str().unwrap_or(""),
+                                    120
+                                )
+                            ),
+                            h.clone(),
+                        );
+                        if h["kind"].as_str() == Some("stop") {
+                            stop_hint = true;
+                        }
                     }
-                }))
-                .buffer_unordered(worker_conc)
-                .collect()
-                .await
-            };
+                    if stop_hint {
+                        stopped = true;
+                        break 'outer;
+                    }
+                    let (g_wake, _) = evaluate_and_persist_gate(&state, task_id);
+                    record_activity(
+                        &state,
+                        task_id,
+                        "planner_wake",
+                        "planner",
+                        "收到新发现/完成/审批信号，运行中提前唤醒 Planner（无需等待全部慢 worker 结束）",
+                        json!({ "round": round, "inFlight": in_flight_ids.len(), "hints": wake_hints.len() }),
+                    );
+                    let (_wp, w_err) =
+                        plan_round(&state, &task, task_id, tier, round, &wake_hints, &g_wake).await;
+                    if let Some(e) = w_err {
+                        if last_llm_error.is_empty() || crate::llm::is_fatal_llm_pool_error(&e) {
+                            last_llm_error = e;
+                        }
+                    }
+                    sync_graph(&state, task_id, &task.task_name);
+                    continue;
+                }
+
+                if in_flight.is_empty() {
+                    break;
+                }
+
+                // 3) 等待任一 worker 完成 / 唤醒信号 / 周期 tick（任一触发即处理，不形成批次屏障）。
+                tokio::select! {
+                    biased;
+                    res = in_flight.next(), if !in_flight.is_empty() => {
+                        if let Some((iid, transient_llm)) = res {
+                            in_flight_ids.remove(&iid);
+                            if transient_llm {
+                                llm_fail_streak += 1;
+                            } else {
+                                llm_fail_streak = 0;
+                            }
+                            results.push(transient_llm);
+                        }
+                    }
+                    _ = wake_notifier.notified() => {
+                        pending_wake = true;
+                    }
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(300)) => {}
+                }
+            }
+
+            // 内层非屏障循环收尾：沿用原有 LLM 错误汇总、致命认证错误熔断与 1/3/5/30 分钟退避阶梯。
             let llm_failed_any = results.iter().any(|x| *x);
             if llm_failed_any {
                 round_llm_failed = true;
             }
-            // 用 Worker 写入的真实错误覆盖笼统兜底文案（认证错误优先）。
             let worker_error = last_error_slot
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -2985,8 +3253,6 @@ async fn run_engine(
                     &[json!(task_id)],
                 )
                 .unwrap_or(0);
-            // 认证/权限硬错误（401/403）：即使本轮有部分意图完成，也必须立即终止，
-            // 因为后续轮次仍会撞上同一堵墙，只会继续烧 token 和时间。
             if round_llm_failed && crate::llm::is_fatal_llm_pool_error(&last_llm_error) {
                 final_status = "failed";
                 let short: String = last_llm_error.chars().take(240).collect();
@@ -3004,7 +3270,6 @@ async fn run_engine(
             if done_after > done_before {
                 llm_retry_idx = 0;
             } else if round_llm_failed {
-                // 任务级 LLM 不可用退避：按 1 → 3 → 5 → 30 分钟阶梯重试，而不是一次失败就终止任务。
                 if llm_retry_idx >= LLM_RETRY_LADDER_SECS.len() {
                     final_status = "failed";
                     let short: String = last_llm_error.chars().take(240).collect();
@@ -3050,7 +3315,6 @@ async fn run_engine(
                         "error": last_llm_error
                     }),
                 );
-                // 退避等待不消耗规划轮次（回退本轮计数），并每秒检查停止/超时信号。
                 round = (round - 1).max(0);
                 let _ = state.db.execute(
                     "UPDATE biz_task SET engine_rounds = ? WHERE task_id = ?",
@@ -3088,7 +3352,6 @@ async fn run_engine(
                 stopped = true;
                 break 'outer;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
 
         // 一轮结束：按原版 auto_finish 判据决定是否收束

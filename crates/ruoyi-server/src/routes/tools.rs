@@ -156,7 +156,11 @@ pub fn scope_enforced(state: &AppState) -> bool {
 /// 请求发出前的硬校验：任务授权范围 + Program Profile（denied/allowed/dry-run/时间窗口）。
 /// 默认开放授权（scope_enforced=false）时跳过任务 scope 与 RoE require_scope 检查，
 /// 任意 IPv4/IPv6/域名均视为已授权；Program Profile 的显式拒绝名单 / dry-run / 时间窗仍然生效。
-pub fn scope_guard(state: &AppState, task_id: i64, url_or_host: &str) -> Result<String, ApiError> {
+fn scope_guard_precheck(
+    state: &AppState,
+    task_id: i64,
+    url_or_host: &str,
+) -> Result<(String, f64), ApiError> {
     let enforce = scope_enforced(state);
     let host = if url_or_host.contains("://") {
         host_of_url(url_or_host)
@@ -268,19 +272,41 @@ pub fn scope_guard(state: &AppState, task_id: i64, url_or_host: &str) -> Result<
     } else {
         roe_max_rps
     };
+    Ok((host, eff_rps))
+}
+
+/// 进程内 per-task 平滑限速占位：按“下次可发时间”串行预约并递增间隔，不再把限速当报错甩给 LLM。
+fn reserve_rate_slot_ms(state: &AppState, task_id: i64, eff_rps: f64) -> i64 {
+    let min_gap_ms = ((1000.0 / eff_rps).ceil() as i64).max(1);
+    let now_ms = ruoyi_core::time::now_millis();
+    let mut map = state.rate_limit.lock();
+    let start_ms = now_ms.max(map.get(&task_id).copied().unwrap_or(0));
+    map.insert(task_id, start_ms + min_gap_ms);
+    start_ms
+}
+
+pub fn scope_guard(state: &AppState, task_id: i64, url_or_host: &str) -> Result<String, ApiError> {
+    let (host, eff_rps) = scope_guard_precheck(state, task_id, url_or_host)?;
     if eff_rps > 0.0 {
-        let min_gap_ms = (1000.0 / eff_rps).ceil() as i64;
+        // 同步包装器：只预约下一发送槽位（互不撞车），不抛 rate_limited 错误。
+        let _ = reserve_rate_slot_ms(state, task_id, eff_rps);
+    }
+    Ok(host)
+}
+
+/// 平滑排队限速版本：预约本任务的下一个发送时间点并原地异步 sleep 至该时间点（并发请求自动错开间隔）。
+pub async fn scope_guard_paced(
+    state: &AppState,
+    task_id: i64,
+    url_or_host: &str,
+) -> Result<String, ApiError> {
+    let (host, eff_rps) = scope_guard_precheck(state, task_id, url_or_host)?;
+    if eff_rps > 0.0 {
+        let start_ms = reserve_rate_slot_ms(state, task_id, eff_rps);
         let now_ms = ruoyi_core::time::now_millis();
-        let mut map = state.rate_limit.lock();
-        if let Some(&last) = map.get(&task_id) {
-            if now_ms - last < min_gap_ms {
-                return Err(ApiError::warn(format!(
-                    "[rate_limited] 当前限速 {eff_rps} rps，请在 {}ms 后重试",
-                    min_gap_ms - (now_ms - last)
-                )));
-            }
+        if start_ms > now_ms {
+            tokio::time::sleep(std::time::Duration::from_millis((start_ms - now_ms) as u64)).await;
         }
-        map.insert(task_id, now_ms);
     }
     Ok(host)
 }
@@ -394,15 +420,15 @@ pub struct EvalOutcome {
 }
 
 /// 三层拦截求值：规则 → 启发式安全裁判 → ask 审批队列（支持携带已批准 approvalId 一次性放行）。
-pub fn evaluate_action(
+type DecisionTuple = (String, String, i64, String, String);
+
+fn base_decision(
     state: &AppState,
     task_id: i64,
     kind: &str,
     text: &str,
-    actor: &str,
     use_judge: bool,
-    approval_id: Option<i64>,
-) -> Result<EvalOutcome, ApiError> {
+) -> Result<DecisionTuple, ApiError> {
     let rules = state.db.list_rules(Some(task_id)).map_err(db_err)?;
     let (action, layer, rule_id, rule_name, reason) = match kind {
         "command" => {
@@ -503,6 +529,18 @@ pub fn evaluate_action(
     } else {
         (action, layer, reason)
     };
+    Ok((action, layer, rule_id, rule_name, reason))
+}
+
+fn apply_decision(
+    state: &AppState,
+    task_id: i64,
+    kind: &str,
+    text: &str,
+    actor: &str,
+    (action, layer, rule_id, rule_name, reason): DecisionTuple,
+    approval_id: Option<i64>,
+) -> Result<EvalOutcome, ApiError> {
     if action == "block" {
         return Ok(EvalOutcome {
             action,
@@ -603,6 +641,93 @@ pub fn evaluate_action(
         reason,
         pending_id: None,
     })
+}
+
+pub fn evaluate_action(
+    state: &AppState,
+    task_id: i64,
+    kind: &str,
+    text: &str,
+    actor: &str,
+    use_judge: bool,
+    approval_id: Option<i64>,
+) -> Result<EvalOutcome, ApiError> {
+    let d = base_decision(state, task_id, kind, text, use_judge)?;
+    apply_decision(state, task_id, kind, text, actor, d, approval_id)
+}
+
+/// 异步增强评估：规则未命中且开启 `biz.llm_judge.enabled` 时调用 LLM 兜底裁判（严格 JSON，不喂历史输出）。
+pub async fn evaluate_action_smart(
+    state: &AppState,
+    task_id: i64,
+    kind: &str,
+    text: &str,
+    actor: &str,
+    use_judge: bool,
+    approval_id: Option<i64>,
+    tool_name: &str,
+    cwd: &str,
+) -> Result<EvalOutcome, ApiError> {
+    let mut d = base_decision(state, task_id, kind, text, use_judge)?;
+    let rule_decisive = (d.2 > 0 && d.1 == "rule" && matches!(d.0.as_str(), "block" | "ask"))
+        || d.1 == "asset_guard";
+    if approval_id.is_none()
+        && !rule_decisive
+        && crate::llm_judge::llm_judge_enabled(state)
+        && crate::llm_judge::is_controlled_tool(kind, tool_name)
+    {
+        let tname = if tool_name.trim().is_empty() {
+            kind
+        } else {
+            tool_name.trim()
+        };
+        let next = match crate::llm_judge::judge_action(state, task_id, tname, text, cwd).await {
+            Ok((verdict, comment)) => match verdict.as_str() {
+                "allow" => (
+                    "allow".into(),
+                    "llm_judge".into(),
+                    0,
+                    String::new(),
+                    comment,
+                ),
+                "ask" => ("ask".into(), "llm_judge".into(), 0, String::new(), comment),
+                _ => (
+                    "block".into(),
+                    "llm_judge".into(),
+                    0,
+                    "LLM 策略裁判".into(),
+                    format!("[平台策略拦截，非目标 WAF/防御] {comment}"),
+                ),
+            },
+            Err(err) => match crate::llm_judge::fail_action(state).as_str() {
+                "allow" => (
+                    "allow".into(),
+                    "llm_judge".into(),
+                    0,
+                    String::new(),
+                    format!("LLM 裁判异常，按 fail_action=allow 放行：{err}"),
+                ),
+                "deny" => (
+                    "block".into(),
+                    "llm_judge".into(),
+                    0,
+                    "LLM 策略裁判".into(),
+                    format!(
+                        "[平台策略拦截，非目标 WAF/防御] LLM 裁判异常，按 fail_action=deny 拒绝：{err}"
+                    ),
+                ),
+                _ => (
+                    "ask".into(),
+                    "llm_judge".into(),
+                    0,
+                    String::new(),
+                    format!("LLM 裁判异常，按 fail_action=ask 转人工审批：{err}"),
+                ),
+            },
+        };
+        d = next;
+    }
+    apply_decision(state, task_id, kind, text, actor, d, approval_id)
 }
 
 pub(crate) fn load_cookies(state: &AppState, task_id: i64, session: &str) -> Vec<(String, String)> {
@@ -745,7 +870,7 @@ pub async fn http_request(
     if state.db.get_task(task_id).map_err(db_err)?.is_none() {
         return Err(ApiError::not_found("任务不存在"));
     }
-    scope_guard(&state, task_id, &url)?;
+    scope_guard_paced(&state, task_id, &url).await?;
     let req_body = body_str(&body, "body");
     let use_judge = body
         .get("useJudge")
@@ -753,7 +878,7 @@ pub async fn http_request(
         .unwrap_or(true);
     let approval_id = body.get("approvalId").and_then(|v| v.as_i64());
     let text = format!("{method} {url} {req_body}");
-    let outcome = evaluate_action(
+    let outcome = evaluate_action_smart(
         &state,
         task_id,
         "http",
@@ -761,7 +886,10 @@ pub async fn http_request(
         &user.user_name,
         use_judge,
         approval_id,
-    )?;
+        "http_request",
+        "",
+    )
+    .await?;
     if outcome.action == "block" {
         return Err(ApiError::warn(format!("被拦截：{}", outcome.reason)));
     }
@@ -908,16 +1036,20 @@ pub async fn http_login(
     if state.db.get_task(task_id).map_err(db_err)?.is_none() {
         return Err(ApiError::not_found("任务不存在"));
     }
-    scope_guard(&state, task_id, &url)?;
-    let outcome = evaluate_action(
+    scope_guard_paced(&state, task_id, &url).await?;
+    let login_text = format!("POST {url} login");
+    let outcome = evaluate_action_smart(
         &state,
         task_id,
         "http",
-        &format!("POST {url} login"),
+        &login_text,
         &user.user_name,
         true,
         body.get("approvalId").and_then(|v| v.as_i64()),
-    )?;
+        "http_login",
+        "",
+    )
+    .await?;
     if outcome.action == "block" {
         return Err(ApiError::warn(format!("被拦截：{}", outcome.reason)));
     }
@@ -1115,16 +1247,20 @@ pub async fn traffic_replay(
     let url = row["url"].as_str().unwrap_or("").to_string();
     let method = row["method"].as_str().unwrap_or("GET").to_string();
     let session = row["session"].as_str().unwrap_or("").to_string();
-    scope_guard(&state, task_id, &url)?;
-    let outcome = evaluate_action(
+    scope_guard_paced(&state, task_id, &url).await?;
+    let replay_text = format!("{method} {url}");
+    let outcome = evaluate_action_smart(
         &state,
         task_id,
         "http",
-        &format!("{method} {url}"),
+        &replay_text,
         &user.user_name,
         true,
         body.get("approvalId").and_then(|v| v.as_i64()),
-    )?;
+        "traffic_replay",
+        "",
+    )
+    .await?;
     if outcome.action != "allow" {
         return Err(ApiError::warn(format!(
             "重放被拦截/待审批：{}（pendingId={}）",
@@ -2027,7 +2163,7 @@ pub async fn credential_check(
         }
     };
     let result = async {
-        scope_guard(&state, task_id, &url)?;
+        scope_guard_paced(&state, task_id, &url).await?;
         let (ct, req_body) = build_login_body(&username, &password, "", "", false);
         let spec = HttpRequestSpec {
             method: "POST".into(),
@@ -2632,7 +2768,7 @@ pub async fn intercept_decide(
     let Some(row) = state
         .db
         .query_one(
-            "SELECT state, task_id AS tid FROM biz_intercept_pending WHERE pending_id = ?",
+            "SELECT state, task_id AS tid, kind, payload, payload_hash AS phash, intent_id AS iid FROM biz_intercept_pending WHERE pending_id = ?",
             &[json!(pending_id)],
         )
         .map_err(db_err)?
@@ -2665,6 +2801,119 @@ pub async fn intercept_decide(
         )
         .map_err(db_err)?;
     let tid = row["tid"].as_i64().unwrap_or(0);
+
+    // 审批通过自动续跑：票据消费仍走原子 CAS + payload_hash 完全一致校验。
+    // 原意图活跃 → 定向 steer + 全局 hint + 唤醒引擎；原意图终态/未知 → 新建 frontier open 意图自动执行。
+    let mut resumed_intent_id: Option<i64> = None;
+    let mut steered_intent_id: Option<i64> = None;
+    if approve && tid > 0 {
+        let kind = row["kind"].as_str().unwrap_or("command");
+        let payload = row["payload"].as_str().unwrap_or("");
+        let phash = row["phash"].as_str().unwrap_or("");
+        let arg_hint = if kind == "http" {
+            "http_request(method=..., url=..., body=..., approval_id=...)"
+        } else {
+            "bash(command=..., approval_id=...)"
+        };
+        let preview = crate::context::truncate_bytes(payload, 1500);
+        let instruction = format!(
+            "审批已通过（pendingId={pending_id}，approval_id={pending_id}，payloadHash={phash}）。审批票据已就绪，仅对【与原始完全一致的动作参数】放行一次（CAS 原子消费）。请立即用 {arg_hint} 并携带 approval_id={pending_id} 重试刚才被拦的动作；原始 payload（必须与 approval_id 对应的原始参数一致）：\n{preview}"
+        );
+
+        let orig_iid = row["iid"].as_i64().unwrap_or(0);
+        let orig_intent = if orig_iid > 0 {
+            state
+                .db
+                .query_one(
+                    "SELECT intent_id AS id, state FROM biz_intent WHERE intent_id = ? AND task_id = ?",
+                    &[json!(orig_iid), json!(tid)],
+                )
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        let orig_state = orig_intent
+            .as_ref()
+            .and_then(|r| r["state"].as_str())
+            .unwrap_or("");
+
+        // 全局 planner hint（下一轮 consume_hints 注入）
+        let _ = state.db.insert(
+            "biz_task_hint",
+            &[
+                ("task_id", json!(tid)),
+                ("kind", json!("hint")),
+                ("content", json!(instruction)),
+                ("actor", json!(user.user_name)),
+                ("consumed", json!(0)),
+                ("create_time", json!(now_string())),
+            ],
+        );
+
+        if matches!(orig_state, "claimed" | "open" | "pending") {
+            // 原意图仍在执行：投递定向 steer（下次工具调用前拦截提示携带 approval_id 重试），不新建重复意图。
+            let steer_text = format!(
+                "[intent #{orig_iid}] {instruction}（本次工具调用若被 steer 提示跳过，请在下一条工具调用立即按上述参数带 approval_id 重试）"
+            );
+            let _ = state.db.insert(
+                "biz_task_hint",
+                &[
+                    ("task_id", json!(tid)),
+                    ("kind", json!("steer")),
+                    ("content", json!(steer_text)),
+                    ("actor", json!(user.user_name)),
+                    ("target_intent_id", json!(orig_iid)),
+                    ("consumed", json!(0)),
+                    ("create_time", json!(now_string())),
+                ],
+            );
+            steered_intent_id = Some(orig_iid);
+        } else {
+            // 原意图已终态或未知：新建「执行已批准操作 pendingId=...」意图进 frontier
+            let dup = state
+                .db
+                .query_i64(
+                    "SELECT COUNT(*) FROM biz_intent WHERE task_id = ? AND state IN ('open','pending','claimed') AND summary LIKE ?",
+                    &[json!(tid), json!(format!("%pendingId={pending_id}%"))],
+                )
+                .unwrap_or(0);
+            if dup == 0 {
+                let summary = format!(
+                    "执行已批准操作 pendingId={pending_id}（approval_id={pending_id}）：用 {arg_hint} 重试 {kind} 动作，参数须严格匹配原始 payload：{preview}",
+                );
+                let id = state
+                    .db
+                    .create_intent(&ruoyi_domain::Intent {
+                        task_id: tid,
+                        summary,
+                        state: "open".into(),
+                        ..Default::default()
+                    })
+                    .unwrap_or(0);
+                if id > 0 {
+                    resumed_intent_id = Some(id);
+                }
+            }
+        }
+        crate::engine::record_activity(
+            &state,
+            tid,
+            "intercept_auto_resume",
+            "engine",
+            &format!(
+                "审批 #{} 已批准，自动触发续跑（steer 目标 {:?} / 新意图 {:?}）",
+                pending_id, steered_intent_id, resumed_intent_id
+            ),
+            json!({
+                "pendingId": pending_id,
+                "steeredIntentId": steered_intent_id,
+                "resumedIntentId": resumed_intent_id,
+            }),
+        );
+    }
+    state.wake_task(tid);
+
     crate::engine::record_activity(
         &state,
         tid,
@@ -2677,8 +2926,17 @@ pub async fn intercept_decide(
         json!({"pendingId": pending_id, "approve": approve}),
     );
     json_ok(RuoYi::ok_msg_data(
-        if approve { "已批准" } else { "已拒绝" },
-        json!({ "pendingId": pending_id, "state": new_state }),
+        if approve {
+            "已批准并触发续跑"
+        } else {
+            "已拒绝"
+        },
+        json!({
+            "pendingId": pending_id,
+            "state": new_state,
+            "resumedIntentId": resumed_intent_id,
+            "steeredIntentId": steered_intent_id,
+        }),
     ))
 }
 

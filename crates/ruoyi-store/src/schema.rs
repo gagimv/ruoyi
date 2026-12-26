@@ -1522,4 +1522,22 @@ CREATE TABLE IF NOT EXISTS biz_skill_file (
 );
 CREATE INDEX IF NOT EXISTS idx_biz_skill_file_skill ON biz_skill_file(skill_name);
 
+-- 第三批：跨唤醒 planner todo / 冷图摘要 / 审批续跑与 LLM 裁判 / transcript PG 备份接棒
+ALTER TABLE biz_task ADD COLUMN IF NOT EXISTS planner_todo TEXT NOT NULL DEFAULT '';
+ALTER TABLE biz_task ADD COLUMN IF NOT EXISTS planner_todo_updated_at VARCHAR(40) NOT NULL DEFAULT '';
+ALTER TABLE biz_task ADD COLUMN IF NOT EXISTS last_wake_planner_at BIGINT NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS biz_transcript_blob (
+  task_id BIGINT NOT NULL DEFAULT 0,
+  intent_id BIGINT NOT NULL DEFAULT 0,
+  content TEXT NOT NULL DEFAULT '',
+  bytes BIGINT NOT NULL DEFAULT 0,
+  update_time VARCHAR(40) NOT NULL DEFAULT '',
+  PRIMARY KEY (task_id, intent_id)
+);
+CREATE INDEX IF NOT EXISTS idx_biz_transcript_blob_task ON biz_transcript_blob(task_id);
+ALTER TABLE biz_intercept_pending ADD COLUMN IF NOT EXISTS intent_id BIGINT NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS idx_biz_intercept_pending_intent ON biz_intercept_pending(task_id, intent_id);
+ALTER TABLE biz_llm_call ADD COLUMN IF NOT EXISTS lane VARCHAR(32) NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_biz_llm_call_lane ON biz_llm_call(lane, create_time);
+
 "#;

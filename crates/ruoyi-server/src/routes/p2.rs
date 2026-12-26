@@ -27,6 +27,38 @@ pub(crate) fn base_url(state: &AppState) -> String {
     }
 }
 
+/// OAST 回连基地址：优先 `biz.oast.public_base` / `RUOYI_OAST_PUBLIC_BASE` 固定域名，避免 Quick Tunnel 换域名导致回连丢失。
+pub fn oast_public_base(state: &AppState) -> String {
+    let setting = state
+        .settings
+        .lock()
+        .get("biz.oast.public_base")
+        .cloned()
+        .unwrap_or_default();
+    let env_val = std::env::var("RUOYI_OAST_PUBLIC_BASE").unwrap_or_default();
+    for cand in [setting.trim(), env_val.trim()] {
+        if !cand.is_empty() {
+            return cand.trim_end_matches('/').to_string();
+        }
+    }
+    base_url(state).trim_end_matches('/').to_string()
+}
+
+/// 是否配置了显式固定域名 OAST 基地址（非临时 Quick Tunnel 域名）。
+pub fn oast_public_base_is_fixed(state: &AppState) -> bool {
+    let setting_fixed = state
+        .settings
+        .lock()
+        .get("biz.oast.public_base")
+        .cloned()
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    let env_fixed = std::env::var("RUOYI_OAST_PUBLIC_BASE")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    setting_fixed || env_fixed
+}
+
 fn parse_host_port(input: &str, default_port: u16) -> (String, u16) {
     let s = input.trim();
     let rest = s.split("://").nth(1).unwrap_or(s);
@@ -1846,10 +1878,10 @@ pub async fn oast_generate(
             ],
         )
         .map_err(db_err)?;
-    let url = format!("{}/oast/{}", base_url(&state), token);
+    let url = format!("{}/oast/{}", oast_public_base(&state), token);
     json_ok(RuoYi::ok_msg_data(
         "OAST 探针已生成",
-        json!({ "token": token, "taskId": task_id, "url": url }),
+        json!({ "token": token, "taskId": task_id, "url": url, "fixedDomain": oast_public_base_is_fixed(&state) }),
     ))
 }
 

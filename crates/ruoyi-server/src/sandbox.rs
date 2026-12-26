@@ -144,7 +144,7 @@ pub fn docker_run_args(
         "-w".into(),
         WORKDIR_IN_CONTAINER.into(),
         "-e".into(),
-        "HOME=/root".into(),
+        "HOME=/tmp".into(),
     ]);
     for a in extra_args.split_whitespace() {
         args.push(a.to_string());

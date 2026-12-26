@@ -2487,7 +2487,7 @@ impl AgentToolExecutor {
                 return Err(format!("摘要节点 #{digest_id} 不存在"));
             };
             let props = parse_json_col(node.get("props").unwrap_or(&Value::Null));
-            let member_ids: Vec<i64> = props
+            let mut member_ids: Vec<i64> = props
                 .get("members")
                 .and_then(|v| v.as_array())
                 .map(|a| {
@@ -2502,6 +2502,20 @@ impl AgentToolExecutor {
                         .collect()
                 })
                 .unwrap_or_default();
+            if member_ids.is_empty() {
+                member_ids = self
+                    .state
+                    .db
+                    .query_json(
+                        "SELECT dst_id AS id FROM biz_graph_edge WHERE task_id = ? AND src_id = ? AND kind = 'covers' ORDER BY dst_id ASC LIMIT ?",
+                        &[json!(self.task_id), json!(digest_id), json!(limit * 4)],
+                    )
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|r| r["id"].as_i64())
+                    .collect();
+            }
+            let total_members = member_ids.len();
             let mut members = Vec::new();
             for mid in member_ids.into_iter().take(limit as usize) {
                 if let Some(m) = self
@@ -2530,10 +2544,17 @@ impl AgentToolExecutor {
                     }));
                 }
             }
-            return Ok(
-                json!({ "digestId": digest_id, "label": node["label"], "members": members })
-                    .to_string(),
-            );
+            return Ok(json!({
+                "digestId": digest_id,
+                "label": node["label"],
+                "kind": node["kind"],
+                "contentVersion": props.get("contentVersion").cloned().unwrap_or(Value::Null),
+                "status": props.get("status").and_then(|s| s.as_str()).unwrap_or("active"),
+                "memberCount": total_members,
+                "truncated": members.len() < total_members,
+                "members": members
+            })
+            .to_string());
         }
         // 无节点 id：返回概览同形状的 recent_facts / recent_done_intents
         let facts = self

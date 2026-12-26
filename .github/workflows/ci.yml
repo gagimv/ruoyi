@@ -6,6 +6,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -52,13 +55,12 @@ jobs:
       - name: Frontend syntax check (app.js / views-admin.js / worker.js / smoke)
         run: cd frontend && npm run check && npm run typecheck && npm test
 
-      # 传递依赖(rustls/quinn/url/webpki)存在生态级安全公告且暂无可用补丁版本，
-      # 降级为非阻断告警以保留可见性，不阻塞 build/test/coverage/release/smoke 主流程。
+      # 阻断式依赖漏洞门禁：已知漏洞全部在 Cargo.lock 中升级修复，.cargo/audit.toml 仅作精确条目级治理（当前 0 忽略）。
+      # 直接调用 cargo-audit（原生读取 .cargo/audit.toml），不依赖已 EOL 的 audit-check action，也无需 Checks API 写权限。
       - name: Dependency vulnerability audit (cargo audit)
-        uses: rustsec/audit-check@v2.0.0
-        continue-on-error: true
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit
 
       - name: Build workspace
         run: cargo build --workspace --locked
@@ -74,6 +76,16 @@ jobs:
 
       - name: Coverage (LLVM)
         run: bash scripts/coverage.sh
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-lcov
+          path: |
+            coverage/lcov.info
+            coverage/summary.txt
+          retention-days: 14
 
       - name: Run tests (PostgreSQL)
         run: cargo test --workspace --locked

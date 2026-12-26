@@ -879,7 +879,9 @@ impl AgentToolExecutor {
         let mut probes_out: Vec<Value> = Vec::new();
 
         if !url.is_empty() && probe {
-            scope_guard(&self.state, self.task_id, &url).map_err(|e| e.msg)?;
+            scope_guard_paced(&self.state, self.task_id, &url)
+                .await
+                .map_err(|e| e.msg)?;
             let client = reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(timeout_s))
                 .redirect(reqwest::redirect::Policy::none())
