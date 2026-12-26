@@ -17,7 +17,7 @@ if [ "$LF" -gt 0 ]; then
 else
   LINE_PCT="0.00"
 fi
-MIN_PCT="${COV_MIN_LINE_PCT:-0}"
+MIN_PCT="${COV_MIN_LINE_PCT:-71.81}"
 echo "LINE_COVERAGE_PCT=$LINE_PCT ($LH/$LF)" | tee -a coverage/summary.txt
 echo "COVERAGE_BASELINE_PCT=$MIN_PCT" | tee -a coverage/summary.txt
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
