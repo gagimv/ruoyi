@@ -3,7 +3,7 @@
 
 use crate::auth::{CurrentUser, require};
 use crate::engine::record_activity;
-use crate::llm::{complete_with_pool, has_real_llm};
+use crate::llm::has_real_llm;
 use crate::routes::business::record_babel_message;
 use crate::state::AppState;
 use crate::util::{ApiResp, body_str, db_err, json_ok};
@@ -19,7 +19,6 @@ use ruoyi_core::crypto::sha256_hex;
 use ruoyi_core::response::{ApiError, RuoYi};
 use ruoyi_core::time::now_string;
 use ruoyi_domain::ConversationMessage;
-use ruoyi_harness::{ModelRequest, TranscriptMessage};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -509,27 +508,48 @@ pub async fn task_chat_stream(
             vars.insert("task_goal".to_string(), task.goal.clone());
             vars.insert("task_target".to_string(), task.target.clone());
             vars.insert("date".to_string(), ruoyi_core::time::today_string());
+            crate::hostenv::warm_cache(&st).await;
             let sys_prompt = format!(
                 "{}\n{}",
                 crate::routes::p1::agent_prompt_for(&st, "mainagent", &vars),
-                crate::routes::p1::agent_tool_note(&st, "mainagent")
+                crate::routes::p1::agent_tool_note_for_mode(&st, "mainagent", false)
             );
-            let req = ModelRequest {
-                model: "mainagent".into(),
-                system: format!(
-                    "{sys_prompt}\n用简洁中文回答运营者，结合任务图谱索引说明当前进展、未达成目标与下一步建议。"
+            let allowed = crate::engine::mainagent_allowed_tools(&st, false);
+            let tools = crate::agent_tools::specs_for_tool_names(&st, &allowed);
+            let system = format!(
+                "{sys_prompt}\n你是 ruoyi 主智能体（MainAgent）。可调用只读查询工具与任务编排工具（add_intent/steer_work/add_hint/add_task_hint/set_goals/send_agent_message）辅助回答与纠偏；不能发包、不能执行 bash、不能直接写回资产/事实/漏洞。用简洁中文回答运营者，结合任务图谱索引说明当前进展、未达成目标与下一步建议。"
+            );
+            let user_prompt = format!(
+                "任务目标：{}\n{}\n运营者消息：{}\n请回复。",
+                task.goal, index, message
+            );
+            let tag = format!(
+                "mainagent-chat-{}-{}",
+                conv_id,
+                ruoyi_core::time::now_millis()
+            );
+            match crate::engine::run_agent_tool_loop(
+                &st,
+                task_id,
+                "mainagent",
+                system,
+                user_prompt,
+                allowed,
+                tools,
+                6,
+                120,
+                &tag,
+            )
+            .await
+            {
+                Ok(out) if !out.text.trim().is_empty() => out.text.trim().to_string(),
+                Ok(_) => format!(
+                    "（LLM 未返回内容，已降级为确定性摘要）\n\n{}",
+                    deterministic_reply(&st, &task, &message)
                 ),
-                messages: vec![TranscriptMessage::user(format!(
-                    "任务目标：{}\n{}\n运营者消息：{}\n请回复。",
-                    task.goal, index, message
-                ))],
-                tools: vec![],
-            };
-            match complete_with_pool(&st, task_id, "mainagent", req).await {
-                Ok(resp) => resp.content.trim().to_string(),
                 Err(e) => format!(
                     "（LLM 暂不可用，已降级为确定性摘要：{}）\n\n{}",
-                    e.msg,
+                    e,
                     deterministic_reply(&st, &task, &message)
                 ),
             }

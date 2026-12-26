@@ -3,12 +3,7 @@
 
 use super::agent_tools_ext::{a_bool, a_limit, arr_str, opt_i64, parse_json_col};
 use super::*;
-use crate::state::ListenerHandle;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
 
 fn truncate_chars(s: &str, n: usize) -> String {
     crate::context::truncate_bytes(s, n)
@@ -1478,208 +1473,47 @@ impl AgentToolExecutor {
     // ==================== 回连 Listener ====================
 
     pub(super) async fn tool_listener_start(&self, args: &Value) -> Result<String, String> {
-        let name = {
-            let n = a_str(args, "name");
-            if n.is_empty() {
-                format!(
-                    "listener-{}",
-                    &uuid::Uuid::new_v4().simple().to_string()[..6]
-                )
+        let cb_addr = {
+            let c = a_str(args, "callback_addr");
+            if c.is_empty() {
+                a_str(args, "callbackAddr")
             } else {
-                n
+                c
             }
         };
-        if self.state.listeners.get(&name).is_some() {
-            return Err(format!("listener {name} 已在运行"));
-        }
-        let port = a_i64(args, "port").clamp(0, 65535) as u16;
-        let mode = {
-            let m = a_str(args, "mode").to_lowercase();
-            if m.is_empty() { "direct".into() } else { m }
+        let remote_port = opt_i64(args, "remote_port")
+            .or_else(|| opt_i64(args, "remotePort"))
+            .unwrap_or(0)
+            .clamp(0, 65535) as u16;
+        let params = crate::c2_relay::ListenerStartParams {
+            name: a_str(args, "name"),
+            port: a_i64(args, "port").clamp(0, 65535) as u16,
+            mode: a_str(args, "mode"),
+            callback_addr: cb_addr,
+            remote_port,
+            task_id: self.task_id,
+            actor: self.actor.clone(),
         };
-        if !matches!(mode.as_str(), "direct" | "manual" | "ssh") {
-            return Err("mode 仅支持 direct/manual/ssh".into());
-        }
-        let listener = TcpListener::bind(("127.0.0.1", port))
+        crate::c2_relay::start_callback_listener(&self.state, params)
             .await
-            .map_err(|e| format!("监听失败: {e}"))?;
-        let local_port = listener.local_addr().map_err(|e| e.to_string())?.port();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop2 = stop.clone();
-        let st = self.state.clone();
-        let name2 = name.clone();
-        tokio::spawn(async move {
-            loop {
-                if stop2.load(Ordering::SeqCst) {
-                    break;
-                }
-                match tokio::time::timeout(Duration::from_millis(200), listener.accept()).await {
-                    Ok(Ok((mut stream, peer))) => {
-                        let mut buf = vec![0u8; 512];
-                        let n = match tokio::time::timeout(
-                            Duration::from_millis(400),
-                            stream.read(&mut buf),
-                        )
-                        .await
-                        {
-                            Ok(Ok(n)) => n,
-                            _ => 0,
-                        };
-                        let raw = &buf[..n];
-                        let preview = String::from_utf8_lossy(raw)
-                            .chars()
-                            .take(200)
-                            .collect::<String>();
-                        let _ = st.db.insert(
-                            "biz_listener_session",
-                            &[
-                                ("listener", json!(name2)),
-                                ("remote_addr", json!(peer.to_string())),
-                                ("local_port", json!(local_port)),
-                                ("preview", json!(preview)),
-                                ("bytes", json!(n as i64)),
-                                ("create_time", json!(now_string())),
-                            ],
-                        );
-                        let _ = stream.write_all(b"ruoyi-listener: received\n").await;
-                    }
-                    Ok(Err(_)) => break,
-                    Err(_) => continue,
-                }
-            }
-        });
-        let callback = match mode.as_str() {
-            "manual" => {
-                let c = {
-                    let c = a_str(args, "callback_addr");
-                    if c.is_empty() {
-                        a_str(args, "callbackAddr")
-                    } else {
-                        c
-                    }
-                };
-                if c.is_empty() {
-                    format!(
-                        "{}:{}",
-                        a_str(args, "callbackHost"),
-                        a_str(args, "callbackPort")
-                    )
-                } else {
-                    c
-                }
-            }
-            "ssh" => {
-                let active = self
-                    .state
-                    .db
-                    .config_by_key("biz.egress.active")
-                    .ok()
-                    .flatten()
-                    .and_then(|v| v.parse::<i64>().ok())
-                    .unwrap_or(0);
-                let egress = self
-                    .state
-                    .db
-                    .query_one(
-                        "SELECT name, host, username FROM biz_egress_ssh WHERE egress_id = ?",
-                        &[json!(active)],
-                    )
-                    .ok()
-                    .flatten();
-                match egress {
-                    Some(e) => {
-                        let remote_port = opt_i64(args, "remotePort")
-                            .filter(|v| *v > 0)
-                            .unwrap_or(local_port as i64)
-                            as u16;
-                        let tunnel = crate::capabilities::tunnel_start(
-                            &self.state,
-                            active,
-                            "reverse",
-                            local_port,
-                            remote_port,
-                        )
-                        .await
-                        .unwrap_or_else(|err| json!({ "ok": false, "error": err.msg }));
-                        if tunnel["ok"] == true {
-                            format!(
-                                "ssh://{}@{}:{} -> 127.0.0.1:{} (跳板 {}，反向隧道已启动)",
-                                e["username"].as_str().unwrap_or("ops"),
-                                e["host"].as_str().unwrap_or("jump"),
-                                remote_port,
-                                local_port,
-                                e["name"].as_str().unwrap_or("")
-                            )
-                        } else {
-                            format!(
-                                "ssh://{}@{}:{} -> 127.0.0.1:{} (跳板 {}；隧道未启动：{})",
-                                e["username"].as_str().unwrap_or("ops"),
-                                e["host"].as_str().unwrap_or("jump"),
-                                remote_port,
-                                local_port,
-                                e["name"].as_str().unwrap_or(""),
-                                tunnel["error"]
-                                    .as_str()
-                                    .or_else(|| tunnel["hints"]
-                                        .as_array()
-                                        .and_then(|a| a.first())
-                                        .and_then(|x| x.as_str()))
-                                    .unwrap_or("环境缺少 ssh/sshpass")
-                            )
-                        }
-                    }
-                    None => format!("127.0.0.1:{local_port} (未配置激活 SSH 跳板，仅本机可达)"),
-                }
-            }
-            _ => format!("127.0.0.1:{local_port}"),
-        };
-        self.state.listeners.insert(
-            &name,
-            ListenerHandle {
-                port: local_port,
-                stop,
-                mode: mode.clone(),
-                callback: callback.clone(),
-            },
-        );
-        record_activity(
-            &self.state,
-            self.task_id,
-            "listener_started",
-            &self.actor,
-            &format!("启动 listener {name}（127.0.0.1:{local_port}，{mode}）"),
-            json!({ "name": name, "port": local_port, "mode": mode }),
-        );
-        Ok(json!({
-            "name": name,
-            "port": local_port,
-            "addr": format!("127.0.0.1:{local_port}"),
-            "mode": mode,
-            "callbackAddr": callback,
-        })
-        .to_string())
+            .map(|v| v.to_string())
     }
 
-    pub(super) fn tool_listener_stop(&self, args: &Value) -> Result<String, String> {
+    pub(super) async fn tool_listener_stop(&self, args: &Value) -> Result<String, String> {
         let name = a_str(args, "name");
         if name.trim().is_empty() {
             return Err("name 必填".into());
         }
-        match self.state.listeners.remove(name.trim()) {
-            Some(h) => {
-                h.stop.store(true, Ordering::SeqCst);
-                record_activity(
-                    &self.state,
-                    self.task_id,
-                    "listener_stopped",
-                    &self.actor,
-                    &format!("停止 listener {}", name.trim()),
-                    json!({ "name": name.trim() }),
-                );
-                Ok(json!({ "name": name.trim(), "stopped": true }).to_string())
-            }
-            None => Err(format!("listener {} 不存在或未在运行", name.trim())),
-        }
+        let snap = crate::c2_relay::stop_callback_listener(&self.state, name.trim()).await?;
+        record_activity(
+            &self.state,
+            self.task_id,
+            "listener_stopped",
+            &self.actor,
+            &format!("停止 listener {}", name.trim()),
+            json!({ "name": name.trim() }),
+        );
+        Ok(json!({ "name": name.trim(), "stopped": true, "sessions": snap }).to_string())
     }
 
     pub(super) fn tool_listener_sessions(&self, args: &Value) -> Result<String, String> {
@@ -1688,18 +1522,37 @@ impl AgentToolExecutor {
             return Err("name 必填".into());
         }
         let limit = a_limit(args, 50, 200);
-        let rows = self
-            .state
-            .db
-            .query_json(
-                "SELECT session_id AS sessionId, listener, remote_addr AS remoteAddr, local_port AS localPort, preview, bytes, create_time AS createTime FROM biz_listener_session WHERE listener = ? ORDER BY session_id DESC LIMIT ?",
-                &[json!(name.trim()), json!(limit)],
-            )
-            .map_err(|e| e.to_string())?;
+        let rows =
+            crate::c2_relay::listener_sessions(&self.state, name.trim(), limit).unwrap_or_default();
         Ok(wrap_untrusted(
             "listener_sessions",
             &json!({ "name": name.trim(), "total": rows.len(), "sessions": rows }).to_string(),
         ))
+    }
+
+    // ==================== Sliver C2 集成桥（只读：状态/配方/画像生成） ====================
+
+    pub(super) fn tool_sliver_status(&self, _args: &Value) -> Result<String, String> {
+        let mut out = crate::sliver::status_payload();
+        out["sandbox_note"] = json!(
+            "平台只提供 Sliver 配方与自定义 c2profile 流量画像，不自建交互式 Sliver C2；会话交互请在 Bash 里用 sliver-client 完成，回连接收器用 listener_start。"
+        );
+        Ok(out.to_string())
+    }
+
+    pub(super) fn tool_sliver_recipe(&self, _args: &Value) -> Result<String, String> {
+        Ok(crate::sliver::recipe())
+    }
+
+    pub(super) fn tool_sliver_profile(&self, args: &Value) -> Result<String, String> {
+        let r = crate::sliver::build_profile_response(args)?;
+        Ok(json!({
+            "name": r["name"],
+            "json": r["json"],
+            "commands": r["commands"],
+            "note": "把 json 落盘为 <name>.json 后在 sliver-client 控制台执行 commands 里的命令；会话交互走 Bash 里的 sliver-client。",
+        })
+        .to_string())
     }
 
     // ==================== 网络 / 代理 / 认证 / 流量 / LLM ====================
@@ -3026,7 +2879,7 @@ impl AgentToolExecutor {
         Ok(json!({ "skillId": id, "name": row["name"], "updated": true }).to_string())
     }
 
-    pub(super) fn tool_create_mcp(&self, args: &Value) -> Result<String, String> {
+    pub(super) async fn tool_create_mcp(&self, args: &Value) -> Result<String, String> {
         let name = a_str(args, "name");
         if name.trim().is_empty() {
             return Err("name 必填".into());
@@ -3083,6 +2936,21 @@ impl AgentToolExecutor {
                 ],
             )
             .map_err(|e| e.to_string())?;
+        let mut refresh_info = Value::Null;
+        if enabled != 0 {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(25),
+                crate::mcp::refresh(&self.state, id),
+            )
+            .await
+            {
+                Ok(Ok(v)) => refresh_info = v,
+                Ok(Err(e)) => refresh_info = json!({ "ok": false, "error": e.msg }),
+                Err(_) => {
+                    refresh_info = json!({ "ok": false, "error": "工具发现超时（25s），可稍后调用 refresh_mcp" })
+                }
+            }
+        }
         record_activity(
             &self.state,
             self.task_id,
@@ -3091,10 +2959,18 @@ impl AgentToolExecutor {
             &format!("注册 MCP 服务 {}（#{id}，{transport}）", name.trim()),
             json!({ "serverId": id }),
         );
-        Ok(json!({ "serverId": id, "name": name.trim(), "transport": transport, "enabled": enabled != 0 }).to_string())
+        Ok(json!({
+            "serverId": id,
+            "name": name.trim(),
+            "transport": transport,
+            "enabled": enabled != 0,
+            "toolCount": refresh_info.get("toolCount").and_then(|v| v.as_i64()).unwrap_or(0),
+            "refresh": refresh_info
+        })
+        .to_string())
     }
 
-    pub(super) fn tool_update_mcp(&self, args: &Value) -> Result<String, String> {
+    pub(super) async fn tool_update_mcp(&self, args: &Value) -> Result<String, String> {
         let id = a_i64(args, "server_id");
         if id <= 0 {
             return Err("server_id 必填".into());
@@ -3165,7 +3041,38 @@ impl AgentToolExecutor {
             .db
             .update("biz_mcp_server", "server_id", id, &cols)
             .map_err(|e| e.to_string())?;
-        Ok(json!({ "serverId": id, "updated": true }).to_string())
+        // 配置变更后淘汰旧长连接会话，并按需刷新 tools/list。
+        self.state.mcp_pool.invalidate(id).await;
+        let enabled_now = self
+            .state
+            .db
+            .query_i64(
+                "SELECT COALESCE(MAX(enabled), 0)::BIGINT FROM biz_mcp_server WHERE server_id = ?",
+                &[json!(id)],
+            )
+            .unwrap_or(0);
+        let mut refresh_info = Value::Null;
+        if enabled_now != 0 {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(25),
+                crate::mcp::refresh(&self.state, id),
+            )
+            .await
+            {
+                Ok(Ok(v)) => refresh_info = v,
+                Ok(Err(e)) => refresh_info = json!({ "ok": false, "error": e.msg }),
+                Err(_) => {
+                    refresh_info = json!({ "ok": false, "error": "工具发现超时（25s），可稍后调用 refresh_mcp" })
+                }
+            }
+        }
+        Ok(json!({
+            "serverId": id,
+            "updated": true,
+            "enabled": enabled_now != 0,
+            "refresh": refresh_info
+        })
+        .to_string())
     }
 
     pub(super) fn tool_create_custom_tool(&self, args: &Value) -> Result<String, String> {
@@ -3174,7 +3081,7 @@ impl AgentToolExecutor {
             return Err("name 必填".into());
         }
         let kind = {
-            let k = a_str(args, "kind").to_lowercase();
+            let k = a_str(args, "kind").trim().to_lowercase();
             if k.is_empty() { "http".into() } else { k }
         };
         let definition = match args.get("definition") {
@@ -3182,8 +3089,19 @@ impl AgentToolExecutor {
             Some(v) => v.to_string(),
             None => "{}".into(),
         };
-        if serde_json::from_str::<Value>(&definition).is_err() {
-            return Err("definition 必须是合法 JSON".into());
+        let def_val: Value = serde_json::from_str(&definition)
+            .map_err(|_| "definition 必须是合法 JSON".to_string())?;
+        crate::agent_tools::validate_custom_tool_input(name.trim(), &kind, &def_val)?;
+        let dup = self
+            .state
+            .db
+            .query_i64(
+                "SELECT COUNT(*) FROM biz_custom_tool WHERE name = ?",
+                &[json!(name.trim())],
+            )
+            .unwrap_or(0);
+        if dup > 0 {
+            return Err(format!("自定义工具名「{}」已存在", name.trim()));
         }
         let enabled = if args.get("enabled").is_some() {
             if a_bool(args, "enabled") { 1 } else { 0 }
@@ -3236,16 +3154,33 @@ impl AgentToolExecutor {
         if exists == 0 {
             return Err(format!("自定义工具 #{id} 不存在"));
         }
+        let cur = self
+            .state
+            .db
+            .query_one(
+                "SELECT name, kind, definition FROM biz_custom_tool WHERE tool_id = ?",
+                &[json!(id)],
+            )
+            .map_err(|e| e.to_string())?
+            .unwrap_or_else(|| json!({}));
         let mut cols: Vec<(&str, Value)> = vec![("update_time", json!(now_string()))];
+        let mut merged_name = cur["name"].as_str().unwrap_or("").to_string();
+        let mut merged_kind = cur["kind"].as_str().unwrap_or("http").to_string();
+        let mut merged_def: Value = match &cur["definition"] {
+            Value::String(s) => serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({})),
+            other => other.clone(),
+        };
         let name = a_str(args, "name");
-        if !name.is_empty() {
-            cols.push(("name", json!(name)));
+        if !name.trim().is_empty() {
+            merged_name = name.trim().to_string();
+            cols.push(("name", json!(name.trim())));
         }
         if args.get("description").is_some() {
             cols.push(("description", json!(a_str(args, "description"))));
         }
-        let kind = a_str(args, "kind").to_lowercase();
+        let kind = a_str(args, "kind").trim().to_lowercase();
         if !kind.is_empty() {
+            merged_kind = kind.clone();
             cols.push(("kind", json!(kind)));
         }
         if let Some(v) = args.get("definition") {
@@ -3253,10 +3188,23 @@ impl AgentToolExecutor {
                 Value::String(s) => s.clone(),
                 other => other.to_string(),
             };
-            if serde_json::from_str::<Value>(&s).is_err() {
-                return Err("definition 必须是合法 JSON".into());
-            }
+            merged_def = serde_json::from_str::<Value>(&s)
+                .map_err(|_| "definition 必须是合法 JSON".to_string())?;
             cols.push(("definition", json!(s)));
+        }
+        crate::agent_tools::validate_custom_tool_input(&merged_name, &merged_kind, &merged_def)?;
+        if merged_name != cur["name"].as_str().unwrap_or("") {
+            let dup = self
+                .state
+                .db
+                .query_i64(
+                    "SELECT COUNT(*) FROM biz_custom_tool WHERE name = ? AND tool_id <> ?",
+                    &[json!(merged_name), json!(id)],
+                )
+                .unwrap_or(0);
+            if dup > 0 {
+                return Err(format!("自定义工具名「{merged_name}」已存在"));
+            }
         }
         if args.get("enabled").is_some() {
             cols.push((

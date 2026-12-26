@@ -31,6 +31,7 @@ rustls.workspace = true
 x509-parser.workspace = true
 tokio-rustls.workspace = true
 ruoyi-babeltele = { path = "../ruoyi-babeltele" }
+ruoyi-contract = { path = "../ruoyi-contract" }
 ruoyi-core = { path = "../ruoyi-core" }
 ruoyi-domain = { path = "../ruoyi-domain" }
 ruoyi-harness = { path = "../ruoyi-harness" }

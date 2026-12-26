@@ -1183,7 +1183,7 @@ async fn docx_finding_lifecycle_and_platform_modules() {
     assert_eq!(mcp_del["code"], 200);
 
     // ---------- 自定义工具 ----------
-    let (_, ct_add) = call(&app, Method::POST, "/business/custom-tool", Some(&token), Some(json!({"name": "my-tool", "kind": "script", "description": "测试", "definition": {"cmd": "echo hi"}}))).await;
+    let (_, ct_add) = call(&app, Method::POST, "/business/custom-tool", Some(&token), Some(json!({"name": "my-tool", "kind": "script", "description": "测试", "definition": {"script": "print('hi')"}}))).await;
     let ctid = ct_add["data"]["toolId"].as_i64().unwrap();
     let (_, ct_test) = call(
         &app,

@@ -58,7 +58,18 @@ pub struct RunOptions {
     pub idle_min_elapsed_secs: u64,
     /// 单次工具回执字符上限（0=不限）。超大输出会挤爆上下文，默认截断到 12000 字符。
     pub tool_output_limit: usize,
+    /// 是否注入 harness 自带的 bash 工具（默认 true；Planner/MainAgent 或禁用 bash 的 Agent 设为 false）。
+    pub bash_enabled: bool,
+    /// 单次运行墙钟超时秒数（对齐原版 runTimeout -> MaxDuration；0 = 不限）。
+    pub max_duration_secs: u64,
+    /// 每回合动态补充的工具 Schema 提供者（用于 search_tools 检索解锁延迟工具 / 技能 mcps 解锁后立即下发 Schema）。
+    pub dynamic_tools: Option<DynamicToolsProvider>,
+    /// 完整替换默认运行时系统提示（Planner/MainAgent 等非 bash 角色工具循环使用）。
+    pub system_override: Option<String>,
 }
+
+/// 动态工具 Schema 提供者：每回合在模型调用前重新求值，与基础工具按名称去重后下发。
+pub type DynamicToolsProvider = std::sync::Arc<dyn Fn() -> Vec<serde_json::Value> + Send + Sync>;
 
 impl std::fmt::Debug for RunOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -71,6 +82,9 @@ impl std::fmt::Debug for RunOptions {
             .field("max_turns", &self.max_turns)
             .field("model", &self.model)
             .field("extra_tools", &self.extra_tools.len())
+            .field("bash_enabled", &self.bash_enabled)
+            .field("max_duration_secs", &self.max_duration_secs)
+            .field("dynamic_tools", &self.dynamic_tools.is_some())
             .field("resume", &self.resume)
             .field("observer", &self.observer.is_some())
             .finish()
@@ -98,7 +112,27 @@ impl RunOptions {
             idle_stop: false,
             idle_min_elapsed_secs: 300,
             tool_output_limit: 12000,
+            bash_enabled: true,
+            max_duration_secs: 0,
+            dynamic_tools: None,
+            system_override: None,
         }
+    }
+    pub fn with_system_override(mut self, s: impl Into<String>) -> Self {
+        self.system_override = Some(s.into());
+        self
+    }
+    pub fn with_bash_enabled(mut self, on: bool) -> Self {
+        self.bash_enabled = on;
+        self
+    }
+    pub fn with_max_duration_secs(mut self, secs: u64) -> Self {
+        self.max_duration_secs = secs;
+        self
+    }
+    pub fn with_dynamic_tools(mut self, f: DynamicToolsProvider) -> Self {
+        self.dynamic_tools = Some(f);
+        self
     }
     /// 引擎注入开关（指纹触发联网搜洞指令）。
     pub fn with_engine_hints(mut self, on: bool) -> Self {
@@ -230,7 +264,10 @@ impl HarnessRuntime {
         let mut last_assistant_text = String::new();
         let started = Instant::now();
         let started_at = now_string();
-        let mut system_prompt = render_runtime_prompt(&transcript.path, "{image_part}");
+        let mut system_prompt = match &opts.system_override {
+            Some(s) => s.clone(),
+            None => render_runtime_prompt(&transcript.path, "{image_part}"),
+        };
         if !opts.extra_tools.is_empty() {
             system_prompt.push_str("\n\nPlatform tools (in addition to bash): ");
             let names: Vec<String> = opts
@@ -251,10 +288,18 @@ impl HarnessRuntime {
         if opts.engine_hints {
             system_prompt.push_str(GDR_HINT);
         }
-        let mut tools = vec![bash_tool_spec("root")];
-        tools.extend(opts.extra_tools.iter().cloned());
+        let mut base_tools: Vec<serde_json::Value> = Vec::new();
+        if opts.bash_enabled {
+            base_tools.push(bash_tool_spec("root"));
+        }
+        merge_unique_tools(&mut base_tools, opts.extra_tools.iter().cloned());
+        let mut timed_out = false;
 
         while turns < opts.max_turns {
+            if opts.max_duration_secs > 0 && started.elapsed().as_secs() >= opts.max_duration_secs {
+                timed_out = true;
+                break;
+            }
             turns += 1;
             // FreeHand：模型可能编辑了上下文文件，下一回合以模型版本为准
             let _ = transcript.reload_if_changed();
@@ -316,9 +361,25 @@ impl HarnessRuntime {
                         }],
                     );
                     let t0 = Instant::now();
-                    let receipt = executor
-                        .execute(&call_id, &cand.tool, &cand.arguments)
-                        .await;
+                    let receipt = match execute_with_budget(
+                        executor,
+                        &call_id,
+                        &cand.tool,
+                        &cand.arguments,
+                        opts,
+                        started,
+                    )
+                    .await
+                    {
+                        Ok(r) => r,
+                        Err(_) => {
+                            timed_out = true;
+                            let r = timeout_receipt(&call_id, &cand.tool);
+                            transcript.append_tool(&call_id, &cand.tool, format_receipt(&r));
+                            let _ = transcript.save();
+                            break;
+                        }
+                    };
                     if let Some(obs) = &opts.observer {
                         obs(
                             "tool_call",
@@ -392,11 +453,12 @@ impl HarnessRuntime {
                     }
                 }
             }
+            let turn_tools = current_turn_tools(&base_tools, opts);
             let req = ModelRequest {
                 model: opts.model.clone(),
                 system: system_prompt.clone(),
                 messages: req_messages,
-                tools: tools.clone(),
+                tools: turn_tools.clone(),
             };
             if folded_saved_total > 0 {
                 ledger.record_prompt_saving(
@@ -406,7 +468,20 @@ impl HarnessRuntime {
                 );
             }
             let t_model = Instant::now();
-            let resp = provider.complete(req).await?;
+            let resp = match remaining_budget(opts, started) {
+                Some(d) if d.is_zero() => {
+                    timed_out = true;
+                    break;
+                }
+                Some(d) => match tokio::time::timeout(d, provider.complete(req)).await {
+                    Ok(r) => r?,
+                    Err(_) => {
+                        timed_out = true;
+                        break;
+                    }
+                },
+                None => provider.complete(req).await?,
+            };
             if let Some(obs) = &opts.observer {
                 obs(
                     "model_turn",
@@ -514,7 +589,7 @@ impl HarnessRuntime {
             transcript.append_assistant(visible, resp.tool_calls.clone());
             let mut writes_this_turn = 0u32;
             let mut repeat_hint: Option<String> = None;
-            for tc in &resp.tool_calls {
+            for (tc_idx, tc) in resp.tool_calls.iter().enumerate() {
                 call_seq += 1;
                 let call_id = if tc.id.trim().is_empty() {
                     format!("call-{call_seq}")
@@ -522,7 +597,22 @@ impl HarnessRuntime {
                     tc.id.clone()
                 };
                 let t_tool = Instant::now();
-                let receipt = executor.execute(&call_id, &tc.name, &tc.arguments).await;
+                let receipt = match execute_with_budget(
+                    executor,
+                    &call_id,
+                    &tc.name,
+                    &tc.arguments,
+                    opts,
+                    started,
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(_) => {
+                        timed_out = true;
+                        timeout_receipt(&call_id, &tc.name)
+                    }
+                };
                 let preview = preview_from_args(&tc.arguments);
                 if let Some(obs) = &opts.observer {
                     obs(
@@ -593,6 +683,23 @@ impl HarnessRuntime {
                     fail_nudged_at = 0;
                 }
                 receipts.push(receipt);
+                if timed_out {
+                    // 保证 OpenAI 消息序列完整：本回合未执行的 tool_calls 也补齐超时回执后再跳出。
+                    for (j, rest) in resp.tool_calls.iter().enumerate().skip(tc_idx + 1) {
+                        let rest_id = if rest.id.trim().is_empty() {
+                            format!("call-timeout-{turns}-{j}")
+                        } else {
+                            rest.id.clone()
+                        };
+                        let r = timeout_receipt(&rest_id, &rest.name);
+                        transcript.append_tool(&rest_id, &rest.name, format_receipt(&r));
+                    }
+                    break;
+                }
+            }
+            if timed_out {
+                let _ = transcript.save();
+                break;
             }
             if let Some(h) = repeat_hint {
                 transcript.append_user(h);
@@ -671,16 +778,37 @@ impl HarnessRuntime {
                 final_text = last_assistant_text.clone();
             } else {
                 transcript.append_user(
-                    "【引擎·步数收尾】本意图步数预算已耗尽，禁止再调用工具。请用一段最终答复总结：已确认的事实/接口/账号、已登记的 finding 与证据、未完成的方向与原因（供规划者换角度继续）。"
-                        .to_string(),
+                    if timed_out {
+                        format!(
+                            "【引擎·运行超时】运行墙钟预算 {} 秒已耗尽，禁止再调用工具。请用一段最终答复总结已完成的动作与结论、未完成方向与原因。",
+                            opts.max_duration_secs
+                        )
+                    } else {
+                        "【引擎·步数收尾】本意图步数预算已耗尽，禁止再调用工具。请用一段最终答复总结：已确认的事实/接口/账号、已登记的 finding 与证据、未完成的方向与原因（供规划者换角度继续）。"
+                            .to_string()
+                    },
                 );
                 let req = ModelRequest {
                     model: opts.model.clone(),
                     system: system_prompt.clone(),
                     messages: transcript.messages.clone(),
-                    tools: tools.clone(),
+                    tools: vec![],
                 };
-                if let Ok(resp) = provider.complete(req).await {
+                let wrap_result = if timed_out {
+                    // 超时时给一个短总结窗口，失败或超时再退回最后一段助手正文。
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(20),
+                        provider.complete(req),
+                    )
+                    .await
+                    {
+                        Ok(r) => r,
+                        Err(_) => Err("wrapup timeout".to_string()),
+                    }
+                } else {
+                    provider.complete(req).await
+                };
+                if let Ok(resp) = wrap_result {
                     subs.record_slow_call(&format!("slow-turn-{turns}-wrapup"));
                     ledger.record_slow_call(
                         &format!("turn-{turns}-wrapup"),
@@ -707,9 +835,26 @@ impl HarnessRuntime {
                     transcript.append_assistant(visible, vec![]);
                     let _ = transcript.save();
                 }
+                if final_text.is_empty() {
+                    final_text = if last_assistant_text.trim().is_empty() {
+                        format!(
+                            "运行达到{}（{} 回合），未产生文本总结。",
+                            if timed_out {
+                                "墙钟超时"
+                            } else {
+                                "步数上限"
+                            },
+                            turns
+                        )
+                    } else {
+                        last_assistant_text.clone()
+                    };
+                }
             }
         }
-        let status = if idle_stopped {
+        let status = if timed_out {
+            "timeout"
+        } else if idle_stopped {
             "idle_stop"
         } else if finished_normally {
             "completed"
@@ -1005,6 +1150,73 @@ pub fn fold_old_tool_messages(transcript: &mut Transcript, keep_recent: usize) -
     saved
 }
 
+fn tool_spec_name(t: &serde_json::Value) -> &str {
+    t.pointer("/function/name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+}
+
+fn merge_unique_tools<I>(base: &mut Vec<serde_json::Value>, extra: I)
+where
+    I: IntoIterator<Item = serde_json::Value>,
+{
+    for t in extra {
+        let name = tool_spec_name(&t);
+        let already_present = base.iter().any(|b| tool_spec_name(b) == name);
+        if !ruoyi_contract::should_append_dynamic_tool(name.is_empty(), already_present) {
+            continue;
+        }
+        base.push(t);
+    }
+}
+
+fn current_turn_tools(
+    base_tools: &[serde_json::Value],
+    opts: &RunOptions,
+) -> Vec<serde_json::Value> {
+    let mut out = base_tools.to_vec();
+    if let Some(dyn_fn) = &opts.dynamic_tools {
+        merge_unique_tools(&mut out, dyn_fn());
+    }
+    out
+}
+
+fn remaining_budget(opts: &RunOptions, started: Instant) -> Option<std::time::Duration> {
+    if opts.max_duration_secs == 0 {
+        return None;
+    }
+    Some(std::time::Duration::from_secs(opts.max_duration_secs).saturating_sub(started.elapsed()))
+}
+
+async fn execute_with_budget(
+    executor: &dyn ToolExecutor,
+    call_id: &str,
+    tool: &str,
+    args: &serde_json::Value,
+    opts: &RunOptions,
+    started: Instant,
+) -> Result<Receipt, ()> {
+    match remaining_budget(opts, started) {
+        Some(d) if d.is_zero() => Err(()),
+        Some(d) => tokio::time::timeout(d, executor.execute(call_id, tool, args))
+            .await
+            .map_err(|_| ()),
+        None => Ok(executor.execute(call_id, tool, args).await),
+    }
+}
+
+fn timeout_receipt(call_id: &str, tool: &str) -> Receipt {
+    Receipt::new(
+        call_id,
+        tool,
+        &serde_json::json!({}),
+        124,
+        "",
+        "run_seconds 运行超时预算耗尽，已中止该工具执行",
+        0,
+    )
+}
+
 fn format_receipt(r: &Receipt) -> String {
     format!(
         "exit_code={}\nstdout:\n{}\nstderr:\n{}",
@@ -1181,7 +1393,13 @@ pub fn strip_plan_block(content: &str) -> String {
 mod tests {
     use super::*;
     use crate::executor::MockBashExecutor;
-    use crate::provider::MockProvider;
+    use crate::meter::Usage;
+    use crate::provider::{MockProvider, ModelProvider, ModelResponse, ToolCall};
+    use async_trait::async_trait;
+    use serde_json::Value;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn fingerprint_hint_ignores_skill_and_writeback_tools() {
@@ -1481,6 +1699,161 @@ mod tests {
         );
         assert!(report.ledger.saved_tokens >= report.ledger.prompt_saved_tokens);
         assert!(report.ledger.saving_ratio() > 0.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct SlowThenFastProvider {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ModelProvider for SlowThenFastProvider {
+        async fn complete(&self, _req: ModelRequest) -> Result<ModelResponse, String> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+            Ok(ModelResponse {
+                content: "超时收尾摘要".into(),
+                tool_calls: vec![],
+                usage: Usage::new(10, 5),
+                finish_reason: "stop".into(),
+            })
+        }
+        fn name(&self) -> &str {
+            "slow-then-fast"
+        }
+    }
+
+    struct OkExecutor;
+
+    #[async_trait]
+    impl ToolExecutor for OkExecutor {
+        async fn execute(&self, call_id: &str, tool: &str, args: &Value) -> Receipt {
+            Receipt::new(call_id, tool, args, 0, "ok", "", 1)
+        }
+    }
+
+    #[tokio::test]
+    async fn timeout_budget_sets_timeout_status_and_fallback_text() {
+        let dir =
+            std::env::temp_dir().join(format!("ruoyi-harness-{}", uuid::Uuid::new_v4().simple()));
+        let opts = RunOptions::new(45, "超时预算测试", &dir)
+            .with_max_turns(4)
+            .with_max_duration_secs(1);
+        let provider = SlowThenFastProvider {
+            calls: AtomicUsize::new(0),
+        };
+        let started = Instant::now();
+        let report = HarnessRuntime::run(&provider, &OkExecutor, &opts)
+            .await
+            .expect("run ok");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "timeout budget should cut slow model call, elapsed={:?}",
+            started.elapsed()
+        );
+        assert_eq!(report.status, "timeout");
+        assert!(
+            report.final_text.contains("超时收尾摘要"),
+            "final_text={}",
+            report.final_text
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct CaptureProvider {
+        seen: Mutex<Vec<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl ModelProvider for CaptureProvider {
+        async fn complete(&self, req: ModelRequest) -> Result<ModelResponse, String> {
+            let names: Vec<String> = req
+                .tools
+                .iter()
+                .filter_map(|t| {
+                    t.pointer("/function/name")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                })
+                .collect();
+            let turn = {
+                let mut g = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+                g.push(names);
+                g.len()
+            };
+            if turn == 1 {
+                Ok(ModelResponse {
+                    content: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "call-1".into(),
+                        name: "dyn_tool".into(),
+                        arguments: serde_json::json!({}),
+                    }],
+                    usage: Usage::new(10, 5),
+                    finish_reason: "tool_calls".into(),
+                })
+            } else {
+                Ok(ModelResponse {
+                    content: "完成".into(),
+                    tool_calls: vec![],
+                    usage: Usage::new(10, 5),
+                    finish_reason: "stop".into(),
+                })
+            }
+        }
+        fn name(&self) -> &str {
+            "capture"
+        }
+    }
+
+    #[tokio::test]
+    async fn bash_disabled_and_dynamic_tools_merge_per_turn() {
+        let dir =
+            std::env::temp_dir().join(format!("ruoyi-harness-{}", uuid::Uuid::new_v4().simple()));
+        let base_spec = serde_json::json!({
+            "type": "function",
+            "function": {"name": "base_tool", "description": "base", "parameters": {"type": "object", "properties": {}}}
+        });
+        let dyn_spec = serde_json::json!({
+            "type": "function",
+            "function": {"name": "dyn_tool", "description": "dynamic", "parameters": {"type": "object", "properties": {}}}
+        });
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        let opts = RunOptions::new(46, "动态工具测试", &dir)
+            .with_max_turns(4)
+            .with_bash_enabled(false)
+            .with_extra_tools(vec![base_spec], "")
+            .with_dynamic_tools(Arc::new(move || {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                vec![dyn_spec.clone()]
+            }));
+        let provider = CaptureProvider {
+            seen: Mutex::new(Vec::new()),
+        };
+        let report = HarnessRuntime::run(&provider, &OkExecutor, &opts)
+            .await
+            .expect("run ok");
+        assert_eq!(report.status, "completed");
+        let seen = provider.seen.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            seen.len() >= 2,
+            "expected at least two model turns: {seen:?}"
+        );
+        for turn in seen.iter() {
+            assert!(turn.contains(&"base_tool".to_string()), "turn={turn:?}");
+            assert!(turn.contains(&"dyn_tool".to_string()), "turn={turn:?}");
+            assert!(
+                !turn.contains(&"bash".to_string()),
+                "bash must be omitted when bash_enabled=false: {turn:?}"
+            );
+        }
+        assert!(
+            calls.load(Ordering::SeqCst) >= seen.len(),
+            "dynamic provider should be evaluated every turn"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

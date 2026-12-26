@@ -161,6 +161,24 @@ async fn agent_visibility_honeyguard_opsec_and_llmguard() {
         "tools": ["http_request", "record_fact"], "skills": ["src-acceptance"], "mcp": ["mock-http"]
     }))).await;
     assert_eq!(vis["code"], 200, "{vis}");
+    // 部分配置保存（如「保存收尾提示词」只发 wrapup）不得清空 enabledTools 或重置白名单。
+    let (_, partial_cfg) = call(
+        &app,
+        Method::PUT,
+        "/business/agents/worker/config",
+        Some(&token),
+        Some(json!({
+            "wrapup": "仅更新收尾提示"
+        })),
+    )
+    .await;
+    assert_eq!(partial_cfg["code"], 200, "{partial_cfg}");
+    assert_eq!(
+        partial_cfg["data"]["enabledTools"],
+        json!(["http_request", "record_fact"]),
+        "partial config update must preserve enabledTools: {partial_cfg}"
+    );
+    assert_eq!(partial_cfg["data"]["wrapup"], json!("仅更新收尾提示"));
     let specs = ruoyi_server::routes::p1::agent_tool_specs(&state, "worker");
     let names: Vec<String> = specs
         .iter()
@@ -214,6 +232,78 @@ async fn agent_visibility_honeyguard_opsec_and_llmguard() {
             && expert_names.contains(&"get_poc".to_string()),
         "expert agent must see vuln intel tools: {expert_names:?}"
     );
+
+    // hostfix 必须可见 hostenv_inventory / hostenv_install / hostenv_job（对齐原版 HostEnvTools 仅绑定 hostfix 的收敛设计）；
+    // 普通专家 Agent 不默认授予安装类工具 hostenv_install，避免绕过宿主环境审批/安装入口。
+    assert!(
+        !expert_names.contains(&"hostenv_install".to_string()),
+        "experts must not get hostenv_install by default: {expert_names:?}"
+    );
+    let tool_names_for = |key: &str| -> Vec<String> {
+        ruoyi_server::routes::p1::agent_tool_specs(&state, key)
+            .iter()
+            .filter_map(|t| {
+                t.pointer("/function/name")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+            })
+            .collect()
+    };
+    for t in ["hostenv_inventory", "hostenv_install", "hostenv_job"] {
+        assert!(
+            tool_names_for("hostfix").contains(&t.to_string()),
+            "seeded hostfix must see {t}: {:?}",
+            tool_names_for("hostfix")
+        );
+    }
+    // 模拟历史老库：hostfix 行 enabled_tools 只有 bash/run_tool/search_tools，seed_all 幂等修复后必须补齐。
+    state
+        .db
+        .execute(
+            "UPDATE biz_agent SET enabled_tools = '[\"bash\",\"run_tool\",\"search_tools\"]', tools = '[\"bash\",\"run_tool\",\"search_tools\"]' WHERE agent_key = 'hostfix'",
+            &[],
+        )
+        .unwrap();
+    seed_all(&state.db).unwrap();
+    let repaired_hostfix = tool_names_for("hostfix");
+    for t in ["hostenv_inventory", "hostenv_install", "hostenv_job"] {
+        assert!(
+            repaired_hostfix.contains(&t.to_string()),
+            "idempotent seed repair must backfill {t} for legacy hostfix row: {repaired_hostfix:?}"
+        );
+    }
+
+    // 宿主环境可用工具摘要注入执行型 Agent 提示；纯文本模式（planner/mainagent）不注入 load_skill/mcp_call 指令但保留环境参考。
+    let inv = ruoyi_server::hostenv::inventory(&state, false).await;
+    assert_eq!(
+        inv["total"].as_u64(),
+        Some(108),
+        "catalog must stay 108 tools"
+    );
+    let vis_hostfix = call(
+        &app,
+        Method::GET,
+        "/business/agents/hostfix/visibility",
+        Some(&token),
+        None,
+    )
+    .await
+    .1;
+    assert_eq!(
+        vis_hostfix["data"]["hostTools"]["total"].as_u64(),
+        Some(108),
+        "visibility API should expose hostTools summary: {vis_hostfix}"
+    );
+    assert_eq!(
+        vis_hostfix["data"]["emptyEnabledToolsMeansAll"].as_bool(),
+        Some(true)
+    );
+    assert!(
+        vis_hostfix["data"]["alwaysTools"]
+            .as_array()
+            .map(|a| a.iter().any(|v| v.as_str() == Some("bash")))
+            .unwrap_or(false)
+    );
     let note = ruoyi_server::routes::p1::agent_tool_note(&state, "worker");
     assert!(
         note.contains("src-acceptance") && note.contains("Enabled skills"),
@@ -222,6 +312,20 @@ async fn agent_visibility_honeyguard_opsec_and_llmguard() {
     assert!(
         note.contains("mock-http") && note.contains("MCP servers enabled"),
         "note={note}"
+    );
+    assert!(
+        note.contains("[本机宿主环境工具"),
+        "worker note must include host available tools summary: {note}"
+    );
+    let text_only_note =
+        ruoyi_server::routes::p1::agent_tool_note_for_mode(&state, "planner", false);
+    assert!(
+        !text_only_note.contains("[Skill index") && !text_only_note.contains("MCP servers enabled"),
+        "text-only note must not instruct load_skill/mcp_call calls: {text_only_note}"
+    );
+    assert!(
+        text_only_note.contains("[本机宿主环境工具"),
+        "planner reference note should still include host tools for planning: {text_only_note}"
     );
 
     // 技能使用统计
@@ -243,6 +347,15 @@ async fn agent_visibility_honeyguard_opsec_and_llmguard() {
     );
 
     // 2) 蜜罐防线：block 模式拦截 curl|bash；audit 模式放行并记录活动
+    // 前文局部配置更新测试把 worker 白名单收窄为 http_request/record_fact；此处验证专家工具真实可调用，
+    // 恢复 worker 为空列表（= 全部启用工具），使运行期白名单门禁（Contract-1）放行后续工具。
+    state
+        .db
+        .execute(
+            "UPDATE biz_agent SET enabled_tools = '[]', tools = '[]' WHERE agent_key = 'worker'",
+            &[],
+        )
+        .unwrap();
     let workdir = dir.join("data").join("tasks").join(tid.to_string());
     std::fs::create_dir_all(&workdir).unwrap();
     let exec = ruoyi_server::agent_tools::AgentToolExecutor::new(
@@ -282,6 +395,54 @@ async fn agent_visibility_honeyguard_opsec_and_llmguard() {
         )
         .unwrap();
     assert!(hg_acts >= 1, "honeyguard activity recorded");
+
+    // 专家工具真实可调用：graph_overview 返回本机可用工具摘要，hostenv_inventory 返回 108 项体检，漏洞情报查询可执行。
+    let rc_graph = ruoyi_harness::ToolExecutor::execute(
+        &exec,
+        "c-host-graph",
+        "graph_overview",
+        &json!({"view": "index"}),
+    )
+    .await;
+    assert_eq!(
+        rc_graph.return_code, 0,
+        "graph_overview failed: {}",
+        rc_graph.stderr
+    );
+    assert!(
+        rc_graph.stdout.contains("[本机宿主环境工具"),
+        "graph_overview tool output must include host summary: {}",
+        rc_graph.stdout
+    );
+    let rc_hinv = ruoyi_harness::ToolExecutor::execute(
+        &exec,
+        "c-host-inv",
+        "hostenv_inventory",
+        &json!({"refresh": false}),
+    )
+    .await;
+    assert_eq!(
+        rc_hinv.return_code, 0,
+        "hostenv_inventory failed: {}",
+        rc_hinv.stderr
+    );
+    assert!(
+        rc_hinv.stdout.contains("\"total\":108"),
+        "hostenv_inventory output: {}",
+        rc_hinv.stdout
+    );
+    let rc_vuln = ruoyi_harness::ToolExecutor::execute(
+        &exec,
+        "c-vuln",
+        "search_vulns",
+        &json!({"keyword": "nginx"}),
+    )
+    .await;
+    assert_eq!(
+        rc_vuln.return_code, 0,
+        "search_vulns failed: {}",
+        rc_vuln.stderr
+    );
 
     state
         .settings

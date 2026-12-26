@@ -496,7 +496,33 @@ pub async fn mcp_edit(
             ],
         )
         .map_err(db_err)?;
-    json_ok(RuoYi::ok_msg("修改成功"))
+    let server_id = body_i64(&body, "serverId");
+    // 配置变更后淘汰旧长连接会话，并按需重新发现 tools/list，保证 Agent 侧 Schema 与进程配置一致。
+    state.mcp_pool.invalidate(server_id).await;
+    let enabled = body
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let mut refresh_info = Value::Null;
+    if enabled {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(25),
+            crate::mcp::refresh(&state, server_id),
+        )
+        .await
+        {
+            Ok(Ok(v)) => refresh_info = v,
+            Ok(Err(e)) => refresh_info = json!({ "ok": false, "error": e.msg }),
+            Err(_) => {
+                refresh_info =
+                    json!({ "ok": false, "error": "工具发现超时（25s），可稍后手动刷新" })
+            }
+        }
+    }
+    json_ok(RuoYi::ok_msg_data(
+        "修改成功",
+        json!({ "serverId": server_id, "refresh": refresh_info }),
+    ))
 }
 
 pub async fn mcp_delete(
@@ -505,10 +531,14 @@ pub async fn mcp_delete(
     Path(ids): Path<String>,
 ) -> ApiResp {
     require(&user, "business:agent:edit")?;
+    let id_list = parse_ids(&ids);
     state
         .db
-        .delete_ids("biz_mcp_server", "server_id", &parse_ids(&ids))
+        .delete_ids("biz_mcp_server", "server_id", &id_list)
         .map_err(db_err)?;
+    for id in id_list {
+        state.mcp_pool.invalidate(id).await;
+    }
     json_ok(RuoYi::ok_msg("删除成功"))
 }
 
@@ -529,6 +559,7 @@ pub async fn mcp_test(
     else {
         return Err(ApiError::not_found("MCP 服务不存在"));
     };
+    state.mcp_pool.invalidate(server_id).await;
     let transport = row["transport"].as_str().unwrap_or("stdio").to_string();
     let url = row["url"].as_str().unwrap_or("").to_string();
     let (status, tools, detail) = if transport == "http" && !url.is_empty() {
@@ -690,9 +721,35 @@ pub async fn custom_tool_add(
     Json(body): Json<Value>,
 ) -> ApiResp {
     require(&user, "business:agent:edit")?;
-    let name = body_str(&body, "name");
+    let name = body_str(&body, "name").trim().to_string();
     if name.is_empty() {
         return Err(ApiError::bad_request("name 不能为空"));
+    }
+    let kind = if body_str(&body, "kind").trim().is_empty() {
+        "http".to_string()
+    } else {
+        body_str(&body, "kind").trim().to_lowercase()
+    };
+    let definition_val = match body.get("definition") {
+        Some(Value::String(s)) => serde_json::from_str::<Value>(s)
+            .map_err(|_| ApiError::bad_request("definition 必须是合法 JSON"))?,
+        Some(v) if v.is_object() => v.clone(),
+        Some(_) => return Err(ApiError::bad_request("definition 必须是 JSON 对象")),
+        None => json!({}),
+    };
+    crate::agent_tools::validate_custom_tool_input(&name, &kind, &definition_val)
+        .map_err(ApiError::bad_request)?;
+    let dup = state
+        .db
+        .query_i64(
+            "SELECT COUNT(*) FROM biz_custom_tool WHERE name = ?",
+            &[json!(name)],
+        )
+        .unwrap_or(0);
+    if dup > 0 {
+        return Err(ApiError::bad_request(format!(
+            "自定义工具名「{name}」已存在，请修改已有工具或换一个名称"
+        )));
     }
     let id = state
         .db
@@ -701,18 +758,8 @@ pub async fn custom_tool_add(
             &[
                 ("name", json!(name)),
                 ("description", json!(body_str(&body, "description"))),
-                (
-                    "kind",
-                    json!(if body_str(&body, "kind").is_empty() {
-                        "http".into()
-                    } else {
-                        body_str(&body, "kind")
-                    }),
-                ),
-                (
-                    "definition",
-                    json!(body.get("definition").cloned().unwrap_or(json!({}))),
-                ),
+                ("kind", json!(kind)),
+                ("definition", json!(definition_val)),
                 (
                     "enabled",
                     json!(
@@ -735,20 +782,61 @@ pub async fn custom_tool_edit(
     Json(body): Json<Value>,
 ) -> ApiResp {
     require(&user, "business:agent:edit")?;
+    let tool_id = body_i64(&body, "toolId");
+    let Some(cur) = state
+        .db
+        .query_one(
+            "SELECT name, kind, definition FROM biz_custom_tool WHERE tool_id = ?",
+            &[json!(tool_id)],
+        )
+        .map_err(db_err)?
+    else {
+        return Err(ApiError::not_found("自定义工具不存在"));
+    };
+    let name = body_str(&body, "name").trim().to_string();
+    let kind = {
+        let k = body_str(&body, "kind").trim().to_lowercase();
+        if k.is_empty() {
+            cur["kind"].as_str().unwrap_or("http").to_string()
+        } else {
+            k
+        }
+    };
+    let definition_val = match body.get("definition") {
+        Some(Value::String(s)) => serde_json::from_str::<Value>(s)
+            .map_err(|_| ApiError::bad_request("definition 必须是合法 JSON"))?,
+        Some(v) if v.is_object() => v.clone(),
+        Some(_) => return Err(ApiError::bad_request("definition 必须是 JSON 对象")),
+        None => cur["definition"]
+            .as_str()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .unwrap_or_else(|| cur["definition"].clone()),
+    };
+    crate::agent_tools::validate_custom_tool_input(&name, &kind, &definition_val)
+        .map_err(ApiError::bad_request)?;
+    let dup = state
+        .db
+        .query_i64(
+            "SELECT COUNT(*) FROM biz_custom_tool WHERE name = ? AND tool_id <> ?",
+            &[json!(name), json!(tool_id)],
+        )
+        .unwrap_or(0);
+    if dup > 0 {
+        return Err(ApiError::bad_request(format!(
+            "自定义工具名「{name}」已存在，请换一个名称"
+        )));
+    }
     state
         .db
         .update(
             "biz_custom_tool",
             "tool_id",
-            body_i64(&body, "toolId"),
+            tool_id,
             &[
-                ("name", json!(body_str(&body, "name"))),
+                ("name", json!(name)),
                 ("description", json!(body_str(&body, "description"))),
-                ("kind", json!(body_str(&body, "kind"))),
-                (
-                    "definition",
-                    json!(body.get("definition").cloned().unwrap_or(json!({}))),
-                ),
+                ("kind", json!(kind)),
+                ("definition", json!(definition_val)),
                 (
                     "enabled",
                     json!(
@@ -787,50 +875,69 @@ pub async fn custom_tool_test(
     let Some(row) = state
         .db
         .query_one(
-            "SELECT kind, definition FROM biz_custom_tool WHERE tool_id = ?",
+            "SELECT name, description, kind, definition FROM biz_custom_tool WHERE tool_id = ?",
             &[json!(tool_id)],
         )
         .map_err(db_err)?
     else {
         return Err(ApiError::not_found("自定义工具不存在"));
     };
-    let def: Value = row["definition"]
-        .as_str()
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or_else(|| row["definition"].clone());
-    let kind = row["kind"].as_str().unwrap_or("http");
-    if kind == "http" {
-        let url = def["url"].as_str().unwrap_or("").to_string();
-        if url.is_empty() {
-            return Err(ApiError::bad_request("definition.url 不能为空"));
-        }
-        let method = def["method"].as_str().unwrap_or("GET").to_uppercase();
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(8))
-            .build()
-            .map_err(|e| ApiError::error(e.to_string()))?;
-        let req = if method == "POST" {
-            client.post(&url).json(&def["body"])
-        } else {
-            client.get(&url)
-        };
-        match req.send().await {
-            Ok(resp) => {
-                let status = resp.status().as_u16();
-                let text = resp.text().await.unwrap_or_default();
-                json_ok(RuoYi::ok_data(
-                    json!({ "ok": status < 400, "statusCode": status, "response": text.chars().take(500).collect::<String>() }),
-                ))
-            }
-            Err(e) => json_ok(RuoYi::ok_data(
-                json!({ "ok": false, "error": e.to_string() }),
-            )),
-        }
-    } else {
-        json_ok(RuoYi::ok_data(
-            json!({ "ok": true, "note": "script 类型自定义工具需在宿主环境执行", "definition": def, "input": body }),
-        ))
+    let definition: Value = match &row["definition"] {
+        Value::String(s) => serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({})),
+        other => other.clone(),
+    };
+    let kind = row["kind"].as_str().unwrap_or("http").trim().to_lowercase();
+    let kind = match kind.as_str() {
+        "command" | "shell" => "command".to_string(),
+        "script" | "python" => "script".to_string(),
+        other => other.to_string(),
+    };
+    let custom = crate::agent_tools::CustomToolDef {
+        name: row["name"].as_str().unwrap_or("").to_string(),
+        kind,
+        description: row["description"].as_str().unwrap_or("").to_string(),
+        definition,
+    };
+    // 构造执行参数：支持 {"arguments": {...}} / {"input": "..."} / 直接传参对象；taskId 可选。
+    let task_id = body.get("taskId").and_then(|v| v.as_i64()).unwrap_or(0);
+    let mut args = match body.get("arguments") {
+        Some(Value::Object(m)) => m.clone(),
+        _ => serde_json::Map::new(),
+    };
+    if let Some(input) = body.get("input") {
+        args.insert("input".into(), input.clone());
     }
+    for (k, v) in body.as_object().into_iter().flatten() {
+        if k == "taskId" || k == "arguments" || k == "input" {
+            continue;
+        }
+        if k == "approvalId" {
+            args.insert("approval_id".into(), v.clone());
+        } else if !args.contains_key(k) {
+            args.insert(k.clone(), v.clone());
+        }
+    }
+    let workdir = if task_id > 0 {
+        state
+            .config
+            .data_dir
+            .join("tasks")
+            .join(task_id.to_string())
+    } else {
+        state.config.data_dir.join("custom-tool-test")
+    };
+    let executor = crate::agent_tools::AgentToolExecutor::new(
+        state.clone(),
+        task_id,
+        workdir,
+        user.user_name.clone(),
+        0,
+        true,
+    );
+    let result = executor
+        .test_custom_tool(&custom, &Value::Object(args))
+        .await;
+    json_ok(RuoYi::ok_data(result))
 }
 
 // ==================== 通知渠道 ====================

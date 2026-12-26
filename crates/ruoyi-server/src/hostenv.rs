@@ -1,5 +1,5 @@
-//! 宿主环境体检（对齐 `hosttools`）：92 项工具/协议库统一目录 + PATH/路径/Python 模块探测，
-//! 并驱动「宿主环境」页面与 Agent 提示（可用工具带用途）。
+//! 宿主环境体检（对齐 `hosttools`）：108 项工具/协议库统一目录 + PATH/路径/Python 模块探测，
+//! 并驱动「宿主环境」页面与 Agent 提示（`cached_summary_text` 注入可用工具与用途）。
 //!
 //! 同一份 catalog 同时给出缺失时的安装提示；环境检测结果缓存 30 秒，`refresh=1` 强制刷新。
 
@@ -822,6 +822,28 @@ pub const CATALOG: &[ToolDef] = &[
         purpose: "SSH 隧道直连远端网段(路由级 pivot)",
     },
     ToolDef {
+        name: "sliver-client",
+        bin: "",
+        category: "pivot",
+        kind: "github",
+        apt: "",
+        pip: "",
+        detect: "",
+        repo: "BishopFox/sliver",
+        purpose: "Sliver C2 客户端(控制台/生成植入体/导入自定义 c2profile)",
+    },
+    ToolDef {
+        name: "sliver-server",
+        bin: "",
+        category: "pivot",
+        kind: "github",
+        apt: "",
+        pip: "",
+        detect: "",
+        repo: "BishopFox/sliver",
+        purpose: "Sliver C2 服务端(监听器/会话；配合自定义 c2profile)",
+    },
+    ToolDef {
         name: "notify",
         bin: "",
         category: "oob",
@@ -1459,7 +1481,7 @@ pub fn hostd_info(state: &AppState) -> Value {
     })
 }
 
-/// 92 项工具体检（缓存 30 秒；`refresh=true` 强制刷新）。
+/// 108 项工具体检（缓存 30 秒；`refresh=true` 强制刷新）。
 pub async fn inventory(state: &AppState, refresh: bool) -> Value {
     if !refresh {
         let cache = state.hostenv_cache.lock();
@@ -1590,13 +1612,86 @@ pub async fn inventory(state: &AppState, refresh: bool) -> Value {
     val
 }
 
+/// 预热宿主环境体检缓存（内部复用 30 秒缓存；供异步调用方在调用同步 `agent_tool_note` 前使用）。
+/// 返回体检结果 JSON（缓存命中时直接返回缓存快照）。
+pub async fn warm_cache(state: &AppState) -> Value {
+    inventory(state, false).await
+}
+
+/// 从已缓存的体检结果生成纯文本「本机可用工具」清单（对齐原版 `hosttools.SummaryText`）。
+///
+/// 只列已探测可用的工具及用途（缺失项只给数量，避免每轮在 system prompt 里刷安装提示烧 token）。
+/// 同步函数，不触发子进程探测，因此可在任意同步上下文安全调用；缓存未预热时返回空串。
+/// 文案保持对两类读者都准确：工具由执行型 Agent 经 `bash`（或 `run_tool` 白名单）调用。
+pub fn cached_summary_text(state: &AppState, max_chars: usize) -> String {
+    let cache = state.hostenv_cache.lock();
+    let Some((_, val)) = cache.as_ref() else {
+        return String::new();
+    };
+    let summary = &val["summary"];
+    let avail_lines: Vec<String> = summary["available"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .map(|s| {
+                    // summary.available 格式为 "bin: purpose"，统一渲染为 "✓ bin —— purpose"。
+                    match s.split_once(": ") {
+                        Some((bin, purpose)) if !purpose.is_empty() => {
+                            format!("✓ {bin} —— {purpose}")
+                        }
+                        _ => format!("✓ {s}"),
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let total = val["total"].as_u64().unwrap_or(108);
+    let available = val["available"]
+        .as_u64()
+        .unwrap_or(avail_lines.len() as u64);
+    let missing = total.saturating_sub(available);
+    let header = format!(
+        "\n\n[本机宿主环境工具（已探测可用 {available}/{total} 个，缺失 {missing} 个）——以下命令可由执行型 Agent 直接经 bash 调用（在 run_tool 白名单内的也可用 run_tool）；可按用途挑选对口工具，不要只凭名字猜测，也不要用 python 从零造轮子]\n"
+    );
+    let footer = "\n注意：只使用上面列出的可用工具或确认 PATH 中存在的命令，不要臆测未列出的工具已安装；不要自行安装缺失工具（需要时在 record_fact / 小结中写明缺失工具名，提醒运营者在「宿主环境」页安装，或由 hostfix 处理）。";
+    let mut out = header;
+    if avail_lines.is_empty() {
+        out.push_str(
+            "（当前未探测到目录内的可用外部工具，请勿臆测本机已安装 nmap/nuclei 等二进制）",
+        );
+    } else {
+        let budget = max_chars.saturating_sub(out.chars().count() + footer.chars().count() + 48);
+        let mut used = 0usize;
+        let mut shown = 0usize;
+        for line in &avail_lines {
+            let cost = line.chars().count() + 1;
+            if used + cost > budget {
+                break;
+            }
+            used += cost;
+            out.push_str(line);
+            out.push('\n');
+            shown += 1;
+        }
+        if shown < avail_lines.len() {
+            out.push_str(&format!(
+                "…（另有 {} 个可用工具因长度预算省略）\n",
+                avail_lines.len() - shown
+            ));
+        }
+    }
+    out.push_str(footer);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn catalog_size_and_all_categories() {
-        assert_eq!(CATALOG.len(), 106);
+        assert_eq!(CATALOG.len(), 108);
         let mut seen = std::collections::HashSet::new();
         for t in CATALOG {
             assert!(

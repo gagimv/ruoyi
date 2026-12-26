@@ -11,8 +11,140 @@ pub fn seed_all(db: &Db) -> Result<(), StoreError> {
     seed_system(db)?;
     seed_business(db)?;
     seed_ext(db)?;
+    repair_builtin_agent_tools(db)?;
     // 种子数据显式写入了主键，重置 PostgreSQL 自增序列，避免后续新增记录主键冲突
     db.reset_sequences()?;
+    Ok(())
+}
+
+/// 已存在部署的内置 Agent 工具集幂等修复（seed 循环只插新行，老库升级不会自动补齐）。
+///
+/// 只补齐缺陷修复所必需、且不改变用户其余自定义项的条目：
+/// - `hostfix`：职责是体检/安装/确认宿主工具，但历史种子与已存行只有 `bash/run_tool/search_tools`，
+///   缺 `hostenv_inventory / hostenv_install / hostenv_job`（对齐原版仅向 hostfix 绑定 HostEnvTools 的收敛设计）。
+fn repair_builtin_agent_tools(db: &Db) -> Result<(), StoreError> {
+    fn str_list(v: Option<&Value>) -> Vec<String> {
+        match v {
+            Some(Value::Array(arr)) => arr
+                .iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect(),
+            Some(Value::String(s)) => serde_json::from_str::<Vec<String>>(s).unwrap_or_else(|_| {
+                s.split(',')
+                    .map(|x| x.trim().to_string())
+                    .filter(|x| !x.is_empty())
+                    .collect()
+            }),
+            _ => Vec::new(),
+        }
+    }
+    const HOSTFIX_REQUIRED: [&str; 3] = ["hostenv_inventory", "hostenv_install", "hostenv_job"];
+    if let Some(row) = db.query_one(
+        "SELECT tools, enabled_tools FROM biz_agent WHERE agent_key = 'hostfix'",
+        &[],
+    )? {
+        let mut tools = str_list(row.get("tools"));
+        let mut enabled = str_list(row.get("enabled_tools"));
+        let mut changed = false;
+        for req in HOSTFIX_REQUIRED {
+            if !tools.iter().any(|t| t == req) {
+                tools.push(req.to_string());
+                changed = true;
+            }
+            if !enabled.iter().any(|t| t == req) {
+                enabled.push(req.to_string());
+                changed = true;
+            }
+        }
+        if changed {
+            db.execute(
+                "UPDATE biz_agent SET tools = ?, enabled_tools = ?, update_time = ? WHERE agent_key = 'hostfix'",
+                &[
+                    json!(tools),
+                    json!(enabled),
+                    json!(now_string()),
+                ],
+            )?;
+        }
+    }
+
+    // 修复历史种子中的幽灵/拼写错误工具名（这些名字不存在于 domain_tool_specs，导致白名单静默失效或 UI 勾选了无效项）：
+    // - 别名纠正：add_scope → add_task_scope，record_goal → set_goals，record_finding → report_finding
+    // - 幽灵名称剔除：generate_report / render_finding_detail / send_report（Agent 无对应工具，报告由报告接口/流程生成）
+    const RENAMES: [(&str, &str); 3] = [
+        ("add_scope", "add_task_scope"),
+        ("record_goal", "set_goals"),
+        ("record_finding", "report_finding"),
+    ];
+    const GHOSTS: [&str; 3] = ["generate_report", "render_finding_detail", "send_report"];
+    const REPORTER_DEFAULT_TOOLS: [&str; 11] = [
+        "get_findings",
+        "get_finding_traffic",
+        "get_finding_retest_context",
+        "list_assets",
+        "graph_overview",
+        "traffic_search",
+        "kb_search",
+        "kb_get",
+        "load_skill",
+        "search_vulns",
+        "get_vuln",
+    ];
+    fn clean_list(list: Vec<String>) -> (Vec<String>, bool) {
+        let mut changed = false;
+        let mut out: Vec<String> = Vec::new();
+        for item in list {
+            let trimmed = item.trim().to_string();
+            if trimmed.is_empty() {
+                changed = true;
+                continue;
+            }
+            let mapped = RENAMES
+                .iter()
+                .find(|(old, _)| *old == trimmed)
+                .map(|(_, new)| (*new).to_string());
+            let final_name = match mapped {
+                Some(n) => {
+                    changed = true;
+                    n
+                }
+                None => trimmed,
+            };
+            if GHOSTS.iter().any(|g| *g == final_name) {
+                changed = true;
+                continue;
+            }
+            if !out.iter().any(|x| x == &final_name) {
+                out.push(final_name);
+            } else {
+                changed = true;
+            }
+        }
+        (out, changed)
+    }
+    if let Ok(rows) = db.query_json("SELECT agent_key, tools, enabled_tools FROM biz_agent", &[]) {
+        for row in rows {
+            let Some(key) = row["agent_key"].as_str() else {
+                continue;
+            };
+            let (tools, c1) = clean_list(str_list(row.get("tools")));
+            let (mut enabled, c2) = clean_list(str_list(row.get("enabled_tools")));
+            let mut changed = c1 || c2;
+            if key == "reporter" && enabled.is_empty() {
+                enabled = REPORTER_DEFAULT_TOOLS
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect();
+                changed = true;
+            }
+            if changed {
+                db.execute(
+                    "UPDATE biz_agent SET tools = ?, enabled_tools = ?, update_time = ? WHERE agent_key = ?",
+                    &[json!(tools), json!(enabled), json!(now_string()), json!(key)],
+                )?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -2467,12 +2599,43 @@ fn seed_business(db: &Db) -> Result<(), StoreError> {
             "规划者 Planner",
             "planner",
             &[
-                "add_intent",
-                "add_scope",
-                "record_goal",
-                "send_agent_message",
+                "kb_search",
+                "kb_get",
+                "kb_mark_used",
+                "load_skill",
+                "search_vulns",
+                "get_vuln",
+                "search_recent_critical",
+                "get_poc",
+                "graph_overview",
+                "list_assets",
+                "get_findings",
+                "traffic_search",
+                "goal_status",
+                "search_tools",
+                "list_tasks",
+                "get_task_graph",
+                "get_task_node_detail",
             ],
-            &[],
+            &[
+                "kb_search",
+                "kb_get",
+                "kb_mark_used",
+                "load_skill",
+                "search_vulns",
+                "get_vuln",
+                "search_recent_critical",
+                "get_poc",
+                "graph_overview",
+                "list_assets",
+                "get_findings",
+                "traffic_search",
+                "goal_status",
+                "search_tools",
+                "list_tasks",
+                "get_task_graph",
+                "get_task_node_detail",
+            ],
             &[],
             "你是 ruoyi 若依的规划者（Planner）。你负责读取任务目标与探索图，拆解目标为可执行的探索意图并派发给 Worker。所有与其他 Agent 的对话必须使用 BabelTele 协议（content_encoding=babeltele/1.0）；你只负责决策方向，不直接执行攻击动作。",
             "双图探索的意图生成者：判断目标是否达成，产出 0..N 条探索意图并登记范围申请。",
@@ -2485,7 +2648,7 @@ fn seed_business(db: &Db) -> Result<(), StoreError> {
                 "bash",
                 "http_request",
                 "record_fact",
-                "record_finding",
+                "report_finding",
                 "save_evidence",
                 "send_agent_message",
             ],
@@ -2498,8 +2661,32 @@ fn seed_business(db: &Db) -> Result<(), StoreError> {
             "reporter",
             "报告撰写者 Reporter",
             "reporter",
-            &["generate_report", "render_finding_detail", "send_report"],
-            &[],
+            &[
+                "get_findings",
+                "get_finding_traffic",
+                "get_finding_retest_context",
+                "list_assets",
+                "graph_overview",
+                "traffic_search",
+                "kb_search",
+                "kb_get",
+                "load_skill",
+                "search_vulns",
+                "get_vuln",
+            ],
+            &[
+                "get_findings",
+                "get_finding_traffic",
+                "get_finding_retest_context",
+                "list_assets",
+                "graph_overview",
+                "traffic_search",
+                "kb_search",
+                "kb_get",
+                "load_skill",
+                "search_vulns",
+                "get_vuln",
+            ],
             &[],
             "你是 ruoyi 若依的报告撰写者（Reporter）。你负责根据任务、目标、确认漏洞与证据生成中文渗透测试报告与漏洞详情。报告撰写与漏洞详情使用中文自然语言（BabelTele 通道 natural_language_exempt 豁免，档位 NATURAL-ZH）；不得编造证据，结论必须与证据等级一致。",
             "中文报告与漏洞详情撰写者，走 BabelTele 中文自然语言豁免通道。",
@@ -2508,8 +2695,44 @@ fn seed_business(db: &Db) -> Result<(), StoreError> {
             "mainagent",
             "主控 Agent",
             "mainagent",
-            &["bash", "send_agent_message", "generate_report"],
-            &[],
+            &[
+                "send_agent_message",
+                "add_intent",
+                "steer_work",
+                "add_hint",
+                "add_task_hint",
+                "set_goals",
+                "update_goal",
+                "get_findings",
+                "list_assets",
+                "graph_overview",
+                "traffic_search",
+                "kb_search",
+                "kb_get",
+                "load_skill",
+                "search_vulns",
+                "get_vuln",
+                "search_tools",
+            ],
+            &[
+                "send_agent_message",
+                "add_intent",
+                "steer_work",
+                "add_hint",
+                "add_task_hint",
+                "set_goals",
+                "update_goal",
+                "get_findings",
+                "list_assets",
+                "graph_overview",
+                "traffic_search",
+                "kb_search",
+                "kb_get",
+                "load_skill",
+                "search_vulns",
+                "get_vuln",
+                "search_tools",
+            ],
             &[],
             "你是 ruoyi 主控 Agent，负责对话式任务编排：理解运营者目标，协调 Planner/Worker/Reporter，所有 Agent 间对话必须使用 BabelTele 协议，对外报告与漏洞详情使用中文。",
             "对话式任务编排与协作入口。",
@@ -2842,14 +3065,14 @@ fn seed_business(db: &Db) -> Result<(), StoreError> {
                 "add_intent",
                 "update_goal",
                 "record_fact",
-                "add_scope",
+                "add_task_scope",
                 "send_agent_message",
             ],
             &[
                 "add_intent",
                 "update_goal",
                 "record_fact",
-                "add_scope",
+                "add_task_scope",
                 "send_agent_message",
             ],
             &[],
@@ -2864,10 +3087,9 @@ fn seed_business(db: &Db) -> Result<(), StoreError> {
                 "bash",
                 "run_tool",
                 "add_intent",
-                "add_scope",
+                "add_task_scope",
                 "list_assets",
                 "get_findings",
-                "generate_report",
                 "search_tools",
                 "send_agent_message",
             ],
@@ -2875,10 +3097,9 @@ fn seed_business(db: &Db) -> Result<(), StoreError> {
                 "bash",
                 "run_tool",
                 "add_intent",
-                "add_scope",
+                "add_task_scope",
                 "list_assets",
                 "get_findings",
-                "generate_report",
                 "search_tools",
                 "send_agent_message",
             ],
@@ -2909,7 +3130,6 @@ fn seed_business(db: &Db) -> Result<(), StoreError> {
                 "report_finding",
                 "save_evidence",
                 "get_findings",
-                "generate_report",
                 "oast_new",
                 "oast_poll",
                 "browser_render",
@@ -2935,7 +3155,6 @@ fn seed_business(db: &Db) -> Result<(), StoreError> {
                 "report_finding",
                 "save_evidence",
                 "get_findings",
-                "generate_report",
                 "oast_new",
                 "oast_poll",
                 "browser_render",
@@ -2962,7 +3181,6 @@ fn seed_business(db: &Db) -> Result<(), StoreError> {
                 "report_finding",
                 "get_findings",
                 "save_evidence",
-                "generate_report",
                 "send_agent_message",
             ],
             &[
@@ -2972,7 +3190,6 @@ fn seed_business(db: &Db) -> Result<(), StoreError> {
                 "report_finding",
                 "get_findings",
                 "save_evidence",
-                "generate_report",
                 "send_agent_message",
             ],
             &["pentest-verification"],
@@ -3013,8 +3230,22 @@ fn seed_business(db: &Db) -> Result<(), StoreError> {
             "hostfix",
             "环境修复 HostFix",
             "hostfix",
-            &["bash", "run_tool", "search_tools"],
-            &["bash", "run_tool", "search_tools"],
+            &[
+                "bash",
+                "run_tool",
+                "search_tools",
+                "hostenv_inventory",
+                "hostenv_install",
+                "hostenv_job",
+            ],
+            &[
+                "bash",
+                "run_tool",
+                "search_tools",
+                "hostenv_inventory",
+                "hostenv_install",
+                "hostenv_job",
+            ],
             &[],
             "你是 ruoyi 若依的宿主环境修复助手（HostFix）：读取宿主环境体检结果，批量安装缺失工具、确认安装结果并解释失败原因；安装前先确认命令来源可信，不执行来源不明的脚本。",
             "宿主环境修复助手：读体检结果，批量安装缺失工具、确认安装结果并解释失败原因。",

@@ -164,8 +164,13 @@ export function registerAgentViews(ctx) {
         }).join("") + "</div>";
     }
     function renderVisibility() {
+      const hostInfo = detail.vis.hostTools && detail.vis.hostTools.total != null
+        ? '<br/>宿主环境工具：已探测可用 ' + esc(detail.vis.hostTools.available) + '/' + esc(detail.vis.hostTools.total) + ' 个（可用工具清单与用途会注入执行型 Agent 提示，可直接经 bash 调用；hostenv_inventory/install/job 仅授予 hostfix）。'
+        : "";
       return (
-        '<div class="hu-hint">不勾选 = 不注入该 Agent。工具/技能/MCP 的最小集合，减少干扰与 token 消耗。</div>' +
+        '<div class="hu-hint">工具白名单规则：全部不勾选（空列表）= 注入全部启用中的领域工具与自定义工具（并非“不注入”）；勾选后严格按勾选白名单过滤（不会回退全量，保存未知工具名会被拒绝）。运行时强制补齐 bash 与只读工具（' +
+          esc((detail.vis.alwaysTools || []).filter((n) => n !== "bash").join(", ")) +
+          '；可在「工具」页通过系统工具覆写全局停用并配置描述/参数默认值）；配置了可用 MCP 服务时追加 mcp_call / mcp_describe / refresh_mcp（受 MCP visibility_agents 约束）。列表中的自定义工具来自「工具」页自定义工具（启用后自动出现）；search_tools 可按需检索并延迟解锁工具 Schema。技能与 MCP 未勾选（空列表）= 全部已启用项；技能勾选后检索与 load_skill 均严格限定在绑定范围内（技能 frontmatter 的 mcps 声明可解锁对应 MCP 服务，仍受服务全局启用约束）。' + hostInfo + '</div>' +
         checkGrid("领域工具", "data-vis-tool", detail.vis.availableTools || [], f.enabledTools) +
         checkGrid("技能", "data-vis-skill", (detail.vis.availableSkills || []).map((s) => s.name || s), f.enabledSkills) +
         checkGrid("MCP 服务", "data-vis-mcp", (detail.vis.availableMcp || []).map((m) => m.name || m), f.enabledMcp) +

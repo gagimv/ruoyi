@@ -1460,4 +1460,17 @@ CREATE TABLE IF NOT EXISTS biz_gateway_setting (
   setting_value TEXT NOT NULL DEFAULT ''
 );
 
+-- 工具全局覆写（对齐原版 tools 表的 enabled / description / injectDefaults）：
+-- enabled=0 时同时从 Schema 装配与运行期契约门禁中移除；defaults_json 注入 JSON Schema default 并在执行前补齐参数。
+CREATE TABLE IF NOT EXISTS biz_tool_override (
+  tool_name TEXT PRIMARY KEY,
+  enabled BIGINT NOT NULL DEFAULT 1,
+  description_override TEXT NOT NULL DEFAULT '',
+  defaults_json TEXT NOT NULL DEFAULT '{}',
+  update_time TEXT NOT NULL DEFAULT ''
+);
+
+-- Planner / 运营者显式指定的目标专家 Agent（空串表示交由 select_agent_for_intent 按内容路由）。
+ALTER TABLE biz_intent ADD COLUMN IF NOT EXISTS agent_key TEXT NOT NULL DEFAULT '';
+
 "#;

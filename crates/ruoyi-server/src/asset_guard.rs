@@ -346,18 +346,43 @@ pub async fn system_tools_list(
     Extension(user): Extension<CurrentUser>,
 ) -> ApiResp {
     require(&user, "business:task:query")?;
+    let overrides = crate::agent_contract::load_tool_overrides(&state);
+    let custom_names: std::collections::BTreeSet<String> =
+        crate::agent_tools::custom_tool_specs(&state)
+            .iter()
+            .filter_map(|s| {
+                s.pointer("/function/name")
+                    .and_then(|v| v.as_str())
+                    .map(|x| x.to_string())
+            })
+            .collect();
     let mut specs = crate::agent_tools::domain_tool_specs();
+    specs.push(crate::agent_tools::bash_spec());
+    specs.push(crate::agent_tools::search_tools_spec());
+    specs.push(crate::agent_tools::mcp_call_spec());
+    specs.push(crate::agent_tools::mcp_describe_spec());
+    specs.push(crate::agent_tools::refresh_mcp_spec());
+    specs.extend(crate::agent_tools::custom_tool_specs(&state));
+    // 管理页需要看到被停用的工具（便于重新启用），因此 keep_disabled=true。
+    let mut specs = crate::agent_contract::apply_tool_overrides(specs, &overrides, true);
     let rows = state
         .db
         .query_json(
-            "SELECT tool, COUNT(*) AS calls FROM biz_tool_audit GROUP BY tool",
+            "SELECT tool, COUNT(*) AS calls, COALESCE(SUM(CASE WHEN status IN ('error','blocked') THEN 1 ELSE 0 END),0) AS errors FROM biz_tool_audit GROUP BY tool",
             &[],
         )
         .unwrap_or_default();
-    let mut counts: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+    let mut counts: std::collections::HashMap<String, (i64, i64)> =
+        std::collections::HashMap::new();
     for r in rows {
         if let Some(name) = r["tool"].as_str() {
-            counts.insert(name.to_string(), r["calls"].as_i64().unwrap_or(0));
+            counts.insert(
+                name.to_string(),
+                (
+                    r["calls"].as_i64().unwrap_or(0),
+                    r["errors"].as_i64().unwrap_or(0),
+                ),
+            );
         }
     }
     for s in specs.iter_mut() {
@@ -367,16 +392,153 @@ pub async fn system_tools_list(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
+            let (calls, errors) = counts.get(&name).copied().unwrap_or((0, 0));
+            obj.insert("calls".into(), json!(calls));
+            obj.insert("errors".into(), json!(errors));
+            let is_custom = custom_names.contains(&name);
+            obj.insert("system".into(), json!(!is_custom));
             obj.insert(
-                "calls".into(),
-                json!(counts.get(&name).copied().unwrap_or(0)),
+                "kind".into(),
+                json!(if is_custom { "custom" } else { "system" }),
             );
-            obj.insert("system".into(), json!(true));
-            obj.insert("enabled".into(), json!(true));
+            let ov = overrides.get(&name);
+            obj.insert(
+                "enabled".into(),
+                json!(ov.map(|o| o.enabled).unwrap_or(true)),
+            );
+            obj.insert(
+                "descriptionOverride".into(),
+                json!(ov.map(|o| o.description.clone()).unwrap_or_default()),
+            );
+            obj.insert(
+                "defaults".into(),
+                json!(
+                    ov.map(|o| Value::Object(o.defaults.clone()))
+                        .unwrap_or_else(|| json!({}))
+                ),
+            );
         }
     }
     let total = specs.len();
     json_ok(RuoYi::ok_data(json!({ "total": total, "tools": specs })))
+}
+
+/// PUT /business/system-tools/override — 保存全局工具覆写（启用开关 / 描述覆盖 / 参数默认值）。
+/// 覆写在 Schema 装配（`agent_tool_specs`）与运行期门禁（`execute_raw`）同时生效。
+pub async fn system_tool_override_put(
+    State(state): State<AppState>,
+    Extension(user): Extension<CurrentUser>,
+    Json(body): Json<Value>,
+) -> ApiResp {
+    require(&user, "business:agent:edit")?;
+    let tool = {
+        let t = body_str(&body, "tool");
+        if t.trim().is_empty() {
+            body_str(&body, "name")
+        } else {
+            t
+        }
+    };
+    let tool = tool.trim().to_string();
+    if tool.is_empty() {
+        return Err(ruoyi_core::response::ApiError::bad_request("tool 不能为空"));
+    }
+    let mut known = crate::agent_tools::builtin_tool_names().clone();
+    known.insert("search_tools".to_string());
+    for n in crate::agent_tools::all_custom_tool_names(&state) {
+        known.insert(n);
+    }
+    if !known.contains(&tool) {
+        return Err(ruoyi_core::response::ApiError::bad_request(format!(
+            "未知工具名「{tool}」，无法保存覆写"
+        )));
+    }
+    let prev = state
+        .db
+        .query_one(
+            "SELECT enabled, description_override, defaults_json FROM biz_tool_override WHERE tool_name = ?",
+            &[json!(tool)],
+        )
+        .ok()
+        .flatten();
+    let old_snapshot = match &prev {
+        Some(r) => json!({
+            "enabled": r["enabled"].as_i64().unwrap_or(1) != 0,
+            "description": r["description_override"].as_str().unwrap_or(""),
+            "defaults": r["defaults_json"].as_str().and_then(|s| serde_json::from_str::<Value>(s).ok()).unwrap_or_else(|| json!({})),
+        }),
+        None => Value::Null,
+    };
+    let enabled = body
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .or_else(|| {
+            prev.as_ref()
+                .map(|r| r["enabled"].as_i64().unwrap_or(1) != 0)
+        })
+        .unwrap_or(true);
+    let description = if body.get("description").is_some() {
+        body_str(&body, "description").trim().to_string()
+    } else {
+        prev.as_ref()
+            .and_then(|r| r["description_override"].as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    let defaults_val: Value = match body.get("defaults").or_else(|| body.get("defaultsJson")) {
+        Some(Value::String(s)) => serde_json::from_str::<Value>(s).map_err(|_| {
+            ruoyi_core::response::ApiError::bad_request("defaults 必须是合法 JSON 对象")
+        })?,
+        Some(v) if v.is_object() => v.clone(),
+        Some(Value::Null) | None => prev
+            .as_ref()
+            .and_then(|r| r["defaults_json"].as_str())
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .unwrap_or_else(|| json!({})),
+        Some(_) => {
+            return Err(ruoyi_core::response::ApiError::bad_request(
+                "defaults 必须是 JSON 对象",
+            ));
+        }
+    };
+    if !defaults_val.is_object() {
+        return Err(ruoyi_core::response::ApiError::bad_request(
+            "defaults 必须是 JSON 对象",
+        ));
+    }
+    let defaults_str = defaults_val.to_string();
+    state
+        .db
+        .execute(
+            "INSERT INTO biz_tool_override (tool_name, enabled, description_override, defaults_json, update_time) VALUES (?, ?, ?, ?, ?) ON CONFLICT (tool_name) DO UPDATE SET enabled = EXCLUDED.enabled, description_override = EXCLUDED.description_override, defaults_json = EXCLUDED.defaults_json, update_time = EXCLUDED.update_time",
+            &[
+                json!(tool),
+                json!(if enabled { 1 } else { 0 }),
+                json!(description),
+                json!(defaults_str),
+                json!(now_string()),
+            ],
+        )
+        .map_err(db_err)?;
+    let new_snapshot = json!({
+        "enabled": enabled,
+        "description": description,
+        "defaults": defaults_val,
+    });
+    let _ = state.db.insert(
+        "biz_config_audit",
+        &[
+            ("config_key", json!(format!("tool_override:{tool}"))),
+            ("old_value", json!(old_snapshot.to_string())),
+            ("new_value", json!(new_snapshot.to_string())),
+            ("actor", json!(user.user_name)),
+            ("create_time", json!(now_string())),
+        ],
+    );
+    json_ok(RuoYi::ok_msg_data(
+        "工具覆写已保存",
+        json!({ "tool": tool, "enabled": enabled, "description": description, "defaults": defaults_val }),
+    ))
 }
 
 // ==================== 任务分类管理 ====================

@@ -5,8 +5,12 @@ use crate::state::AppState;
 use crate::util::db_err;
 use ruoyi_core::response::ApiError;
 use serde_json::{Value, json};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::oneshot;
 
 pub struct McpServerRow {
     pub id: i64,
@@ -102,87 +106,296 @@ async fn write_line(stdin: &mut tokio::process::ChildStdin, v: &Value) -> Result
     stdin
         .write_all(line.as_bytes())
         .await
-        .map_err(|e| e.to_string())?;
-    stdin.flush().await.map_err(|e| e.to_string())
+        .map_err(|e| format!("stdio MCP stdin 写入失败：{e}"))?;
+    stdin
+        .flush()
+        .await
+        .map_err(|e| format!("stdio MCP flush 失败：{e}"))
 }
 
-async fn read_response(
-    reader: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
-    want_id: i64,
-) -> Result<Value, String> {
-    loop {
-        let line = tokio::time::timeout(Duration::from_secs(15), reader.next_line())
-            .await
-            .map_err(|_| "stdio MCP 响应超时".to_string())?
-            .map_err(|e| e.to_string())?;
-        let Some(line) = line else {
-            return Err("stdio MCP 进程提前退出".to_string());
-        };
-        let t = line.trim();
-        if t.is_empty() {
-            continue;
+/// 长连接 stdio MCP 会话：单进程复用、按 JSON-RPC id 多路复用并发请求、后台持续读取 stdout/stderr。
+pub struct McpStdioSession {
+    fingerprint: String,
+    child: Arc<tokio::sync::Mutex<tokio::process::Child>>,
+    stdin: Arc<tokio::sync::Mutex<tokio::process::ChildStdin>>,
+    next_id: AtomicI64,
+    pending: Arc<Mutex<HashMap<i64, oneshot::Sender<Value>>>>,
+    alive: Arc<AtomicBool>,
+    stderr_tail: Arc<Mutex<VecDeque<String>>>,
+}
+
+impl McpStdioSession {
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
+    }
+
+    pub fn stderr_summary(&self) -> String {
+        let tail = self.stderr_tail.lock().unwrap_or_else(|e| e.into_inner());
+        tail.iter().cloned().collect::<Vec<_>>().join(" | ")
+    }
+
+    async fn connect(row: &McpServerRow, fingerprint: String) -> Result<Arc<Self>, String> {
+        if row.command.trim().is_empty() {
+            return Err("stdio MCP 缺少 command".into());
         }
-        if let Ok(v) = serde_json::from_str::<Value>(t) {
-            if v.get("id").and_then(|x| x.as_i64()) == Some(want_id) {
-                return Ok(v);
+        let args = parse_args(&row.args);
+        let mut cmd = if cfg!(windows) {
+            let mut c = tokio::process::Command::new("cmd.exe");
+            c.arg("/C").arg(&row.command).args(&args);
+            c
+        } else {
+            let mut c = tokio::process::Command::new(&row.command);
+            c.args(&args);
+            c
+        };
+        cmd.stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("启动 stdio MCP 失败：{e}"))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "无法写入 MCP stdin".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "无法读取 MCP stdout".to_string())?;
+        let stderr = child.stderr.take();
+
+        let pending: Arc<Mutex<HashMap<i64, oneshot::Sender<Value>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let alive = Arc::new(AtomicBool::new(true));
+        let stderr_tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
+
+        // 后台 stdout 读取循环：持续消费子进程输出，按 id 路由给对应请求，避免管道缓冲写满卡死。
+        {
+            let pending = pending.clone();
+            let alive = alive.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stdout).lines();
+                loop {
+                    match lines.next_line().await {
+                        Ok(Some(line)) => {
+                            let t = line.trim();
+                            if t.is_empty() {
+                                continue;
+                            }
+                            if let Ok(v) = serde_json::from_str::<Value>(t) {
+                                if let Some(id) = v.get("id").and_then(|x| x.as_i64()) {
+                                    let sender = pending
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .remove(&id);
+                                    if let Some(tx) = sender {
+                                        let _ = tx.send(v);
+                                    }
+                                }
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(_) => break,
+                    }
+                }
+                alive.store(false, Ordering::SeqCst);
+                pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            });
+        }
+
+        // 后台 stderr 排空 + 保留尾部诊断信息。
+        if let Some(err_out) = stderr {
+            let tail = stderr_tail.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(err_out).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let mut guard = tail.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.len() >= 40 {
+                        guard.pop_front();
+                    }
+                    guard.push_back(line);
+                }
+            });
+        }
+
+        let session = Arc::new(Self {
+            fingerprint,
+            child: Arc::new(tokio::sync::Mutex::new(child)),
+            stdin: Arc::new(tokio::sync::Mutex::new(stdin)),
+            next_id: AtomicI64::new(10),
+            pending,
+            alive,
+            stderr_tail,
+        });
+
+        let init = session
+            .request(
+                "initialize",
+                json!({
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "ruoyi", "version": "1.0"}
+                }),
+                mcp_timeout(),
+            )
+            .await?;
+        if let Some(err) = init.get("error").filter(|e| !e.is_null()) {
+            session.kill_now().await;
+            return Err(format!("MCP initialize 错误：{err}"));
+        }
+        {
+            let mut w = session.stdin.lock().await;
+            write_line(
+                &mut w,
+                &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            )
+            .await?;
+        }
+        Ok(session)
+    }
+
+    async fn request(
+        &self,
+        method: &str,
+        params: Value,
+        timeout_dur: Duration,
+    ) -> Result<Value, String> {
+        if !self.is_alive() {
+            return Err("stdio MCP 进程已退出".into());
+        }
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = oneshot::channel::<Value>();
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, tx);
+        {
+            let mut w = self.stdin.lock().await;
+            if let Err(e) = write_line(
+                &mut w,
+                &json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}),
+            )
+            .await
+            {
+                self.pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
+                self.alive.store(false, Ordering::SeqCst);
+                return Err(format!("{e}；stderr={}", self.stderr_summary()));
+            }
+        }
+        match tokio::time::timeout(timeout_dur, rx).await {
+            Ok(Ok(v)) => Ok(v),
+            Ok(Err(_)) => {
+                self.alive.store(false, Ordering::SeqCst);
+                Err(format!(
+                    "stdio MCP 连接已断开（等待 {method} 响应时）；stderr={}",
+                    self.stderr_summary()
+                ))
+            }
+            Err(_) => {
+                self.pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
+                Err(format!(
+                    "stdio MCP {method} 请求超时（{}s）；stderr={}",
+                    timeout_dur.as_secs(),
+                    self.stderr_summary()
+                ))
             }
         }
     }
+
+    pub async fn kill_now(&self) {
+        self.alive.store(false, Ordering::SeqCst);
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        let mut child = self.child.lock().await;
+        let _ = child.start_kill();
+    }
 }
 
-async fn stdio_rpc(row: &McpServerRow, method: &str, params: Value) -> Result<Value, String> {
-    if row.command.trim().is_empty() {
-        return Err("stdio MCP 缺少 command".into());
-    }
-    let args = parse_args(&row.args);
-    let mut cmd = if cfg!(windows) {
-        let mut c = tokio::process::Command::new("cmd.exe");
-        c.arg("/C").arg(&row.command).args(&args);
-        c
-    } else {
-        let mut c = tokio::process::Command::new(&row.command);
-        c.args(&args);
-        c
-    };
-    cmd.stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("启动 stdio MCP 失败：{e}"))?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "无法写入 MCP stdin".to_string())?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "无法读取 MCP stdout".to_string())?;
-    let mut reader = BufReader::new(stdout).lines();
-    // 1) initialize
-    write_line(&mut stdin, &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ruoyi","version":"1.0"}}})).await?;
-    let init = read_response(&mut reader, 1).await?;
-    if let Some(err) = init.get("error").filter(|e| !e.is_null()) {
-        return Err(format!("MCP initialize 错误：{err}"));
-    }
-    let _ = write_line(
-        &mut stdin,
-        &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+fn config_fingerprint(row: &McpServerRow) -> String {
+    format!(
+        "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
+        row.transport, row.command, row.args, row.url, row.headers
     )
-    .await;
-    // 2) 实际请求
-    write_line(
-        &mut stdin,
-        &json!({"jsonrpc":"2.0","id":2,"method":method,"params":params}),
-    )
-    .await?;
-    let resp = read_response(&mut reader, 2).await?;
-    let _ = child.kill().await;
-    if let Some(err) = resp.get("error").filter(|e| !e.is_null()) {
-        return Err(format!("MCP 错误：{err}"));
+}
+
+/// stdio MCP 连接池：按 server_id 缓存长连接会话，配置变更或进程退出后自动重建。
+#[derive(Default)]
+pub struct McpPool {
+    sessions: tokio::sync::Mutex<HashMap<i64, Arc<McpStdioSession>>>,
+}
+
+impl McpPool {
+    pub fn new() -> Self {
+        Self::default()
     }
-    Ok(resp)
+
+    pub async fn invalidate(&self, server_id: i64) {
+        let old = self.sessions.lock().await.remove(&server_id);
+        if let Some(sess) = old {
+            sess.kill_now().await;
+        }
+    }
+
+    pub async fn invalidate_all(&self) {
+        let all: Vec<Arc<McpStdioSession>> = {
+            let mut map = self.sessions.lock().await;
+            map.drain().map(|(_, v)| v).collect()
+        };
+        for sess in all {
+            sess.kill_now().await;
+        }
+    }
+
+    pub async fn rpc(
+        &self,
+        row: &McpServerRow,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, String> {
+        let fp = config_fingerprint(row);
+        // 仅在获取/创建会话时持有池锁；实际 JSON-RPC 请求在锁外执行，允许跨服务/同服务并发复用长连接。
+        let sess = {
+            let mut map = self.sessions.lock().await;
+            match map.get(&row.id) {
+                Some(s) if s.fingerprint == fp && s.is_alive() => s.clone(),
+                _ => {
+                    if let Some(old) = map.remove(&row.id) {
+                        old.kill_now().await;
+                    }
+                    let fresh = McpStdioSession::connect(row, fp).await?;
+                    map.insert(row.id, fresh.clone());
+                    fresh
+                }
+            }
+        };
+        match sess.request(method, params, mcp_timeout()).await {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                // 传输层失败：淘汰当前会话，下次调用自动重连。
+                {
+                    let mut map = self.sessions.lock().await;
+                    if map
+                        .get(&row.id)
+                        .map(|s| Arc::ptr_eq(s, &sess))
+                        .unwrap_or(false)
+                    {
+                        map.remove(&row.id);
+                    }
+                }
+                sess.alive.store(false, Ordering::SeqCst);
+                Err(e)
+            }
+        }
+    }
 }
 
 fn mcp_timeout() -> Duration {
@@ -382,7 +595,12 @@ async fn streamable_rpc(row: &McpServerRow, method: &str, params: Value) -> Resu
     Ok(parsed)
 }
 
-async fn rpc(row: &McpServerRow, method: &str, params: Value) -> Result<Value, String> {
+async fn rpc(
+    state: &AppState,
+    row: &McpServerRow,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
     let transport = row.transport.trim().to_lowercase();
     match transport.as_str() {
         "http" | "jsonrpc" => {
@@ -395,7 +613,13 @@ async fn rpc(row: &McpServerRow, method: &str, params: Value) -> Result<Value, S
         "streamable-http" | "streamable_http" | "http-stream" => {
             streamable_rpc(row, method, params).await
         }
-        _ => stdio_rpc(row, method, params).await,
+        _ => {
+            let resp = state.mcp_pool.rpc(row, method, params).await?;
+            if let Some(err) = resp.get("error").filter(|e| !e.is_null()) {
+                return Err(format!("MCP 错误：{err}"));
+            }
+            Ok(resp)
+        }
     }
 }
 
@@ -403,7 +627,7 @@ async fn rpc(row: &McpServerRow, method: &str, params: Value) -> Result<Value, S
 pub async fn refresh(state: &AppState, server_id: i64) -> Result<Value, ApiError> {
     let row = load_server(state, server_id)?;
     let started = std::time::Instant::now();
-    let result = rpc(&row, "tools/list", json!({})).await;
+    let result = rpc(state, &row, "tools/list", json!({})).await;
     let now = ruoyi_core::time::now_ts();
     match result {
         Ok(v) => {
@@ -457,21 +681,43 @@ pub async fn call_tool(
     let row = load_server(state, server_id)?;
     let started = std::time::Instant::now();
     let res = rpc(
+        state,
         &row,
         "tools/call",
         json!({ "name": tool, "arguments": arguments }),
     )
     .await;
     match res {
-        Ok(v) => Ok(json!({
-            "ok": true,
-            "serverId": server_id,
-            "serverName": row.name,
-            "transport": row.transport,
-            "tool": tool,
-            "latencyMs": started.elapsed().as_millis() as i64,
-            "result": v.get("result").cloned().unwrap_or(v)
-        })),
+        Ok(v) => {
+            let result = v.get("result").cloned().unwrap_or(v);
+            let is_err = result
+                .get("isError")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            let content_text = mcp_content_text(&result);
+            if is_err {
+                return Ok(json!({
+                    "ok": false,
+                    "serverId": server_id,
+                    "serverName": row.name,
+                    "transport": row.transport,
+                    "tool": tool,
+                    "latencyMs": started.elapsed().as_millis() as i64,
+                    "error": if content_text.is_empty() { "MCP 工具返回 isError=true".to_string() } else { content_text },
+                    "result": result
+                }));
+            }
+            Ok(json!({
+                "ok": true,
+                "serverId": server_id,
+                "serverName": row.name,
+                "transport": row.transport,
+                "tool": tool,
+                "latencyMs": started.elapsed().as_millis() as i64,
+                "text": content_text,
+                "result": result
+            }))
+        }
         Err(e) => Ok(json!({
             "ok": false,
             "serverId": server_id,
@@ -484,7 +730,21 @@ pub async fn call_tool(
     }
 }
 
-/// 按服务名调用（供 Agent `mcp_call` 工具使用；只允许启用的服务）。
+fn mcp_content_text(result: &Value) -> String {
+    result
+        .get("content")
+        .and_then(|c| c.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.get("text").and_then(|t| t.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+/// 按服务名调用（供 Agent `mcp_call` 工具使用）：失败或 MCP `isError=true` 时返回 `Err`，
+/// 使 `execute_raw` 生成 `return_code=1` 的失败回执（而非把失败伪装成成功的工具输出）。
 pub async fn call_by_name(
     state: &AppState,
     server_name: &str,
@@ -505,5 +765,14 @@ pub async fn call_by_name(
     let v = call_tool(state, id, tool, arguments)
         .await
         .map_err(|e| e.msg)?;
+    if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+        let err = v
+            .get("error")
+            .and_then(|x| x.as_str())
+            .unwrap_or("MCP 工具调用失败");
+        return Err(format!(
+            "MCP 服务「{server_name}」工具 {tool} 调用失败：{err}"
+        ));
+    }
     Ok(v.to_string())
 }

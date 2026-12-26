@@ -6,7 +6,7 @@
 use crate::auth::{CurrentUser, require};
 use crate::context::{build_index, build_summary, graph_json, graph_overview};
 use crate::engine::{record_activity, start_engine};
-use crate::llm::{complete_with_pool, has_real_llm};
+use crate::llm::has_real_llm;
 use crate::routes::business::record_babel_message;
 use crate::routes::tools::{
     evaluate_action, load_cookies, pick_proxy, record_egress_fallback, record_proxy_failure,
@@ -25,7 +25,6 @@ use ruoyi_domain::{
     ConversationMessage, Task, render_finding_detail_cn, validate_scope_entry, version_in_range,
 };
 use ruoyi_harness::http::{HttpRequestSpec, cookie_header, merge_set_cookies, send_http_resilient};
-use ruoyi_harness::{ModelRequest, TranscriptMessage};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::time::Instant;
@@ -212,15 +211,39 @@ pub async fn task_chat(
     let assets = state.db.list_assets_by_task(task_id).unwrap_or_default();
     let intents = state.db.list_intents(task_id, None).unwrap_or_default();
     let reply = if task.mode == "llm" && has_real_llm(&state) {
-        let req = ModelRequest {
-            model: "mainagent".into(),
-            system: "你是 ruoyi 主智能体（MainAgent）。用简洁中文回答运营者的问题，结合任务图谱索引说明当前进展、未达成目标与下一步建议；必要时指出需要运营者审批的动作。".into(),
-            messages: vec![TranscriptMessage::user(format!("任务目标：{}\n{}\n运营者消息：{}\n请回复。", task.goal, index, message))],
-            tools: vec![],
-        };
-        match complete_with_pool(&state, task_id, "mainagent", req).await {
-            Ok(resp) => resp.content.trim().to_string(),
-            Err(e) => format!("（LLM 不可用，使用确定性摘要）{}", e.msg),
+        crate::hostenv::warm_cache(&state).await;
+        let allowed = crate::engine::mainagent_allowed_tools(&state, false);
+        let tools = crate::agent_tools::specs_for_tool_names(&state, &allowed);
+        let system = format!(
+            "你是 ruoyi 主智能体（MainAgent）。可调用只读查询工具与任务编排工具（add_intent/steer_work/add_hint/add_task_hint/set_goals/send_agent_message）辅助回答与纠偏；不能发包、不能执行 bash、不能直接写回资产/事实/漏洞。用简洁中文回答运营者的问题，结合任务图谱索引说明当前进展、未达成目标与下一步建议；必要时指出需要运营者审批的动作。\n{}",
+            crate::routes::p1::agent_tool_note_for_mode(&state, "mainagent", false)
+        );
+        let user_prompt = format!(
+            "任务目标：{}\n{}\n运营者消息：{}\n请回复。",
+            task.goal, index, message
+        );
+        let tag = format!(
+            "mainagent-taskchat-{}-{}",
+            task_id,
+            ruoyi_core::time::now_millis()
+        );
+        match crate::engine::run_agent_tool_loop(
+            &state,
+            task_id,
+            "mainagent",
+            system,
+            user_prompt,
+            allowed,
+            tools,
+            6,
+            120,
+            &tag,
+        )
+        .await
+        {
+            Ok(out) if !out.text.trim().is_empty() => out.text.trim().to_string(),
+            Ok(_) => "（LLM 未返回内容，使用确定性摘要）".to_string(),
+            Err(e) => format!("（LLM 不可用，使用确定性摘要）{}", e),
         }
     } else {
         String::new()
@@ -458,16 +481,36 @@ pub async fn task_side_question(
     };
     let index = build_index(&state, task_id);
     let answer = if task.mode == "llm" && has_real_llm(&state) {
-        let req = ModelRequest {
-            model: "mainagent".into(),
-            system: "你是 ruoyi 主智能体的侧问助手。只回答运营者的问题，不改变任务计划；用中文简洁回答。".into(),
-            messages: vec![TranscriptMessage::user(format!("{}\n侧问：{}", index, question))],
-            tools: vec![],
-        };
-        complete_with_pool(&state, task_id, "mainagent", req)
-            .await
-            .map(|r| r.content)
-            .unwrap_or_else(|e| format!("（LLM 不可用）{}", e.msg))
+        crate::hostenv::warm_cache(&state).await;
+        let allowed = crate::engine::mainagent_allowed_tools(&state, true);
+        let tools = crate::agent_tools::specs_for_tool_names(&state, &allowed);
+        let system = format!(
+            "你是 ruoyi 主智能体的侧问助手。只允许调用只读查询工具，只回答运营者的问题，不改变任务计划；用中文简洁回答。\n{}",
+            crate::routes::p1::agent_tool_note_for_mode(&state, "mainagent", false)
+        );
+        let user_prompt = format!("{}\n侧问：{}", index, question);
+        let tag = format!(
+            "mainagent-side-{}-{}",
+            task_id,
+            ruoyi_core::time::now_millis()
+        );
+        match crate::engine::run_agent_tool_loop(
+            &state,
+            task_id,
+            "mainagent",
+            system,
+            user_prompt,
+            allowed,
+            tools,
+            4,
+            90,
+            &tag,
+        )
+        .await
+        {
+            Ok(out) => out.text,
+            Err(e) => format!("（LLM 不可用）{}", e),
+        }
     } else {
         let findings = state.db.list_findings_by_task(task_id).unwrap_or_default();
         let assets = state.db.list_assets_by_task(task_id).unwrap_or_default();

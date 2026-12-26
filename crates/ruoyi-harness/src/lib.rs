@@ -43,4 +43,4 @@ pub use provider::{
     MockProvider, MockStep, ModelProvider, ModelRequest, ModelResponse, OpenAiCompatProvider,
     ProviderConfig, ToolCall,
 };
-pub use runtime::{HarnessRuntime, RunObserver, RunOptions, RunReport};
+pub use runtime::{DynamicToolsProvider, HarnessRuntime, RunObserver, RunOptions, RunReport};

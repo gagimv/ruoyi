@@ -1929,6 +1929,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ruoyi-contract"
+version = "1.0.0"
+
+[[package]]
 name = "ruoyi-core"
 version = "1.0.0"
 dependencies = [
@@ -1965,6 +1969,7 @@ dependencies = [
  "futures-util",
  "reqwest",
  "ruoyi-babeltele",
+ "ruoyi-contract",
  "ruoyi-core",
  "serde",
  "serde_json",
@@ -1999,6 +2004,7 @@ dependencies = [
  "regex",
  "reqwest",
  "ruoyi-babeltele",
+ "ruoyi-contract",
  "ruoyi-core",
  "ruoyi-domain",
  "ruoyi-harness",

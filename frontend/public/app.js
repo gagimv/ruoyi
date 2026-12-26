@@ -3655,6 +3655,54 @@ views.toolmgr = async (el) => {
     render();
   }
 
+  async function reloadSystem() {
+    const r = await api("/business/system-tools/list").catch(() => ({ data: { tools: [], total: 0 } }));
+    const list = (r.data && r.data.tools) || [];
+    sysTools.length = 0;
+    sysTools.push(...list);
+    render();
+  }
+
+  const openSysModal = (t) => {
+    const name = sysName(t);
+    const fn = (t && t.function) || {};
+    const curEnabled = fn.enabled !== false;
+    const curDesc = fn.descriptionOverride || "";
+    const curDefaults = fn.defaults ? JSON.stringify(fn.defaults, null, 2) : "{}";
+    openModal(
+      "配置系统工具 " + name,
+      '<div class="form-stack">' +
+        '<div class="hint">保存后立即对 Schema 装配与运行期门禁同时生效：停用会同时从 Agent 工具列表移除并拒绝执行；描述覆盖替换工具说明；参数默认值会在调用缺省时自动补齐。</div>' +
+        '<label>启用<select id="st-enabled"><option value="true"' + (curEnabled ? " selected" : "") + '>启用</option><option value="false"' + (!curEnabled ? " selected" : "") + ">停用（全局禁用）</option></select></label>" +
+        '<label>描述覆盖（留空沿用内置说明）<textarea id="st-desc" rows="3">' + esc(curDesc) + "</textarea></label>" +
+        '<label>参数默认值（JSON 对象，键为参数名）<textarea id="st-defs" rows="6" class="mono">' + esc(curDefaults) + "</textarea></label>" +
+        '<div class="ops"><button class="btn btn-primary" id="st-save">保存覆写</button></div></div>',
+      true,
+    );
+    $("#st-save").onclick = async () => {
+      try {
+        let defaults;
+        try {
+          defaults = JSON.parse($("#st-defs").value.trim() || "{}");
+        } catch {
+          return toast("参数默认值不是合法 JSON", "err");
+        }
+        if (!defaults || typeof defaults !== "object" || Array.isArray(defaults)) {
+          return toast("参数默认值必须是 JSON 对象", "err");
+        }
+        await api("/business/system-tools/override", {
+          method: "PUT",
+          body: { tool: name, enabled: $("#st-enabled").value === "true", description: $("#st-desc").value.trim(), defaults },
+        });
+        toast("工具覆写已保存");
+        closeModal();
+        await reloadSystem();
+      } catch (e) {
+        toast(e.message, "err");
+      }
+    };
+  };
+
   const openCustomModal = (t) => {
     const isEdit = !!t;
     const cur = t || {};
@@ -3664,7 +3712,7 @@ views.toolmgr = async (el) => {
       '<div class="form-stack">' +
         '<div class="form-row"><label>名称<input id="ct-name" value="' + esc(cur.name || "") + '"/></label><label>类型<select id="ct-kind"><option value="http"' + ((cur.kind || "http") === "http" ? " selected" : "") + '>http（请求型）</option><option value="script"' + (cur.kind === "script" ? " selected" : "") + '>script（脚本型）</option><option value="command"' + (cur.kind === "command" ? " selected" : "") + '>command（命令型）</option></select></label><label>启用<select id="ct-enabled"><option value="true"' + (cur.enabled === false ? "" : " selected") + '>启用</option><option value="false"' + (cur.enabled === false ? " selected" : "") + ">停用</option></select></label></div>" +
         '<label>描述<input id="ct-desc" value="' + esc(cur.description || "") + '"/></label>' +
-        '<label>定义（JSON）：http 类型支持 url/method/headers/body；script/command 类型填写 command/script 等<textarea id="ct-def" rows="8" class="mono">' + esc(defText) + "</textarea></label>" +
+        '<label>定义（JSON）：http 支持 url/method/headers/body；command 填写 command；script 填写 script（可选 interpreter: python/python3/bash）；字符串值支持 {{input}} / {{参数名}} 模板<textarea id="ct-def" rows="8" class="mono">' + esc(defText) + "</textarea></label>" +
         '<div class="ops"><button class="btn btn-primary" id="ct-save">保存</button></div></div>',
       true,
     );
@@ -3706,15 +3754,20 @@ views.toolmgr = async (el) => {
       '<button class="tab' + (ui.tab === "custom" ? " active" : "") + '" data-tm-tab="custom">自定义工具<span class="tab-count">' + custF.length + (q ? "/" + customTools.length : "") + "</span></button>" +
       "</div>" +
       (ui.tab === "system"
-        ? '<p class="hint" style="margin-bottom:8px">共 ' + sysTools.length + " 个系统工具；调用次数来自真实调用审计（biz_tool_audit）。工具描述 / 参数默认值与 Agent 可见性在「智能体」页配置。</p>" +
+        ? '<p class="hint" style="margin-bottom:8px">共 ' + sysTools.length + " 个系统工具（含 bash / search_tools / MCP 工具 / 已启用自定义工具）；调用/错误数来自真实调用审计（biz_tool_audit）。本页可配置全局启用开关、描述覆盖与参数默认值（Schema 与运行期同时生效）；Agent 级工具白名单与技能/MCP 绑定在「智能体」页配置。</p>" +
           dataTable(
-            ["工具", "说明", "必填参数", "调用次数"],
+            ["工具", "类型", "说明", "状态", "必填参数", "调用/错误", "操作"],
             sysF,
-            (t) =>
-              '<tr data-tool="' + esc(sysName(t)) + '"><td class="mono"><b>' + esc(sysName(t)) + "</b></td><td>" + esc(sysDesc(t).slice(0, 220)) + '</td><td class="mono">' + esc(sysReq(t).join(", ")) + '</td><td class="mono">' + sysCalls(t) + "</td></tr>",
+            (t) => {
+              const fn = (t && t.function) || {};
+              const enabled = fn.enabled !== false;
+              const isCustom = fn.kind === "custom";
+              const desc = fn.descriptionOverride ? fn.descriptionOverride : sysDesc(t);
+              return '<tr data-tool="' + esc(sysName(t)) + '"><td class="mono"><b>' + esc(sysName(t)) + '</b></td><td>' + (isCustom ? badge("自定义", "tier") : badge("系统", "st-completed")) + "</td><td>" + esc(desc.slice(0, 220)) + "</td><td>" + (enabled ? badge("启用", "st-completed") : badge("停用", "tier")) + '</td><td class="mono">' + esc(sysReq(t).join(", ")) + '</td><td class="mono">' + sysCalls(t) + " / " + (fn.errors || 0) + '</td><td class="ops"><button class="btn btn-sm" data-syscfg="' + esc(sysName(t)) + '">配置</button></td></tr>';
+            },
             q ? "没有匹配的系统工具" : "暂无系统工具",
           )
-        : '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px"><span class="hint">支持 http / script / command 三类；http 类型可直接点「测试」发起真实请求</span><button class="btn btn-sm btn-primary" id="ct-add">＋ 新建自定义工具</button></div>' +
+        : '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px"><span class="hint">支持 http / script / command 三类，均由平台真实执行：http 走范围校验/拦截/审批/代理/流量落库；command/script 走拦截/蜜罐防线/OPSEC/沙箱或宿主机真实子进程并保留真实退出码。definition 支持 {{input}} / {{参数名}} 模板，script 内可读 RUOYI_INPUT。启用后自动出现在「智能体」页工具勾选列表；「测试」可传 input 或 arguments JSON。</span><button class="btn btn-sm btn-primary" id="ct-add">＋ 新建自定义工具</button></div>' +
           dataTable(
             ["ID", "名称", "类型", "启用", "说明", "更新时间", "操作"],
             custF,
@@ -3747,17 +3800,35 @@ views.toolmgr = async (el) => {
     const addBtn = $("#ct-add");
     if (addBtn) addBtn.onclick = () => openCustomModal(null);
     el.onclick = async (ev) => {
-      const btn = ev.target.closest("button[data-ctedit],button[data-cttest],button[data-ctdel]");
+      const btn = ev.target.closest("button[data-syscfg],button[data-ctedit],button[data-cttest],button[data-ctdel]");
       if (!btn) return;
       const ds = btn.dataset;
       try {
-        if (ds.ctedit) {
+        if (ds.syscfg) {
+          const t = sysTools.find((x) => sysName(x) === ds.syscfg);
+          if (t) openSysModal(t);
+        } else if (ds.ctedit) {
           const t = customTools.find((x) => String(x.toolId) === ds.ctedit);
           if (t) openCustomModal(t);
         } else if (ds.cttest) {
+          const raw = prompt("测试输入（可选）：直接输入文本作为 input，或输入 JSON 对象作为 arguments；留空直接测试", "");
+          if (raw === null) return;
+          const trimmed = raw.trim();
+          let body = {};
+          if (trimmed) {
+            if (trimmed.startsWith("{")) {
+              try {
+                body = { arguments: JSON.parse(trimmed) };
+              } catch {
+                return toast("arguments JSON 解析失败", "err");
+              }
+            } else {
+              body = { input: trimmed };
+            }
+          }
           const out = $("#ct-out");
           if (out) out.innerHTML = '<div class="loading">测试中…</div>';
-          const r = await api("/business/custom-tool/" + ds.cttest + "/test", { method: "POST", body: {} });
+          const r = await api("/business/custom-tool/" + ds.cttest + "/test", { method: "POST", body });
           if (out) out.innerHTML = '<pre class="code">' + esc(JSON.stringify(r.data, null, 2)) + "</pre>";
         } else if (ds.ctdel) {
           if (!confirm("确认删除该自定义工具？")) return;
@@ -4022,7 +4093,6 @@ registerAdminViews({ views, api, esc, dataTable, badge, toast, openModal, closeM
   if (!views.knowledge) views.knowledge = aliasView("intel", "#kb-section");
   views.clash = aliasView("proxy", "#clash-section");
   views.ssh = aliasView("proxy", "#ssh-section");
-  views.c2 = aliasView("redteam", "#c2-section");
   views.payload = aliasView("redteam", "#payload-section");
   views["asset-intercept"] = aliasView("intercept", "#asset-intercept-section");
 

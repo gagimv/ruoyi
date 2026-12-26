@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/ruoyi-core",
+    "crates/ruoyi-contract",
     "crates/ruoyi-babeltele",
     "crates/ruoyi-harness",
     "crates/ruoyi-domain",

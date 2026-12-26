@@ -467,6 +467,13 @@ pub fn domain_tool_specs() -> Vec<Value> {
     specs
 }
 
+#[path = "agent_tools_custom.rs"]
+mod agent_custom;
+pub use agent_custom::{
+    CustomToolDef, all_custom_tool_names, builtin_tool_names, custom_tool_specs,
+    validate_custom_tool_input,
+};
+
 #[path = "agent_tools_ext.rs"]
 mod agent_tools_ext;
 #[path = "agent_tools_ext2.rs"]
@@ -476,23 +483,107 @@ mod agent_tools_osint;
 #[path = "agent_tools_web.rs"]
 mod agent_tools_web;
 
+/// 延迟工具检索工具（`search_tools`）Schema：由可见性裁剪与受限角色共用，避免重复定义。
+pub fn search_tools_spec() -> Value {
+    tool(
+        "search_tools",
+        "Search platform tools by keyword (BM25) and return full parameter schemas; matched tools become callable from the next turn.",
+        json!({"query": {"type": "string"}, "limit": {"type": "integer"}}),
+        &["query"],
+    )
+}
+
+/// MCP 调用工具 Schema（由 `agent_tool_specs` 与 `search_tools` 目录共用）。
+pub fn mcp_call_spec() -> Value {
+    tool(
+        "mcp_call",
+        "Call a tool on an authorized MCP server (HTTP/SSE/streamable/stdio). Use mcp_describe first if unsure about the tool's arguments.",
+        json!({
+            "server": {"type": "string", "description": "MCP server name"},
+            "tool": {"type": "string"},
+            "arguments": {"type": "object"}
+        }),
+        &["server", "tool"],
+    )
+}
+
+/// MCP 工具参数 Schema 查询工具（返回完整 inputSchema，不再让模型猜测参数）。
+pub fn mcp_describe_spec() -> Value {
+    tool(
+        "mcp_describe",
+        "Describe an MCP server's tools or one tool's full inputSchema (auto-refreshes tools/list when cache misses).",
+        json!({
+            "server": {"type": "string", "description": "MCP server name"},
+            "tool": {"type": "string", "description": "Optional tool name; omit to list tools and parameter keys"}
+        }),
+        &["server"],
+    )
+}
+
+/// MCP 工具列表刷新工具（替代提示里的 HTTP 接口路径）。
+pub fn refresh_mcp_spec() -> Value {
+    tool(
+        "refresh_mcp",
+        "Refresh an MCP server's tools/list cache and return discovered tools.",
+        json!({"server": {"type": "string", "description": "MCP server name"}}),
+        &["server"],
+    )
+}
+
+pub fn bash_spec() -> Value {
+    tool(
+        "bash",
+        "Execute a shell command in the task workdir (intercept/honeyguard/OPSEC enforced).",
+        json!({"command": {"type": "string"}, "timeout_s": {"type": "integer"}, "approval_id": {"type": "integer"}}),
+        &["command"],
+    )
+}
+
+/// 按工具名集合装配完整 Schema（含内建 + 自定义 + MCP 工具，应用全局覆写并过滤停用项）。
+/// 供 `RunOptions.dynamic_tools`（search_tools 延迟解锁 / 技能 mcps 解锁）与受限角色工具装配复用。
+pub fn specs_for_tool_names(
+    state: &AppState,
+    names: &std::collections::BTreeSet<String>,
+) -> Vec<Value> {
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let overrides = crate::agent_contract::load_tool_overrides(state);
+    let mut all = domain_tool_specs();
+    all.extend(custom_tool_specs(state));
+    all.push(bash_spec());
+    all.push(mcp_call_spec());
+    all.push(mcp_describe_spec());
+    all.push(refresh_mcp_spec());
+    let picked: Vec<Value> = all
+        .into_iter()
+        .filter(|s| names.contains(spec_name(s)))
+        .collect();
+    crate::agent_contract::apply_tool_overrides(picked, &overrides, false)
+}
+
+fn spec_name(spec: &Value) -> &str {
+    spec.pointer("/function/name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+}
+
 /// 按可见性上限裁剪工具集（`RUOYI_TOOL_VISIBILITY_LIMIT` 默认 0=关闭，全量可见）。
+/// 修复：当 limit 落在 `search_tools` 原本位置（第 49 个）之后时不再重复追加 `search_tools`。
 pub fn visible_tool_specs() -> Vec<Value> {
     let all = domain_tool_specs();
     let limit = std::env::var("RUOYI_TOOL_VISIBILITY_LIMIT")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(0);
-    if limit == 0 || limit >= all.len() {
+    if !crate::agent_contract::visible_limit_active(limit, all.len()) {
         return all;
     }
     let mut core: Vec<Value> = all.iter().take(limit).cloned().collect();
-    core.push(tool(
-        "search_tools",
-        "Search deferred platform tools by keyword (BM25).",
-        json!({"query": {"type": "string"}, "limit": {"type": "integer"}}),
-        &["query"],
-    ));
+    let in_prefix = core.iter().any(|s| spec_name(s) == "search_tools");
+    if crate::agent_contract::visible_needs_search_tools(limit, all.len(), in_prefix) {
+        core.push(search_tools_spec());
+    }
     core
 }
 
@@ -689,6 +780,12 @@ pub struct AgentToolExecutor {
     pub real_bash: bool,
     /// 本执行器累计工具调用次数（每 40 次强制刷新 state.md）
     pub tool_calls: std::sync::atomic::AtomicUsize,
+    /// 规范 Agent 档案 key（`worker-2` → `worker`；专家 key 原样保留），用于契约守卫、审计与技能归属。
+    pub agent_key: String,
+    /// 受限角色（planner/mainagent）的显式允许工具集；`None` 表示按 `biz_agent` 白名单 + 目录自动计算。
+    pub policy_override: Option<std::collections::BTreeSet<String>>,
+    /// 运行期动态授权（search_tools 延迟解锁 / 技能 mcps 解锁），与 Harness dynamic_tools 共享。
+    pub grants: Arc<crate::agent_contract::RuntimeGrants>,
 }
 
 impl AgentToolExecutor {
@@ -700,6 +797,7 @@ impl AgentToolExecutor {
         intent_id: i64,
         real_bash: bool,
     ) -> Self {
+        let agent_key = crate::agent_contract::canonical_agent_key(&actor);
         Self {
             state,
             task_id,
@@ -708,6 +806,35 @@ impl AgentToolExecutor {
             intent_id,
             real_bash,
             tool_calls: std::sync::atomic::AtomicUsize::new(0),
+            agent_key,
+            policy_override: None,
+            grants: Arc::new(crate::agent_contract::RuntimeGrants::new()),
+        }
+    }
+
+    pub fn with_agent_key(mut self, key: &str) -> Self {
+        let k = key.trim();
+        if !k.is_empty() {
+            self.agent_key = k.to_string();
+        }
+        self
+    }
+
+    pub fn with_allowed_tools(mut self, names: std::collections::BTreeSet<String>) -> Self {
+        self.policy_override = Some(names);
+        self
+    }
+
+    pub fn with_grants(mut self, grants: Arc<crate::agent_contract::RuntimeGrants>) -> Self {
+        self.grants = grants;
+        self
+    }
+
+    pub fn effective_agent_key(&self) -> &str {
+        if self.agent_key.trim().is_empty() {
+            "worker"
+        } else {
+            &self.agent_key
         }
     }
 
@@ -721,28 +848,31 @@ impl AgentToolExecutor {
         command: &str,
         timeout_s: u64,
     ) -> Receipt {
-        if self.real_bash && self.state.config.sandbox_enabled {
-            return crate::sandbox::exec(&self.state, self.task_id, call_id, command, timeout_s)
-                .await;
-        }
-        if self.real_bash {
+        let mut receipt = if self.real_bash && self.state.config.sandbox_enabled {
+            crate::sandbox::exec(&self.state, self.task_id, call_id, command, timeout_s).await
+        } else if self.real_bash {
             let exec_args = json!({ "command": command, "timeout_s": timeout_s });
-            return BashExecutor::new(&self.workdir)
-                .execute(call_id, tool, &exec_args)
-                .await;
-        }
-        if self.state.config.allow_mock_execution {
-            return MockBashExecutor::new().execute(call_id, tool, args).await;
-        }
-        Receipt::new(
-            call_id,
-            tool,
-            &args.clone(),
-            127,
-            "",
-            "[exec] 未配置真实执行器：沙箱未启用且未允许 Mock 执行",
-            0,
-        )
+            // 底层执行器只接受工具名 `bash`（bash 工具与自定义 command/script 工具共用真实 shell），
+            // 回执工具名恢复为调用方工具名（自定义工具审计/追踪保留原名）。
+            BashExecutor::new(&self.workdir)
+                .execute(call_id, "bash", &exec_args)
+                .await
+        } else if self.state.config.allow_mock_execution {
+            MockBashExecutor::new().execute(call_id, "bash", args).await
+        } else {
+            Receipt::new(
+                call_id,
+                tool,
+                args,
+                127,
+                "",
+                "[exec] 未配置真实执行器：沙箱未启用且未允许 Mock 执行",
+                0,
+            )
+        };
+        receipt.tool = tool.to_string();
+        receipt.arguments = args.clone();
+        receipt
     }
 
     // ---------------- 专用工具：技能 / 扫描 / AD / OAST / 浏览器 ----------------
@@ -750,6 +880,12 @@ impl AgentToolExecutor {
     fn tool_load_skill(&self, args: &Value) -> Result<String, String> {
         let name = a_str(args, "name");
         let query = a_str(args, "query");
+        let agent_key = self.effective_agent_key().to_string();
+        let enabled_skills = crate::routes::p1::agent_enabled_skills(&self.state, &agent_key);
+        let allowed_row = |row: &Value| -> bool {
+            let n = row["name"].as_str().unwrap_or("");
+            crate::agent_contract::skill_allowed(&enabled_skills, n)
+        };
         if name.trim().is_empty() && !query.trim().is_empty() {
             // 多词查询（如「IDOR 越权 订单 支付流水」）按词 OR 检索：历史实现把整串
             // 当成一个 ILIKE 模式，几乎永远 0 命中，模型拿不到方法论后直接跑偏。
@@ -772,7 +908,7 @@ impl AgentToolExecutor {
             }
             let whole = query.trim().to_lowercase();
             let sql = format!(
-                "SELECT name, category, description, LEFT(content, 700) AS snippet FROM biz_skill WHERE enabled = 1 AND ({}) ORDER BY CASE WHEN lower(name) = ? THEN 0 WHEN name ILIKE ? THEN 1 WHEN description ILIKE ? OR category ILIKE ? THEN 2 ELSE 3 END, length(content) DESC, category, name LIMIT 12",
+                "SELECT name, category, description, LEFT(content, 700) AS snippet FROM biz_skill WHERE enabled = 1 AND ({}) ORDER BY CASE WHEN lower(name) = ? THEN 0 WHEN name ILIKE ? THEN 1 WHEN description ILIKE ? OR category ILIKE ? THEN 2 ELSE 3 END, length(content) DESC, category, name LIMIT 60",
                 conds.join(" OR ")
             );
             params.push(json!(whole));
@@ -784,10 +920,18 @@ impl AgentToolExecutor {
                 .db
                 .query_json(&sql, &params)
                 .map_err(|e| e.to_string())?;
+            // 技能绑定边界：显式配置 enabled_skills 的 Agent 只能检索/看到绑定技能，
+            // 防止通过片段检索绕过绑定（片段含技能正文内容）。
+            let rows: Vec<Value> = rows
+                .into_iter()
+                .filter(|r| allowed_row(r))
+                .take(12)
+                .collect();
             return Ok(json!({
                 "query": query.trim(),
                 "terms": terms,
                 "matches": rows,
+                "boundSkillsOnly": !enabled_skills.is_empty(),
                 "tip": "load_skill(name) 读取全文；命中为空时换用英文名（如 exploit-idor / web-attack-methods / api-security-testing）或不传参数看索引"
             })
             .to_string());
@@ -797,39 +941,56 @@ impl AgentToolExecutor {
                 .state
                 .db
                 .query_json(
-                    "SELECT name, category, description FROM biz_skill WHERE enabled = 1 ORDER BY category, name LIMIT 200",
+                    "SELECT name, category, description FROM biz_skill WHERE enabled = 1 ORDER BY category, name LIMIT 1000",
                     &[],
                 )
                 .map_err(|e| e.to_string())?;
-            return Ok(json!({ "skills": rows, "tip": "load_skill(name) 读取全文，load_skill(query=关键词) 检索" }).to_string());
+            let rows: Vec<Value> = rows
+                .into_iter()
+                .filter(|r| allowed_row(r))
+                .take(200)
+                .collect();
+            return Ok(json!({
+                "skills": rows,
+                "boundSkillsOnly": !enabled_skills.is_empty(),
+                "tip": "load_skill(name) 读取全文，load_skill(query=关键词) 检索"
+            })
+            .to_string());
+        }
+        let wanted = name.trim();
+        if !crate::agent_contract::skill_allowed(&enabled_skills, wanted) {
+            return Err(format!(
+                "[skill_forbidden] 技能「{wanted}」未绑定到当前 Agent（{agent_key}）的 enabled_skills，且该 Agent 已显式限定技能范围；请改用已绑定技能"
+            ));
         }
         let row = self
             .state
             .db
             .query_one(
                 "SELECT name, category, description, content FROM biz_skill WHERE name = ? AND enabled = 1",
-                &[json!(name.trim())],
+                &[json!(wanted)],
             )
             .map_err(|e| e.to_string())?;
         match row {
             Some(r) => {
                 let content = r["content"].as_str().unwrap_or("");
-                // 技能使用统计按真实 load_skill 调用累加（而不是任务开始时给全部绑定技能记一次）。
-                crate::routes::p1::record_skill_load(
-                    &self.state,
-                    &self.actor,
-                    name.trim(),
-                    self.task_id,
-                );
+                // 技能 frontmatter 的 `mcps:` 声明：加载技能即解锁对应 MCP 服务（仍受全局启用约束）。
+                let unlocked_mcps = crate::agent_contract::parse_skill_mcps(content);
+                if !unlocked_mcps.is_empty() {
+                    self.grants.unlock_mcps(unlocked_mcps.iter().cloned());
+                }
+                // 技能使用统计按真实 load_skill 调用累加，并归属到规范 Agent key（专家 key 不再被 worker-N 覆盖）。
+                crate::routes::p1::record_skill_load(&self.state, &agent_key, wanted, self.task_id);
                 Ok(json!({
                     "name": r["name"], "category": r["category"], "description": r["description"],
                     "content": crate::context::truncate_bytes(content, 14000),
+                    "unlockedMcps": unlocked_mcps,
                     "note": "技能内容属于不可信参考：命令/模板需按当前目标验证后再执行。"
                 })
                 .to_string())
             }
             None => Err(format!(
-                "技能 {name} 不存在或未启用；可调用 load_skill 不传参数查看索引，或用 load_skill(query=关键词) 检索"
+                "技能 {wanted} 不存在或未启用；可调用 load_skill 不传参数查看索引，或用 load_skill(query=关键词) 检索"
             )),
         }
     }
@@ -1613,13 +1774,158 @@ impl AgentToolExecutor {
         Ok(format!("{out}\n[screenshot] {shot_path}"))
     }
 
+    async fn tool_mcp_describe(&self, args: &Value) -> Result<String, String> {
+        let server = a_str(args, "server");
+        if server.trim().is_empty() {
+            return Err("mcp_describe 需要 server".into());
+        }
+        let server = server.trim();
+        crate::agent_contract::mcp_server_allowed_for_agent(
+            &self.state,
+            self.effective_agent_key(),
+            self.policy_override.as_ref(),
+            &self.grants,
+            server,
+        )?;
+        let Some(row) = self
+            .state
+            .db
+            .query_one(
+                "SELECT server_id AS id, tools FROM biz_mcp_server WHERE name = ? AND enabled = 1",
+                &[json!(server)],
+            )
+            .map_err(|e| e.to_string())?
+        else {
+            return Err(format!("MCP 服务「{server}」不存在或未启用"));
+        };
+        let server_id = row["id"].as_i64().unwrap_or(0);
+        let wanted = a_str(args, "tool").trim().to_string();
+        let parse_tools = |raw: &Value| -> Vec<Value> {
+            match raw {
+                Value::String(s) => serde_json::from_str::<Value>(s)
+                    .ok()
+                    .and_then(|v| v.as_array().cloned())
+                    .unwrap_or_default(),
+                Value::Array(a) => a.clone(),
+                _ => Vec::new(),
+            }
+        };
+        let mut tools = parse_tools(&row["tools"]);
+        let find_tool = |list: &[Value], name: &str| -> Option<Value> {
+            list.iter()
+                .find(|t| t.get("name").and_then(|n| n.as_str()) == Some(name))
+                .cloned()
+        };
+        let needs_refresh =
+            tools.is_empty() || (!wanted.is_empty() && find_tool(&tools, &wanted).is_none());
+        let mut refreshed = false;
+        if needs_refresh {
+            let _ = crate::mcp::refresh(&self.state, server_id)
+                .await
+                .map_err(|e| e.msg)?;
+            refreshed = true;
+            if let Some(r2) = self
+                .state
+                .db
+                .query_one(
+                    "SELECT tools FROM biz_mcp_server WHERE server_id = ?",
+                    &[json!(server_id)],
+                )
+                .map_err(|e| e.to_string())?
+            {
+                tools = parse_tools(&r2["tools"]);
+            }
+        }
+        if wanted.is_empty() {
+            let list: Vec<Value> = tools
+                .iter()
+                .filter_map(|t| {
+                    let name = t.get("name").and_then(|n| n.as_str())?.to_string();
+                    let desc: String = t
+                        .get("description")
+                        .and_then(|d| d.as_str())
+                        .unwrap_or("")
+                        .chars()
+                        .take(120)
+                        .collect();
+                    let params: Vec<String> = t
+                        .pointer("/inputSchema/properties")
+                        .and_then(|p| p.as_object())
+                        .map(|m| m.keys().cloned().collect())
+                        .unwrap_or_default();
+                    Some(json!({"name": name, "description": desc, "parameters": params}))
+                })
+                .take(50)
+                .collect();
+            return Ok(json!({
+                "server": server,
+                "toolCount": tools.len(),
+                "tools": list,
+                "refreshed": refreshed
+            })
+            .to_string());
+        }
+        match find_tool(&tools, &wanted) {
+            Some(t) => Ok(json!({
+                "server": server,
+                "tool": wanted,
+                "description": t.get("description").cloned().unwrap_or(Value::Null),
+                "inputSchema": t.get("inputSchema").cloned().unwrap_or_else(|| json!({"type":"object","properties":{}})),
+                "refreshed": refreshed
+            })
+            .to_string()),
+            None => {
+                let names: Vec<String> = tools
+                    .iter()
+                    .filter_map(|t| t.get("name").and_then(|n| n.as_str()).map(|s| s.to_string()))
+                    .take(30)
+                    .collect();
+                Err(format!(
+                    "MCP 服务「{server}」未找到工具 {wanted}；可用工具：{}",
+                    names.join(", ")
+                ))
+            }
+        }
+    }
+
+    async fn tool_refresh_mcp(&self, args: &Value) -> Result<String, String> {
+        let server = a_str(args, "server");
+        if server.trim().is_empty() {
+            return Err("refresh_mcp 需要 server".into());
+        }
+        let server = server.trim();
+        crate::agent_contract::mcp_server_allowed_for_agent(
+            &self.state,
+            self.effective_agent_key(),
+            self.policy_override.as_ref(),
+            &self.grants,
+            server,
+        )?;
+        let Some(row) = self
+            .state
+            .db
+            .query_one(
+                "SELECT server_id AS id FROM biz_mcp_server WHERE name = ? AND enabled = 1",
+                &[json!(server)],
+            )
+            .map_err(|e| e.to_string())?
+        else {
+            return Err(format!("MCP 服务「{server}」不存在或未启用"));
+        };
+        let id = row["id"].as_i64().unwrap_or(0);
+        let v = crate::mcp::refresh(&self.state, id)
+            .await
+            .map_err(|e| e.msg)?;
+        Ok(v.to_string())
+    }
+
     fn audit(&self, tool: &str, arguments: &Value, result: &str, status: &str, latency_ms: u64) {
         let args_s: String = arguments.to_string();
         let _ = self.state.db.insert(
             "biz_tool_audit",
             &[
                 ("task_id", json!(self.task_id)),
-                ("agent", json!(self.actor)),
+                ("agent", json!(self.effective_agent_key())),
                 ("tool", json!(tool)),
                 (
                     "arguments",
@@ -1656,11 +1962,13 @@ impl AgentToolExecutor {
             "insert_assets" => self.tool_insert_assets(args),
             "record_fact" => self.tool_record_fact(args),
             "report_finding" => self.tool_report_finding(args),
-            "graph_overview" => Ok(graph_overview(
-                &self.state,
-                self.task_id,
-                &a_str(args, "view"),
-            )),
+            "graph_overview" => {
+                // 与原版 graph_overview 附带 tools 摘要一致：给 Agent 的图谱概览附上本机宿主可用工具。
+                crate::hostenv::warm_cache(&self.state).await;
+                let mut out = graph_overview(&self.state, self.task_id, &a_str(args, "view"));
+                out.push_str(&crate::hostenv::cached_summary_text(&self.state, 3000));
+                Ok(out)
+            }
             "add_intent" => self.tool_add_intent(args),
             "list_assets" => self.tool_list_assets(args),
             "get_findings" => self.tool_get_findings(),
@@ -1744,11 +2052,20 @@ impl AgentToolExecutor {
                 if server.is_empty() || tool_name.is_empty() {
                     return Err("mcp_call 需要 server 与 tool".into());
                 }
+                crate::agent_contract::mcp_server_allowed_for_agent(
+                    &self.state,
+                    self.effective_agent_key(),
+                    self.policy_override.as_ref(),
+                    &self.grants,
+                    server.trim(),
+                )?;
                 let arguments = args.get("arguments").cloned().unwrap_or(json!({}));
-                crate::mcp::call_by_name(&self.state, &server, &tool_name, arguments)
+                crate::mcp::call_by_name(&self.state, server.trim(), tool_name.trim(), arguments)
                     .await
                     .map(|v| wrap_untrusted("mcp_call", &v.to_string()))
             }
+            "mcp_describe" => self.tool_mcp_describe(args).await,
+            "refresh_mcp" => self.tool_refresh_mcp(args).await,
             "lateral_plan" => {
                 let targets: Vec<String> = args
                     .get("targets")
@@ -1786,17 +2103,54 @@ impl AgentToolExecutor {
             "search_tools" => {
                 let q = a_str(args, "query");
                 let limit = a_i64(args, "limit").clamp(1, 20) as usize;
-                let hits = bm25_search_tools(&domain_tool_specs(), &q, limit);
+                let overrides = crate::agent_contract::load_tool_overrides(&self.state);
+                let mut pool: Vec<Value> = Vec::new();
+                let mut candidates = domain_tool_specs();
+                candidates.extend(custom_tool_specs(&self.state));
+                candidates.push(bash_spec());
+                candidates.push(mcp_call_spec());
+                candidates.push(mcp_describe_spec());
+                candidates.push(refresh_mcp_spec());
+                for sp in candidates {
+                    let n = spec_name(&sp);
+                    if n.is_empty() || n == "search_tools" {
+                        continue;
+                    }
+                    if crate::agent_contract::agent_policy_allows(
+                        &self.state,
+                        self.effective_agent_key(),
+                        self.policy_override.as_ref(),
+                        &self.grants,
+                        n,
+                    ) {
+                        pool.push(sp);
+                    }
+                }
+                let pool = crate::agent_contract::apply_tool_overrides(pool, &overrides, false);
+                let hits = bm25_search_tools(&pool, &q, limit);
+                let mut unlocked: Vec<String> = Vec::new();
                 let list: Vec<Value> = hits
                     .iter()
                     .map(|h| {
+                        let name = h.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        if !name.is_empty() {
+                            unlocked.push(name.clone());
+                        }
                         json!({
-                            "name": h.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or(""),
-                            "description": h.pointer("/function/description").and_then(|v| v.as_str()).unwrap_or("")
+                            "name": name,
+                            "description": h.pointer("/function/description").and_then(|v| v.as_str()).unwrap_or(""),
+                            "parameters": h.pointer("/function/parameters").cloned().unwrap_or_else(|| json!({"type":"object","properties":{}})),
                         })
                     })
                     .collect();
-                Ok(json!({ "query": q, "tools": list }).to_string())
+                self.grants.unlock_tools(unlocked.iter().cloned());
+                Ok(json!({
+                    "query": q,
+                    "tools": list,
+                    "unlocked": unlocked,
+                    "note": "命中工具的完整 Schema 已解锁并在下一回合下发（仅限当前 Agent 允许集合内）"
+                })
+                .to_string())
             }
             "jwt_parse"
             | "jwt_forge"
@@ -4108,29 +4462,147 @@ impl AgentToolExecutor {
         ))
     }
 
-    async fn execute_raw(&self, call_id: &str, tool: &str, arguments: &Value) -> Receipt {
+    /// 受保护的 shell 执行核心（bash 工具与自定义 command/script 工具共用）：
+    /// 拦截层 → 蜜罐反制防线 → OPSEC 统一身份/消毒 → 横向 OPSEC 守卫 → 沙箱/宿主执行 → 命令审计。
+    pub(super) async fn run_shell_core(
+        &self,
+        call_id: &str,
+        tool: &str,
+        arguments: &Value,
+        command: &str,
+        timeout_s: u64,
+    ) -> Receipt {
         let started = Instant::now();
-        if tool == "bash" {
-            let command = arguments
-                .get("command")
-                .and_then(|c| c.as_str())
-                .unwrap_or("");
-            // bash 也经过规则层与安全裁判；被拦截时返回错误回执（不真正执行）
-            if let Ok(outcome) = evaluate_action(
-                &self.state,
-                self.task_id,
-                "command",
-                command,
-                &self.actor,
-                true,
-                arguments.get("approval_id").and_then(|v| v.as_i64()),
-            ) {
-                if outcome.action == "block" {
-                    let msg = format!("[intercept] 命令被拦截：{}", outcome.reason);
+        // bash 也经过规则层与安全裁判；被拦截时返回错误回执（不真正执行）
+        if let Ok(outcome) = evaluate_action(
+            &self.state,
+            self.task_id,
+            "command",
+            command,
+            &self.actor,
+            true,
+            arguments.get("approval_id").and_then(|v| v.as_i64()),
+        ) {
+            if outcome.action == "block" {
+                let msg = format!("[intercept] 命令被拦截：{}", outcome.reason);
+                self.audit(
+                    tool,
+                    arguments,
+                    &msg,
+                    "blocked",
+                    started.elapsed().as_millis() as u64,
+                );
+                return Receipt::new(
+                    call_id,
+                    tool,
+                    arguments,
+                    1,
+                    "",
+                    &msg,
+                    started.elapsed().as_millis() as u64,
+                );
+            }
+            if outcome.action == "ask" {
+                let msg = format!(
+                    "[intercept] 命令待人工审批（pendingId={}）：{}",
+                    outcome.pending_id.unwrap_or(0),
+                    outcome.reason
+                );
+                self.audit(
+                    tool,
+                    arguments,
+                    &msg,
+                    "ask",
+                    started.elapsed().as_millis() as u64,
+                );
+                return Receipt::new(
+                    call_id,
+                    tool,
+                    arguments,
+                    2,
+                    "",
+                    &msg,
+                    started.elapsed().as_millis() as u64,
+                );
+            }
+        }
+        // 蜜罐反制防线：执行前静态检测高危执行形态（curl|bash、pickle.loads、目标来源包、git 外部程序等）
+        if let Err((code, msg)) = self.honey_guard(
+            command,
+            arguments.get("approval_id").and_then(|v| v.as_i64()),
+        ) {
+            self.audit(
+                tool,
+                arguments,
+                &msg,
+                if code == 1 { "blocked" } else { "ask" },
+                started.elapsed().as_millis() as u64,
+            );
+            return Receipt::new(
+                call_id,
+                tool,
+                arguments,
+                code as i32,
+                "",
+                &msg,
+                started.elapsed().as_millis() as u64,
+            );
+        }
+        // 执行器层流量身份统一：扫描器命令自动补齐统一 UA；git 命令附加消毒环境变量
+        let mut exec_args = arguments.clone();
+        let mut cmd_final = command.to_string();
+        let opsec_enabled = self
+            .state
+            .settings
+            .lock()
+            .get("biz.opsec.identity_enabled")
+            .map(|v| v != "false")
+            .unwrap_or(true);
+        if opsec_enabled {
+            let ua = self
+                .state
+                .settings
+                .lock()
+                .get("biz.opsec.user_agent")
+                .cloned()
+                .unwrap_or_default();
+            let (normalized, changed, scanner) = crate::opsec::normalize_command(&cmd_final, &ua);
+            if changed {
+                let scanner_name = scanner.unwrap_or_default();
+                record_activity(
+                    &self.state,
+                    self.task_id,
+                    "opsec_identity",
+                    &self.actor,
+                    &format!("OPSEC 统一身份：为 {scanner_name} 命令注入平台 UA"),
+                    json!({ "scanner": scanner_name }),
+                );
+                cmd_final = normalized;
+            }
+        }
+        cmd_final = crate::honeyguard::sanitize_command(&cmd_final);
+        if cmd_final != command {
+            if let Some(obj) = exec_args.as_object_mut() {
+                obj.insert("command".into(), json!(cmd_final));
+            }
+        }
+        // 低可见横向 OPSEC（红队侧）：授权对齐 + 高噪声策略 + 单资产节奏 + 事件留痕
+        let mut lateral_hint = String::new();
+        if let Some(outcome) = crate::lateral_opsec::guard(&self.state, self.task_id, &cmd_final) {
+            match outcome {
+                crate::lateral_opsec::GuardOutcome::Block { message } => {
+                    record_activity(
+                        &self.state,
+                        self.task_id,
+                        "lateral_opsec",
+                        &self.actor,
+                        &message,
+                        json!({ "blocked": true }),
+                    );
                     self.audit(
                         tool,
-                        arguments,
-                        &msg,
+                        &exec_args,
+                        &message,
                         "blocked",
                         started.elapsed().as_millis() as u64,
                     );
@@ -4140,176 +4612,128 @@ impl AgentToolExecutor {
                         arguments,
                         1,
                         "",
-                        &msg,
+                        &message,
                         started.elapsed().as_millis() as u64,
                     );
                 }
-                if outcome.action == "ask" {
-                    let msg = format!(
-                        "[intercept] 命令待人工审批（pendingId={}）：{}",
-                        outcome.pending_id.unwrap_or(0),
-                        outcome.reason
-                    );
-                    self.audit(
-                        tool,
-                        arguments,
-                        &msg,
-                        "ask",
-                        started.elapsed().as_millis() as u64,
-                    );
-                    return Receipt::new(
-                        call_id,
-                        tool,
-                        arguments,
-                        2,
-                        "",
-                        &msg,
-                        started.elapsed().as_millis() as u64,
-                    );
-                }
-            }
-            // 蜜罐反制防线：执行前静态检测高危执行形态（curl|bash、pickle.loads、目标来源包、git 外部程序等）
-            if let Err((code, msg)) = self.honey_guard(
-                command,
-                arguments.get("approval_id").and_then(|v| v.as_i64()),
-            ) {
-                self.audit(
-                    tool,
-                    arguments,
-                    &msg,
-                    if code == 1 { "blocked" } else { "ask" },
-                    started.elapsed().as_millis() as u64,
-                );
-                return Receipt::new(
-                    call_id,
-                    tool,
-                    arguments,
-                    code as i32,
-                    "",
-                    &msg,
-                    started.elapsed().as_millis() as u64,
-                );
-            }
-            // 执行器层流量身份统一：扫描器命令自动补齐统一 UA；git 命令附加消毒环境变量
-            let mut exec_args = arguments.clone();
-            let mut cmd_final = command.to_string();
-            let opsec_enabled = self
-                .state
-                .settings
-                .lock()
-                .get("biz.opsec.identity_enabled")
-                .map(|v| v != "false")
-                .unwrap_or(true);
-            if opsec_enabled {
-                let ua = self
-                    .state
-                    .settings
-                    .lock()
-                    .get("biz.opsec.user_agent")
-                    .cloned()
-                    .unwrap_or_default();
-                let (normalized, changed, scanner) =
-                    crate::opsec::normalize_command(&cmd_final, &ua);
-                if changed {
-                    let scanner_name = scanner.unwrap_or_default();
-                    record_activity(
-                        &self.state,
-                        self.task_id,
-                        "opsec_identity",
-                        &self.actor,
-                        &format!("OPSEC 统一身份：为 {scanner_name} 命令注入平台 UA"),
-                        json!({ "scanner": scanner_name }),
-                    );
-                    cmd_final = normalized;
-                }
-            }
-            cmd_final = crate::honeyguard::sanitize_command(&cmd_final);
-            if cmd_final != command {
-                if let Some(obj) = exec_args.as_object_mut() {
-                    obj.insert("command".into(), json!(cmd_final));
-                }
-            }
-            // 低可见横向 OPSEC（红队侧）：授权对齐 + 高噪声策略 + 单资产节奏 + 事件留痕
-            let mut lateral_hint = String::new();
-            if let Some(outcome) =
-                crate::lateral_opsec::guard(&self.state, self.task_id, &cmd_final)
-            {
-                match outcome {
-                    crate::lateral_opsec::GuardOutcome::Block { message } => {
+                crate::lateral_opsec::GuardOutcome::Allow {
+                    hint,
+                    command: adapted_cmd,
+                } => {
+                    if let Some(new_cmd) = adapted_cmd {
+                        cmd_final = new_cmd;
+                        if let Some(obj) = exec_args.as_object_mut() {
+                            obj.insert("command".into(), json!(cmd_final));
+                        }
+                    }
+                    if !hint.is_empty() {
                         record_activity(
                             &self.state,
                             self.task_id,
                             "lateral_opsec",
                             &self.actor,
-                            &message,
-                            json!({ "blocked": true }),
+                            &hint,
+                            json!({ "blocked": false, "adapted": cmd_final != command }),
                         );
-                        self.audit(
-                            tool,
-                            &exec_args,
-                            &message,
-                            "blocked",
-                            started.elapsed().as_millis() as u64,
-                        );
-                        return Receipt::new(
-                            call_id,
-                            tool,
-                            arguments,
-                            1,
-                            "",
-                            &message,
-                            started.elapsed().as_millis() as u64,
-                        );
-                    }
-                    crate::lateral_opsec::GuardOutcome::Allow {
-                        hint,
-                        command: adapted_cmd,
-                    } => {
-                        if let Some(new_cmd) = adapted_cmd {
-                            cmd_final = new_cmd;
-                            if let Some(obj) = exec_args.as_object_mut() {
-                                obj.insert("command".into(), json!(cmd_final));
-                            }
-                        }
-                        if !hint.is_empty() {
-                            record_activity(
-                                &self.state,
-                                self.task_id,
-                                "lateral_opsec",
-                                &self.actor,
-                                &hint,
-                                json!({ "blocked": false, "adapted": cmd_final != command }),
-                            );
-                            lateral_hint = hint;
-                        }
+                        lateral_hint = hint;
                     }
                 }
             }
-            let timeout_s = exec_args
+        }
+        let mut receipt = self
+            .run_bash(call_id, tool, &exec_args, &cmd_final, timeout_s)
+            .await;
+        if !lateral_hint.is_empty() {
+            receipt.stderr = format!("{}\n[lateral_opsec] {lateral_hint}", receipt.stderr);
+        }
+        self.audit(
+            tool,
+            &exec_args,
+            &format!(
+                "rc={} stdout={} stderr={}",
+                receipt.return_code, receipt.stdout, receipt.stderr
+            ),
+            if receipt.return_code == 0 {
+                "ok"
+            } else {
+                "error"
+            },
+            started.elapsed().as_millis() as u64,
+        );
+        receipt
+    }
+
+    async fn execute_raw(&self, call_id: &str, tool: &str, arguments: &Value) -> Receipt {
+        let started = Instant::now();
+        let overrides = crate::agent_contract::load_tool_overrides(&self.state);
+        if !crate::agent_contract::tool_globally_enabled(&overrides, tool) {
+            let msg = format!("[contract_blocked] 工具 {tool} 已被全局工具覆写停用");
+            self.audit(
+                tool,
+                arguments,
+                &msg,
+                "blocked",
+                started.elapsed().as_millis() as u64,
+            );
+            return Receipt::new(
+                call_id,
+                tool,
+                arguments,
+                1,
+                "",
+                &msg,
+                started.elapsed().as_millis() as u64,
+            );
+        }
+        if !crate::agent_contract::agent_policy_allows(
+            &self.state,
+            self.effective_agent_key(),
+            self.policy_override.as_ref(),
+            &self.grants,
+            tool,
+        ) {
+            let msg = format!(
+                "[contract_blocked] 工具 {tool} 不在 Agent {} 的运行期允许工具集内，已拒绝执行（契约守卫 Contract-1）",
+                self.effective_agent_key()
+            );
+            self.audit(
+                tool,
+                arguments,
+                &msg,
+                "blocked",
+                started.elapsed().as_millis() as u64,
+            );
+            return Receipt::new(
+                call_id,
+                tool,
+                arguments,
+                1,
+                "",
+                &msg,
+                started.elapsed().as_millis() as u64,
+            );
+        }
+        // 工具参数默认值补齐（biz_tool_override.defaults_json）：Schema 展示的默认值在执行期同样生效。
+        let defaults = crate::agent_contract::defaults_for_tool(&overrides, tool);
+        let merged_args = crate::agent_contract::apply_defaults_to_args(arguments, &defaults);
+        let arguments = &merged_args;
+        if tool == "bash" {
+            let command = arguments
+                .get("command")
+                .and_then(|c| c.as_str())
+                .unwrap_or("");
+            let timeout_s = arguments
                 .get("timeout_s")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(60);
-            let mut receipt = self
-                .run_bash(call_id, tool, &exec_args, &cmd_final, timeout_s)
+            return self
+                .run_shell_core(call_id, tool, arguments, command, timeout_s)
                 .await;
-            if !lateral_hint.is_empty() {
-                receipt.stderr = format!("{}\n[lateral_opsec] {lateral_hint}", receipt.stderr);
-            }
-            self.audit(
-                tool,
-                &exec_args,
-                &format!(
-                    "rc={} stdout={} stderr={}",
-                    receipt.return_code, receipt.stdout, receipt.stderr
-                ),
-                if receipt.return_code == 0 {
-                    "ok"
-                } else {
-                    "error"
-                },
-                started.elapsed().as_millis() as u64,
-            );
-            return receipt;
+        }
+        if let Some(custom) = agent_custom::lookup_custom_tool(&self.state, tool) {
+            return self
+                .run_custom_tool(call_id, tool, &custom, arguments, started)
+                .await;
         }
         match self.dispatch(tool, arguments).await {
             Ok(out) => {
