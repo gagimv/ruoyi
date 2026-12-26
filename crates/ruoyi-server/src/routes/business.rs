@@ -868,6 +868,15 @@ pub async fn task_control(
         .db
         .set_task_status(task_id, status, progress)
         .map_err(db_err)?;
+    if action == "stop" || action == "pause" || action == "complete" {
+        crate::engine::cancel_task_running_intents(&state, task_id);
+        state.wake_task(task_id);
+    } else if action == "restart" {
+        let _ = state.db.execute(
+            "UPDATE biz_task SET first_run_at = 0, deadline_at = 0, engine_rounds = 0 WHERE task_id = ?",
+            &[json!(task_id)],
+        );
+    }
     json_ok(RuoYi::ok_msg(&format!(
         "任务已{}",
         match action.as_str() {
@@ -978,6 +987,12 @@ pub async fn goal_edit(
     let g: Goal = serde_json::from_value(body)
         .map_err(|e| ApiError::bad_request(format!("目标参数格式错误: {e}")))?;
     state.db.update_goal(&g).map_err(db_err)?;
+    if !g.goal_met {
+        let _ = state.db.execute(
+            "UPDATE biz_goal SET proved_at = '', proof_evidence = '' WHERE goal_id = ?",
+            &[json!(g.goal_id)],
+        );
+    }
     json_ok(RuoYi::ok_msg("修改成功"))
 }
 

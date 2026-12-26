@@ -458,6 +458,45 @@ impl Db {
         })
     }
 
+    /// 在单个连接上以事务执行闭包（BEGIN / COMMIT / 失败 ROLLBACK）。
+    pub fn run_in_tx<T: Send + 'static>(
+        &self,
+        func: impl Fn(&mut Client) -> Result<T, StoreError> + Send + 'static,
+    ) -> Result<T, StoreError> {
+        self.run_job(move |c| {
+            c.batch_execute("BEGIN")?;
+            match func(c) {
+                Ok(v) => {
+                    c.batch_execute("COMMIT")?;
+                    Ok(v)
+                }
+                Err(e) => {
+                    let _ = c.batch_execute("ROLLBACK");
+                    Err(e)
+                }
+            }
+        })
+    }
+
+    /// 在单事务内批量执行同一 SQL（参数化，返回累计影响行数）；任一条失败全部回滚并返回 Err。
+    pub fn execute_batch_tx(
+        &self,
+        sql: &str,
+        params_list: Vec<Vec<Value>>,
+    ) -> Result<u64, StoreError> {
+        let sql = pg_sql(sql);
+        self.run_in_tx(move |c| {
+            let mut total = 0u64;
+            for params in &params_list {
+                let ps: Vec<SqlParam> = params.iter().cloned().map(SqlParam).collect();
+                let refs: Vec<&(dyn ToSql + Sync)> =
+                    ps.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
+                total += c.execute(sql.as_str(), &refs)?;
+            }
+            Ok(total)
+        })
+    }
+
     pub fn execute_batch(&self, sql: &str) -> Result<(), StoreError> {
         let sql = sql.to_string();
         self.run_job(move |c| {

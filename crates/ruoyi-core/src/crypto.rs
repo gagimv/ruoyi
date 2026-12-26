@@ -205,3 +205,124 @@ pub fn open_secret(key: &[u8], sealed: &str) -> Option<String> {
         .collect();
     String::from_utf8(pt).ok()
 }
+
+/// 默认 JWT 密钥常量（仅用于历史密文兼容迁移与启动告警识别，不应作为生产加密密钥使用）。
+pub const DEFAULT_JWT_SECRET: &str =
+    "ruoyi-rust-jwt-secret-change-me-in-production-0123456789abcdef";
+
+fn derive_seal_subkey(key: &[u8], label: &[u8]) -> Vec<u8> {
+    hmac_sha256(key, label)
+}
+
+/// 新版带认证的静态秘密信封：`v1:<base64(nonce16 || ciphertext || tag32)>`。
+/// 采用 Encrypt-then-MAC（HMAC-SHA256 计数器密钥流异或加密 + HMAC-SHA256 认证标签），
+/// 加解密子密钥由不同 label 从主密钥派生，任何 1 字节篡改或错误密钥都会导致认证失败。
+pub fn seal_secret_v1(key: &[u8], plaintext: &str) -> String {
+    use base64::engine::general_purpose::STANDARD;
+    let enc_key = derive_seal_subkey(key, b"ruoyi-seal-v1-enc-key");
+    let mac_key = derive_seal_subkey(key, b"ruoyi-seal-v1-mac-key");
+    let nonce: [u8; 16] = *uuid::Uuid::new_v4().as_bytes();
+    let pt = plaintext.as_bytes();
+    let mut keystream = Vec::with_capacity(pt.len() + 32);
+    let mut counter = 0u32;
+    while keystream.len() < pt.len() {
+        let mut data = nonce.to_vec();
+        data.extend_from_slice(&counter.to_be_bytes());
+        keystream.extend_from_slice(&hmac_sha256(&enc_key, &data));
+        counter += 1;
+    }
+    let ct: Vec<u8> = pt
+        .iter()
+        .zip(keystream.iter())
+        .map(|(a, b)| a ^ b)
+        .collect();
+    let mut mac_input = nonce.to_vec();
+    mac_input.extend_from_slice(&ct);
+    let tag = hmac_sha256(&mac_key, &mac_input);
+    let mut out = nonce.to_vec();
+    out.extend_from_slice(&ct);
+    out.extend_from_slice(&tag);
+    format!("v1:{}", STANDARD.encode(out))
+}
+
+/// 解密并验证 [`seal_secret_v1`] 密文；密钥不匹配、格式错误、被篡改一律返回 `None`。
+pub fn open_secret_v1(key: &[u8], sealed: &str) -> Option<String> {
+    use base64::engine::general_purpose::STANDARD;
+    let b64 = sealed.strip_prefix("v1:")?;
+    let raw = STANDARD.decode(b64.as_bytes()).ok()?;
+    if raw.len() < 16 + 32 {
+        return None;
+    }
+    let nonce = &raw[..16];
+    let ct = &raw[16..raw.len() - 32];
+    let tag = &raw[raw.len() - 32..];
+    let enc_key = derive_seal_subkey(key, b"ruoyi-seal-v1-enc-key");
+    let mac_key = derive_seal_subkey(key, b"ruoyi-seal-v1-mac-key");
+    let mut mac_input = nonce.to_vec();
+    mac_input.extend_from_slice(ct);
+    let expected_tag = hmac_sha256(&mac_key, &mac_input);
+    if !constant_time_eq(&expected_tag, tag) {
+        return None;
+    }
+    let mut keystream = Vec::with_capacity(ct.len() + 32);
+    let mut counter = 0u32;
+    while keystream.len() < ct.len() {
+        let mut data = nonce.to_vec();
+        data.extend_from_slice(&counter.to_be_bytes());
+        keystream.extend_from_slice(&hmac_sha256(&enc_key, &data));
+        counter += 1;
+    }
+    let pt: Vec<u8> = ct
+        .iter()
+        .zip(keystream.iter())
+        .map(|(a, b)| a ^ b)
+        .collect();
+    String::from_utf8(pt).ok()
+}
+
+#[cfg(test)]
+mod seal_v1_tests {
+    use super::*;
+
+    #[test]
+    fn seal_v1_roundtrip_and_tamper_detection() {
+        let key = b"test-data-key-32-bytes-strong-0001";
+        for pt in ["", "s3cret-password", "密码包含中文🔑和符号!@#"] {
+            let sealed = seal_secret_v1(key, pt);
+            assert!(sealed.starts_with("v1:"));
+            assert_eq!(open_secret_v1(key, &sealed).as_deref(), Some(pt));
+            // 篡改密文任意字节必须失败
+            let raw = base64::engine::general_purpose::STANDARD
+                .decode(sealed.strip_prefix("v1:").unwrap())
+                .unwrap();
+            for idx in [0usize, raw.len() / 2, raw.len() - 1] {
+                let mut mutated = raw.clone();
+                mutated[idx] ^= 0x01;
+                let bad = format!(
+                    "v1:{}",
+                    base64::engine::general_purpose::STANDARD.encode(mutated)
+                );
+                assert!(
+                    open_secret_v1(key, &bad).is_none(),
+                    "tamper at {idx} must fail"
+                );
+            }
+            assert!(open_secret_v1(b"wrong-key", &sealed).is_none());
+            assert!(open_secret_v1(b"", &sealed).is_none());
+        }
+    }
+
+    #[test]
+    fn legacy_seal_open_still_works() {
+        let sealed = seal_secret(b"old-jwt-secret", "legacy-pw");
+        assert!(!sealed.starts_with("v1:"));
+        assert_eq!(
+            open_secret(b"old-jwt-secret", &sealed).as_deref(),
+            Some("legacy-pw")
+        );
+        assert!(
+            open_secret(b"other", &sealed).is_none()
+                || open_secret(b"other", &sealed).as_deref() != Some("legacy-pw")
+        );
+    }
+}

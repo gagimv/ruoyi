@@ -95,7 +95,7 @@ pub(super) fn extra_tool_specs() -> Vec<Value> {
         ),
         tool(
             "prove_goal",
-            "Prove a goal is met by linking evidence node(s) (fact/finding) to the goal; goals with acceptance criteria require per-criterion proofs pointing at high/critical findings.",
+            "Prove a goal is met by linking evidence node(s) (fact/finding) to the goal. Pass proofs:[{criterion,evidence_id}] covering each acceptance criterion; fact or finding nodes are accepted, and high/critical severity is required only when the criterion explicitly asks for high/critical.",
             json!({"goal_id": {"type": "integer"}, "evidence_id": {"type": "integer"}, "reason": {"type": "string"}, "proofs": {"type": "array", "items": {"type": "object"}}}),
             &["goal_id"],
         ),
@@ -1184,100 +1184,146 @@ impl AgentToolExecutor {
             .collect();
         let mut proof_list: Vec<Value> = Vec::new();
         let reason = a_str(args, "reason");
-        if !criteria.is_empty() {
-            let proofs = args
-                .get("proofs")
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default();
-            if proofs.len() < criteria.len() {
-                let missing: Vec<String> = criteria
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| *i >= proofs.len())
-                    .map(|(i, c)| format!("第{}条「{}」缺证据", i + 1, c))
-                    .collect();
+        let mut proofs = args
+            .get("proofs")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        if proofs.is_empty() {
+            let single_ev = a_i64(args, "evidence_id");
+            if single_ev > 0 {
+                proofs.push(json!({
+                    "evidence_id": single_ev,
+                    "criterion": a_str(args, "criterion"),
+                }));
+            }
+        }
+        if proofs.is_empty() {
+            if !criteria.is_empty() {
                 return Err(format!(
-                    "目标有 {} 条验收标准，仅提供 {} 条证据；缺：{}。每条需用独立的 high/critical 漏洞作为证据。",
-                    criteria.len(),
-                    proofs.len(),
+                    "目标有 {} 条验收标准，需提供 proofs（或 evidence_id）绑定事实/漏洞证据节点证明达成。",
+                    criteria.len()
+                ));
+            }
+            return Err("evidence_id 必填（无验收标准的目标至少需要一条事实/漏洞证据）".into());
+        }
+        // 若调用方按 criterion 显式标注了证据对应的标准，则校验每条标准均被覆盖；
+        // 未标注 criterion 时按证据本身核验，不再强制要求证据条数 >= 分号切分条数。
+        let labels: Vec<String> = proofs
+            .iter()
+            .map(|pf| {
+                pf.get("criterion")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string()
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !criteria.is_empty() && !labels.is_empty() {
+            let mut missing: Vec<String> = Vec::new();
+            for (ci, c) in criteria.iter().enumerate() {
+                let covered = labels
+                    .iter()
+                    .any(|l| l == c || c.contains(l.as_str()) || l.contains(c.as_str()));
+                if !covered {
+                    missing.push(format!("第{}条「{}」缺证据", ci + 1, c));
+                }
+            }
+            if !missing.is_empty() {
+                return Err(format!(
+                    "目标验收标准未全部绑定证据：缺：{}",
                     missing.join("；")
                 ));
             }
-            for (i, pf) in proofs.iter().take(criteria.len()).enumerate() {
-                let ev_id = pf
-                    .get("evidence_id")
-                    .or_else(|| pf.get("evidenceId"))
-                    .or_else(|| pf.get("node_id"))
-                    .and_then(|v| {
-                        v.as_i64()
-                            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
-                    })
-                    .unwrap_or(0);
-                if ev_id <= 0 {
-                    return Err(format!("第 {} 条 proof 的 evidence_id 缺失", i + 1));
-                }
-                let node = self.resolve_knowledge_node(ev_id)?;
-                let kind = node["kind"].as_str().unwrap_or("");
-                if kind != "finding" {
-                    return Err(format!(
-                        "第 {} 条 proof 的证据节点 #{ev_id} 类型为 {kind}，必须是漏洞节点（high/critical finding）",
-                        i + 1
-                    ));
-                }
-                let props = parse_json_col(node.get("props").unwrap_or(&Value::Null));
-                let mut sev = props
-                    .get("severity")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                if sev.is_empty() {
-                    if let Some(fid) = props.get("findingId").and_then(|v| v.as_i64()) {
-                        if let Ok(Some(f)) = self.state.db.get_finding(fid) {
-                            sev = f.severity;
-                        }
-                    }
-                }
-                if sev != "high" && sev != "critical" {
-                    return Err(format!(
-                        "第 {} 条 proof（「{}」）的证据 severity={sev:?}，必须为 high/critical",
-                        i + 1,
-                        criteria[i]
-                    ));
-                }
-                let ev_node_id = node["nodeId"].as_i64().unwrap_or(0);
-                add_graph_edge(&self.state, self.task_id, ev_node_id, goal_node, "proves");
-                proof_list.push(json!({
-                    "criterion": criteria[i],
-                    "evidenceId": ev_id,
-                    "nodeId": ev_node_id,
-                    "severity": sev,
-                }));
+        }
+        for (i, pf) in proofs.iter().enumerate() {
+            let ev_id = pf
+                .get("evidence_id")
+                .or_else(|| pf.get("evidenceId"))
+                .or_else(|| pf.get("node_id"))
+                .and_then(|v| {
+                    v.as_i64()
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                })
+                .unwrap_or(0);
+            if ev_id <= 0 {
+                return Err(format!("第 {} 条 proof 的 evidence_id 缺失", i + 1));
             }
-        } else {
-            let evidence_id = a_i64(args, "evidence_id");
-            if evidence_id <= 0 {
-                return Err("evidence_id 必填（无验收标准的目标至少需要一条事实/漏洞证据）".into());
-            }
-            let node = self.resolve_knowledge_node(evidence_id)?;
+            let node = self.resolve_knowledge_node(ev_id)?;
             let kind = node["kind"].as_str().unwrap_or("");
             if kind != "fact" && kind != "finding" {
                 return Err(format!(
-                    "evidence_id 必须是本任务的事实/漏洞节点（当前类型 {kind}）"
+                    "第 {} 条 proof 的证据节点 #{ev_id} 类型为 {kind}，必须是事实或漏洞节点（fact/finding）",
+                    i + 1
+                ));
+            }
+            let label = pf
+                .get("criterion")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let crit_text = if !label.is_empty() {
+                label.clone()
+            } else if !criteria.is_empty() {
+                criteria
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_else(|| criteria.join("；"))
+            } else {
+                format!("{} {}", g.title, g.acceptance)
+            };
+            let crit_l = crit_text.to_lowercase();
+            let needs_high = crit_l.contains("高危")
+                || crit_l.contains("严重")
+                || crit_l.contains("critical")
+                || crit_l.contains("high");
+            let props = parse_json_col(node.get("props").unwrap_or(&Value::Null));
+            let mut sev = props
+                .get("severity")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if sev.is_empty() && kind == "finding" {
+                if let Some(fid) = props.get("findingId").and_then(|v| v.as_i64()) {
+                    if let Ok(Some(f)) = self.state.db.get_finding(fid) {
+                        sev = f.severity;
+                    }
+                }
+            }
+            if needs_high && (kind != "finding" || (sev != "high" && sev != "critical")) {
+                return Err(format!(
+                    "第 {} 条 proof（「{}」）明确要求高危/严重标准，证据类型 {kind} severity={sev:?}，必须为 high/critical finding",
+                    i + 1,
+                    crit_text
                 ));
             }
             let ev_node_id = node["nodeId"].as_i64().unwrap_or(0);
             add_graph_edge(&self.state, self.task_id, ev_node_id, goal_node, "proves");
             proof_list.push(json!({
-                "evidenceId": evidence_id,
+                "criterion": if label.is_empty() { crit_text } else { label },
+                "evidenceId": ev_id,
                 "nodeId": ev_node_id,
                 "kind": kind,
+                "severity": sev,
             }));
         }
         g.status = "met".into();
         g.goal_met = true;
         g.update_time = now_string();
         self.state.db.update_goal(&g).map_err(|e| e.to_string())?;
+        self.state
+            .db
+            .execute(
+                "UPDATE biz_goal SET proved_at = ?, proof_evidence = ? WHERE goal_id = ?",
+                &[
+                    json!(now_string()),
+                    json!(serde_json::to_string(&proof_list).unwrap_or_default()),
+                    json!(goal_id),
+                ],
+            )
+            .map_err(|e| e.to_string())?;
         record_activity(
             &self.state,
             self.task_id,
@@ -1515,6 +1561,8 @@ impl AgentToolExecutor {
             .db
             .update_intent(&it)
             .map_err(|e| e.to_string())?;
+        self.state.cancel_intent(intent_id);
+        self.state.wake_task(self.task_id);
         record_activity(
             &self.state,
             self.task_id,
@@ -1567,6 +1615,7 @@ impl AgentToolExecutor {
                     ("task_id", json!(self.task_id)),
                     ("kind", json!("steer")),
                     ("content", json!(format!("[intent #{intent_id}] {msg}"))),
+                    ("target_intent_id", json!(intent_id)),
                     ("actor", json!(self.actor)),
                     ("consumed", json!(0)),
                     ("create_time", json!(now_string())),
@@ -1584,11 +1633,12 @@ impl AgentToolExecutor {
             ),
             json!({ "intentId": intent_id, "hintId": hint_id }),
         );
+        self.state.wake_task(self.task_id);
         Ok(json!({
             "intentId": intent_id,
             "hintId": hint_id,
             "queued": true,
-            "note": "worker 下一步动作前会读取该纠偏指令",
+            "note": "纠偏指令已按意图精准投递；worker 下一次工具调用前会收到该指令（本次原调用不执行），随后按新方向继续",
         })
         .to_string())
     }

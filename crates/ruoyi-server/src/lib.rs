@@ -17,6 +17,7 @@ pub mod auth;
 pub mod c2_relay;
 pub mod capabilities;
 pub mod context;
+pub mod datakey;
 pub mod engine;
 pub mod enterprise_auth;
 pub mod gateway;
@@ -2201,6 +2202,7 @@ pub fn build_router(state: AppState) -> Router {
     routes::ops::spawn_mcp_health_loop(health_state.clone());
     scheduler::spawn_log_flusher(health_state.clone());
     engine::spawn_recovery(health_state.clone());
+    datakey::spawn_startup_migration(health_state.clone());
     scheduler::spawn_scheduler(health_state);
     app
 }
@@ -2336,8 +2338,9 @@ async fn admin_host_guard(
     }
 }
 
-/// 跨域策略：默认允许任意来源（适配 Cloudflare Workers 前端直连或经 Worker 代理）；
-/// 设置 `RUOYI_CORS_ORIGINS=https://a.example.com,https://b.example.com` 可收紧白名单。
+/// 跨域策略：默认收紧为同源（不返回 Access-Control-Allow-Origin）；
+/// 显式配置 `RUOYI_CORS_ORIGINS=*` 才放开任意来源；
+/// 设置 `RUOYI_CORS_ORIGINS=https://a.example.com,https://b.example.com` 为显式白名单。
 fn cors_layer(origins_cfg: &str) -> CorsLayer {
     let trimmed = origins_cfg.trim();
     let layer = CorsLayer::new()
@@ -2345,7 +2348,9 @@ fn cors_layer(origins_cfg: &str) -> CorsLayer {
         .allow_headers(Any)
         .expose_headers([HeaderName::from_static("content-disposition")])
         .max_age(std::time::Duration::from_secs(3600));
-    if trimmed.is_empty() || trimmed == "*" {
+    if trimmed.is_empty() {
+        layer
+    } else if trimmed == "*" {
         layer.allow_origin(Any)
     } else {
         let list: Vec<HeaderValue> = trimmed
@@ -2353,7 +2358,7 @@ fn cors_layer(origins_cfg: &str) -> CorsLayer {
             .filter_map(|s| s.trim().parse::<HeaderValue>().ok())
             .collect();
         if list.is_empty() {
-            layer.allow_origin(Any)
+            layer
         } else {
             layer.allow_origin(AllowOrigin::list(list))
         }
@@ -2387,3 +2392,41 @@ async fn not_found() -> (StatusCode, Json<serde_json::Value>) {
 }
 
 pub use routes::run::execute_task_pipeline;
+
+#[cfg(test)]
+mod cors_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, header};
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn cors_default_same_origin_and_explicit_allowlist() {
+        for (cfg, origin, expect) in [
+            ("", "https://evil.example", None),
+            ("https://good.example", "https://evil.example", None),
+            (
+                "https://good.example",
+                "https://good.example",
+                Some("https://good.example"),
+            ),
+            ("*", "https://any.example", Some("*")),
+        ] {
+            let router = Router::new()
+                .route("/ping", get(|| async { "pong" }))
+                .layer(cors_layer(cfg));
+            let req = Request::builder()
+                .method("GET")
+                .uri("/ping")
+                .header(header::ORIGIN, origin)
+                .body(Body::empty())
+                .unwrap();
+            let resp = router.oneshot(req).await.unwrap();
+            let acao = resp
+                .headers()
+                .get("access-control-allow-origin")
+                .map(|v| v.to_str().unwrap().to_string());
+            assert_eq!(acao.as_deref(), expect, "cfg={cfg} origin={origin}");
+        }
+    }
+}

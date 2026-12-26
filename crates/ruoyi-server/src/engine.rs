@@ -406,8 +406,9 @@ async fn start_engine_inner(
         task.status.as_str(),
         "running" | "paused" | "queued" | "stopped"
     ) {
+        // 终态显式重新运行（resetTimeoutRevival）：重置规划轮次并清掉旧绝对墙钟 deadline，重新盖章。
         let _ = state.db.execute(
-            "UPDATE biz_task SET engine_rounds = 0 WHERE task_id = ?",
+            "UPDATE biz_task SET engine_rounds = 0, first_run_at = 0, deadline_at = 0 WHERE task_id = ?",
             &[json!(task_id)],
         );
     }
@@ -456,15 +457,19 @@ async fn start_engine_inner(
 
 /// 读取并消费未处理的 hint（人工纠偏 / 广播 / 主智能体消息）。
 pub fn consume_hints(state: &AppState, task_id: i64) -> Vec<Value> {
+    // kind='steer' 是按目标意图精准投递给 worker 的 PreToolUse 指令，由目标 worker 在下次工具调用前消费；
+    // planner 只消费人工全局提示/广播等，绝不吞掉 steer。
     let rows = state
         .db
-        .query_json("SELECT hint_id AS hintId, kind, content, actor FROM biz_task_hint WHERE task_id = ? AND consumed = 0 ORDER BY hint_id", &[json!(task_id)])
+        .query_json("SELECT hint_id AS hintId, kind, content, actor FROM biz_task_hint WHERE task_id = ? AND consumed = 0 AND kind <> 'steer' ORDER BY hint_id", &[json!(task_id)])
         .unwrap_or_default();
-    if !rows.is_empty() {
-        let _ = state.db.execute(
-            "UPDATE biz_task_hint SET consumed = 1 WHERE task_id = ? AND consumed = 0",
-            &[json!(task_id)],
-        );
+    for r in &rows {
+        if let Some(hid) = r["hintId"].as_i64() {
+            let _ = state.db.execute(
+                "UPDATE biz_task_hint SET consumed = 1 WHERE hint_id = ? AND consumed = 0",
+                &[json!(hid)],
+            );
+        }
     }
     rows
 }
@@ -548,8 +553,25 @@ pub fn evaluate_and_persist_gate(state: &AppState, task_id: i64) -> (Vec<GoalGat
         .list_assets_by_task(task_id)
         .map(|a| a.len() as i64)
         .unwrap_or(0);
-    let gate = evaluate_goal_gate(&goals, &findings, &evidences, asset_count);
-    for g in &gate {
+    let mut gate = evaluate_goal_gate(&goals, &findings, &evidences, asset_count);
+    // prove_goal 已由 planner 基于真实证据节点显式证明的目标（proved_at 非空）：
+    // 启发式关键词匹配只能作辅助提示，绝不能把它否决/覆盖回 unmet；撤销须走显式 unprove/编辑目标路径。
+    let proved_ids: std::collections::HashSet<i64> = state
+        .db
+        .query_json(
+            "SELECT goal_id FROM biz_goal WHERE task_id = ? AND proved_at <> ''",
+            &[json!(task_id)],
+        )
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|r| r["goal_id"].as_i64())
+        .collect();
+    for g in &mut gate {
+        if proved_ids.contains(&g.goal_id) {
+            g.met = true;
+            g.reason = "已由 prove_goal 绑定真实证据节点显式证明达成（不被启发式覆盖）".into();
+            continue;
+        }
         let _ = state.db.execute(
             "UPDATE biz_goal SET goal_met = ?, status = ?, update_time = ? WHERE goal_id = ?",
             &[
@@ -1633,6 +1655,55 @@ fn agent_enabled(state: &AppState, key: &str) -> bool {
 }
 
 /// 执行单个意图（每个意图独立 transcript + 检查点，可并行、可断点续跑）。
+/// 检查意图是否已被外部置为 stopped/deleted（跨进程兜底查询）。
+pub fn intent_stopped_in_db(state: &AppState, intent_id: i64) -> bool {
+    if intent_id <= 0 {
+        return false;
+    }
+    state
+        .db
+        .query_one(
+            "SELECT state FROM biz_intent WHERE intent_id = ?",
+            &[json!(intent_id)],
+        )
+        .ok()
+        .flatten()
+        .and_then(|r| r["state"].as_str().map(|s| s.to_string()))
+        .map(|s| s == "stopped" || s == "deleted")
+        .unwrap_or(false)
+}
+
+/// 取消任务下所有正在执行（claimed/running）的子意图（任务停止 / 引擎停止时调用）。
+pub fn cancel_task_running_intents(state: &AppState, task_id: i64) -> usize {
+    let ids: Vec<i64> = state
+        .db
+        .query_json(
+            "SELECT intent_id FROM biz_intent WHERE task_id = ? AND state IN ('claimed','running')",
+            &[json!(task_id)],
+        )
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|r| r["intent_id"].as_i64())
+        .collect();
+    let mut n = 0usize;
+    for id in ids {
+        state.cancel_intent(id);
+        n += 1;
+    }
+    n
+}
+
+struct IntentCancelGuard {
+    state: AppState,
+    intent_id: i64,
+}
+
+impl Drop for IntentCancelGuard {
+    fn drop(&mut self) {
+        self.state.unregister_intent_cancel(self.intent_id);
+    }
+}
+
 async fn execute_intent(
     state: &AppState,
     task: &ruoyi_domain::Task,
@@ -1644,6 +1715,11 @@ async fn execute_intent(
     last_error: &Arc<Mutex<String>>,
     task_remaining_secs: i64,
 ) -> bool {
+    let cancel_rx = state.register_intent_cancel(intent.intent_id);
+    let _cancel_guard = IntentCancelGuard {
+        state: state.clone(),
+        intent_id: intent.intent_id,
+    };
     let workdir = state
         .config
         .data_dir
@@ -1993,6 +2069,7 @@ async fn execute_intent(
         .with_max_duration_secs(run_secs)
         .with_dynamic_tools(dynamic_tools);
     opts.transcript_path = transcript_path.clone();
+    opts.cancel_rx = Some(cancel_rx.clone());
     let provider: Box<dyn ModelProvider> = if use_real || !state.config.allow_mock_execution {
         Box::new(PoolProvider {
             state: state.clone(),
@@ -2068,11 +2145,21 @@ async fn execute_intent(
                 ),
                 json!({ "runId": run_id, "intentId": intent.intent_id, "savedTokens": rep.ledger.saved_tokens, "certificates": rep.certificates.len(), "finalText": rep.final_text }),
             );
+            let run_cancelled = *cancel_rx.borrow() || rep.status == "cancelled";
             let mut babel_msgs = 0usize;
             let _ = ensure_assets(state, task);
-            if let Ok(findings) =
-                ensure_findings(state, task, &rep.final_text, tier, &mut babel_msgs)
-            {
+            if let Ok(findings) = if run_cancelled {
+                Ok(Vec::new())
+            } else {
+                ensure_findings(
+                    state,
+                    task,
+                    &rep.final_text,
+                    tier,
+                    &mut babel_msgs,
+                    !use_real,
+                )
+            } {
                 if babel_msgs > 0 {
                     record_activity(
                         state,
@@ -2098,17 +2185,41 @@ async fn execute_intent(
             }
             // 终态分流（对齐原版）：撞步数上限 / 无增量收尾 ≠ 完成 → exhausted，
             // 规划者据此知道这个方向没做完、需要换角度；只有模型主动给出最终答复才是 done。
-            let (intent_state, stop_reason) = match rep.status.as_str() {
-                "timeout" => ("exhausted", "run_timeout"),
-                "max_turns" => ("exhausted", "max_turns"),
-                "idle_stop" => ("exhausted", "idle_stop"),
-                _ => ("done", ""),
-            };
             let cur = state.db.get_intent(intent.intent_id).ok().flatten();
-            if cur
-                .map(|i| matches!(i.state.as_str(), "claimed" | "open" | "pending"))
-                .unwrap_or(false)
-            {
+            let cur_state_str = cur.as_ref().map(|i| i.state.as_str()).unwrap_or("");
+            let was_cancelled = *cancel_rx.borrow()
+                || rep.status == "cancelled"
+                || cur_state_str == "stopped"
+                || cur_state_str == "deleted";
+            let (intent_state, stop_reason) = if was_cancelled {
+                ("stopped", "cancelled")
+            } else {
+                match rep.status.as_str() {
+                    "timeout" => ("exhausted", "run_timeout"),
+                    "max_turns" => ("exhausted", "max_turns"),
+                    "idle_stop" => ("exhausted", "idle_stop"),
+                    _ => ("done", ""),
+                }
+            };
+            if was_cancelled {
+                if matches!(cur_state_str, "claimed" | "open" | "pending" | "running") {
+                    let mut stopped_it = intent.clone();
+                    stopped_it.state = "stopped".into();
+                    stopped_it.tokens += rep.ledger.actual_tokens as i64;
+                    let _ = state.db.update_intent(&stopped_it);
+                }
+                record_activity(
+                    state,
+                    task_id,
+                    "intent_cancelled",
+                    &worker,
+                    &format!(
+                        "意图 #{} 已被取消/终止，保持 stopped 终态",
+                        intent.intent_id
+                    ),
+                    json!({ "intentId": intent.intent_id }),
+                );
+            } else if matches!(cur_state_str, "claimed" | "open" | "pending") {
                 let mut done_intent = intent.clone();
                 done_intent.state = intent_state.into();
                 done_intent.stop_reason = stop_reason.into();
@@ -2178,6 +2289,21 @@ async fn execute_intent(
             false
         }
         Err(e) => {
+            if *cancel_rx.borrow() || intent_stopped_in_db(state, intent.intent_id) {
+                record_activity(
+                    state,
+                    task_id,
+                    "intent_cancelled",
+                    &worker,
+                    &format!(
+                        "意图 #{} 在运行中被终止，忽略后续错误回写（{}）",
+                        intent.intent_id,
+                        e.chars().take(120).collect::<String>()
+                    ),
+                    json!({ "intentId": intent.intent_id }),
+                );
+                return false;
+            }
             // 把真实错误（含通道名与 HTTP 状态码）透传给引擎收尾，避免只显示
             // 笼统的 "LLM 通道池全部失败"，用户无法据此修正通道配置。
             let fatal = crate::llm::is_fatal_llm_pool_error(&e);
@@ -2381,6 +2507,48 @@ async fn run_engine(
             &[json!(task_id)],
         )
         .unwrap_or(0);
+    // 绝对墙钟 deadline：首次真实运行盖 first_run_at / deadline_at 并持久化；
+    // 暂停恢复 / 进程重启接棒复用同一 deadline（暂停期间墙钟照走），仅显式终态重跑才清零重盖。
+    let first_run_at_ms: i64 = if timeout_s > 0 {
+        let now_ms = ruoyi_core::time::now_millis();
+        let row = state
+            .db
+            .query_one(
+                "SELECT first_run_at, deadline_at FROM biz_task WHERE task_id = ?",
+                &[json!(task_id)],
+            )
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| json!({}));
+        let f = row["first_run_at"].as_i64().unwrap_or(0);
+        if f <= 0 {
+            state
+                .db
+                .execute(
+                    "UPDATE biz_task SET first_run_at = ?, deadline_at = ? WHERE task_id = ?",
+                    &[
+                        json!(now_ms),
+                        json!(now_ms + timeout_s.saturating_mul(1000)),
+                        json!(task_id),
+                    ],
+                )
+                .ok();
+            now_ms
+        } else {
+            f
+        }
+    } else {
+        0
+    };
+    let deadline_at_ms: i64 = if timeout_s > 0 {
+        if first_run_at_ms > 0 {
+            first_run_at_ms + timeout_s.saturating_mul(1000)
+        } else {
+            0
+        }
+    } else {
+        0
+    };
     let max_rounds = state
         .db
         .query_i64(
@@ -2442,6 +2610,7 @@ async fn run_engine(
     let mut idle_rounds: i64 = 0;
     // 任务级 LLM 不可用退避阶梯（秒）：1 → 3 → 5 → 30 分钟；全部重试仍失败才终止任务。
     const LLM_RETRY_LADDER_SECS: [u64; 4] = [60, 180, 300, 1800];
+    let mut autopilot_rounds: i64 = 0;
     let mut llm_retry_idx: usize = 0;
     let mut last_llm_error = String::new();
     // Worker 并发执行时把真实 LLM 错误写入共享槽，收尾时用于生成可操作的 stopReason。
@@ -2458,7 +2627,7 @@ async fn run_engine(
             stopped = true;
             break;
         }
-        if timeout_s > 0 && started.elapsed().as_secs() as i64 > timeout_s {
+        if deadline_at_ms > 0 && ruoyi_core::time::now_millis() >= deadline_at_ms {
             final_status = "timeout";
             stop_reason = "timeout_seconds".into();
             record_activity(
@@ -2593,7 +2762,7 @@ async fn run_engine(
                 stopped = true;
                 break 'outer;
             }
-            if timeout_s > 0 && started.elapsed().as_secs() as i64 > timeout_s {
+            if deadline_at_ms > 0 && ruoyi_core::time::now_millis() >= deadline_at_ms {
                 final_status = "timeout";
                 stop_reason = "timeout_seconds".into();
                 record_activity(
@@ -2663,9 +2832,16 @@ async fn run_engine(
             for mut intent in claimable.into_iter().take(worker_conc) {
                 worker_seq += 1;
                 let worker = format!("worker-{}", ((worker_seq - 1) % worker_conc) + 1);
+                // 原子条件领取（CAS）：只有仍处于 open/pending 的意图才能被认领，防止多引擎/接棒重复执行同一意图。
+                let claimed = state.db.execute(
+                    "UPDATE biz_intent SET state = 'claimed', worker = ?, update_time = ? WHERE intent_id = ? AND state IN ('open','pending')",
+                    &[json!(worker), json!(now_string()), json!(intent.intent_id)],
+                ).unwrap_or(0);
+                if claimed != 1 {
+                    continue;
+                }
                 intent.state = "claimed".into();
                 intent.worker = worker.clone();
-                let _ = state.db.update_intent(&intent);
                 let _ = state.db.execute(
                     "UPDATE biz_task SET progress = GREATEST(progress, 20), update_time = ? WHERE task_id = ?",
                     &[json!(now_string()), json!(task_id)],
@@ -2703,11 +2879,17 @@ async fn run_engine(
                 let task_remaining_secs = {
                     let budget = budget_snapshot(&st, task_id, started.elapsed().as_secs());
                     let minute_budget = budget["minuteBudget"].as_i64().unwrap_or(0);
-                    if minute_budget > 0 {
+                    let mut rem = if minute_budget > 0 {
                         (minute_budget * 60 - started.elapsed().as_secs() as i64).max(1)
                     } else {
                         0
+                    };
+                    if deadline_at_ms > 0 {
+                        let wall_rem =
+                            ((deadline_at_ms - ruoyi_core::time::now_millis()) / 1000).max(1);
+                        rem = if rem > 0 { rem.min(wall_rem) } else { wall_rem };
                     }
+                    rem
                 };
                 stream::iter(prepared.into_iter().map(|(worker, intent)| {
                     let st = st.clone();
@@ -2839,7 +3021,7 @@ async fn run_engine(
                         stopped = true;
                         break 'outer;
                     }
-                    if timeout_s > 0 && started.elapsed().as_secs() as i64 > timeout_s {
+                    if deadline_at_ms > 0 && ruoyi_core::time::now_millis() >= deadline_at_ms {
                         final_status = "timeout";
                         stop_reason = "timeout_seconds".into();
                         record_activity(
@@ -2939,6 +3121,45 @@ async fn run_engine(
             max_rounds,
         );
         if let Some((reason, detail)) = settle {
+            if autopilot && !all_met_after && round < max_rounds && autopilot_rounds < 3 {
+                // autopilot 续跑在主循环内部真正生效：归零空闲计数，把未达成目标清单作为强制 trigger
+                // 投递给下一轮 plan_round（由 consume_hints 作为非 steer 全局 hint 消费），真正派意图执行。
+                autopilot_rounds += 1;
+                idle_rounds = 0;
+                let unmet_titles: Vec<String> = gate_after
+                    .iter()
+                    .filter(|g| !g.met)
+                    .map(|g| g.title.clone())
+                    .collect();
+                let hint_text = format!(
+                    "【autopilot 强制续跑 · 第 {autopilot_rounds}/3 次补充】以下目标尚未达成，下一轮必须围绕未达成目标拆解并派发新的补充验证意图（不要重复已失败方向）：{}",
+                    unmet_titles.join("；")
+                );
+                let _ = state.db.insert(
+                    "biz_task_hint",
+                    &[
+                        ("task_id", json!(task_id)),
+                        ("kind", json!("planner_hint")),
+                        ("content", json!(hint_text)),
+                        ("actor", json!("autopilot")),
+                        ("consumed", json!(0)),
+                        ("create_time", json!(now_string())),
+                    ],
+                );
+                state.wake_task(task_id);
+                record_activity(
+                    &state,
+                    task_id,
+                    "autopilot_followup",
+                    "planner",
+                    &format!(
+                        "autopilot 继续在循环内推进未达成目标（第 {autopilot_rounds}/3 轮补充验证）：{}",
+                        unmet_titles.join("、")
+                    ),
+                    json!({ "round": round, "autopilotRound": autopilot_rounds, "unmet": unmet_titles }),
+                );
+                continue 'outer;
+            }
             if all_met_after {
                 stop_reason = reason.to_string();
             } else {
@@ -3060,28 +3281,6 @@ async fn run_engine(
         };
         if !all_met && stop_reason.is_empty() {
             stop_reason = "goals_unmet".into();
-        }
-        if autopilot && !all_met && round < max_rounds && final_status == "completed" {
-            let unmet: Vec<String> = gate
-                .iter()
-                .filter(|g| !g.met)
-                .map(|g| g.title.clone())
-                .collect();
-            let _ = state.db.create_intent(&Intent {
-                task_id,
-                summary: format!("补充验证未达成目标：{}", unmet.join("；")),
-                state: "done".into(),
-                worker: "worker-autopilot".into(),
-                ..Default::default()
-            });
-            record_activity(
-                &state,
-                task_id,
-                "autopilot_followup",
-                "planner",
-                &format!("autopilot 补充验证未达成目标：{}", unmet.join("、")),
-                json!({ "unmet": unmet }),
-            );
         }
         *handle.phase.lock() = "reporting".into();
         let synced = crate::report_sync::sync_task_report(&state, task_id, "reporter");

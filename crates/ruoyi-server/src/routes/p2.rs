@@ -9,7 +9,7 @@ use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
-use ruoyi_core::crypto::{seal_secret, sha256_hex};
+use ruoyi_core::crypto::sha256_hex;
 use ruoyi_core::response::{ApiError, RuoYi};
 use ruoyi_core::time::now_string;
 use ruoyi_store::db::parse_ids;
@@ -712,7 +712,7 @@ pub async fn egress_ssh_add(
     let sealed = if secret_plain.is_empty() {
         String::new()
     } else {
-        seal_secret(state.config.jwt_secret.as_bytes(), &secret_plain)
+        crate::datakey::seal_data(&state.config, &secret_plain)
     };
     let id = state
         .db

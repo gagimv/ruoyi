@@ -251,7 +251,14 @@ pub async fn execute_task_pipeline(
 
     // ---------- 4. 写回：资产 / 意图 / 目标 / 漏洞与证据 ----------
     ensure_assets(state, task)?;
-    let findings = ensure_findings(state, task, &report.final_text, tier, &mut babel_messages)?;
+    let findings = ensure_findings(
+        state,
+        task,
+        &report.final_text,
+        tier,
+        &mut babel_messages,
+        true,
+    )?;
     finalize_intents_and_goals(state, task_id, &goal_text)?;
 
     // ---------- 5. Reporter：中文报告（BabelTele report 豁免通道） ----------
@@ -390,6 +397,7 @@ pub(crate) fn ensure_findings(
     final_text: &str,
     _tier: Tier,
     babel_messages: &mut usize,
+    used_mock_provider: bool,
 ) -> Result<Vec<Finding>, ApiError> {
     let existing = state
         .db
@@ -398,9 +406,9 @@ pub(crate) fn ensure_findings(
     if !existing.is_empty() {
         return Ok(existing);
     }
-    // 真实执行模式绝不伪造漏洞：没有 findings 就如实返回空，漏洞只能由 Agent 通过
-    // report_finding 工具登记（带证据与流量绑定）。仅测试/演示允许 mock 时保留演示数据。
-    if !state.config.allow_mock_execution {
+    // 真实 LLM 执行绝不伪造漏洞：只有本次确实运行 MockProvider（used_mock_provider）
+    // 且全局显式允许 Mock 时才生成演示漏洞；全局开关本身不再把假漏洞写进真实 LLM 任务。
+    if !used_mock_provider || !state.config.allow_mock_execution {
         return Ok(Vec::new());
     }
     let assets = state.db.list_assets_by_task(task.task_id).map_err(db_err)?;

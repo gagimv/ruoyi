@@ -7,7 +7,6 @@
 use crate::state::{AppState, TunnelEntry};
 use crate::util::db_err;
 use base64::Engine as _;
-use ruoyi_core::crypto::open_secret;
 use ruoyi_core::response::ApiError;
 use ruoyi_core::time::{now_millis, now_string};
 use ruoyi_domain::Asset;
@@ -1384,7 +1383,7 @@ pub async fn tunnel_start(
     let secret = if sealed.is_empty() {
         String::new()
     } else {
-        open_secret(state.config.jwt_secret.as_bytes(), sealed).unwrap_or_default()
+        crate::datakey::open_data(&state.config, sealed).map_err(ApiError::warn)?
     };
 
     let mut args: Vec<String> = vec![

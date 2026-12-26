@@ -9,7 +9,7 @@ use super::*;
 use base64::Engine as _;
 use futures_util::stream::{self, StreamExt};
 use once_cell::sync::Lazy;
-use ruoyi_core::crypto::seal_secret;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
@@ -3336,7 +3336,14 @@ impl AgentToolExecutor {
                     stopped_reason = Some("concurrency_limited".into());
                     break 'users;
                 }
-                let receipt = match send_http_resilient(&spec, None, proxy.as_deref()).await {
+                let receipt = match ruoyi_harness::http::send_http_resilient_policy(
+                    &spec,
+                    None,
+                    proxy.as_deref(),
+                    !crate::routes::tools::strict_proxy_enabled(&self.state),
+                )
+                .await
+                {
                     Ok((r, fallback)) => {
                         if let Some(reason) = fallback {
                             if let Some(p) = proxy.as_deref() {
@@ -3436,7 +3443,7 @@ impl AgentToolExecutor {
             let user = matched_user.clone().unwrap_or_default();
             let pw = matched_password.clone().unwrap_or_default();
             matched_mask = Some(mask_secret(&pw));
-            let sealed = seal_secret(self.state.config.jwt_secret.as_bytes(), &pw);
+            let sealed = crate::datakey::seal_data(&self.state.config, &pw);
             match self.state.db.insert(
                 "biz_credential",
                 &[

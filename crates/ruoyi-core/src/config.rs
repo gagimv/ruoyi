@@ -21,13 +21,15 @@ pub struct AppConfig {
     pub data_dir: PathBuf,
     /// JWT 签名密钥
     pub jwt_secret: String,
+    /// 库内凭据密封独立数据密钥（env `RUOYI_DATA_KEY`；留空时自动生成并持久化到 `DATA_DIR/secret.key`）
+    pub data_enc_key: String,
     /// Token 有效期（分钟）
     pub token_expire_minutes: i64,
     /// 是否开启验证码
     pub captcha_enabled: bool,
     /// 默认 BabelTele 压缩档位（BT-L0..BT-L3）
     pub babeltele_tier: String,
-    /// 允许跨域的前端来源（逗号分隔；`*` 表示任意来源，默认 `*`，适配 Cloudflare Workers 前端）
+    /// 允许跨域的前端来源（逗号分隔白名单；默认空=同源不返回跨域 Allow-Origin；`*` 需显式配置）
     pub cors_origins: String,
     /// 对外公开的基础 URL（如 Cloudflare Tunnel 域名 `https://ruoyi-api.example.com`），用于拼接上传文件 URL；留空则按请求头推断
     pub public_base_url: String,
@@ -74,12 +76,12 @@ impl Default for AppConfig {
             pg_dsn: DEFAULT_PG_DSN.to_string(),
             pg_ssl_accept_invalid: false,
             data_dir: PathBuf::from("data"),
-            jwt_secret: "ruoyi-rust-jwt-secret-change-me-in-production-0123456789abcdef"
-                .to_string(),
+            jwt_secret: crate::crypto::DEFAULT_JWT_SECRET.to_string(),
+            data_enc_key: String::new(),
             token_expire_minutes: 720,
             captcha_enabled: true,
             babeltele_tier: "BT-L2".to_string(),
-            cors_origins: "*".to_string(),
+            cors_origins: String::new(),
             public_base_url: String::new(),
             admin_host_allow: String::new(),
             admin_path_prefix: String::new(),
@@ -132,6 +134,11 @@ impl AppConfig {
         if let Ok(v) = std::env::var("RUOYI_JWT_SECRET") {
             if !v.trim().is_empty() {
                 cfg.jwt_secret = v;
+            }
+        }
+        if let Ok(v) = std::env::var("RUOYI_DATA_KEY") {
+            if !v.trim().is_empty() {
+                cfg.data_enc_key = v.trim().to_string();
             }
         }
         if let Ok(v) = std::env::var("RUOYI_TOKEN_EXPIRE_MINUTES") {

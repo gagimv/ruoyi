@@ -226,6 +226,7 @@ async fn run_command(
         .spawn()
         .map_err(|e| format!("无法执行 {program}: {e}"))?;
     let pid = child.id();
+    let _ = pid;
     match tokio::time::timeout(Duration::from_secs(timeout_s), child.wait_with_output()).await {
         Ok(Ok(out)) => {
             let text = format!(

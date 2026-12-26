@@ -321,7 +321,7 @@ pub async fn task_chat(
     })))
 }
 
-/// POST /business/task/{task_id}/steer — 人工实时纠偏（注入 hint，下一轮规划/执行前消费）
+/// POST /business/task/{task_id}/steer — 人工实时纠偏（kind=hint 下一轮规划消费；kind=steer 在指定/下一个 worker 工具调用前精准投递）
 pub async fn task_steer(
     State(state): State<AppState>,
     Extension(user): Extension<CurrentUser>,
@@ -348,6 +348,7 @@ pub async fn task_steer(
                 ("task_id", json!(task_id)),
                 ("kind", json!(kind)),
                 ("content", json!(content)),
+                ("target_intent_id", json!(body_i64(&body, "intentId"))),
                 ("actor", json!(user.user_name)),
                 ("consumed", json!(0)),
                 ("create_time", json!(now_string())),
@@ -363,8 +364,9 @@ pub async fn task_steer(
             "人工纠偏（{kind}）：{}",
             crate::context::truncate_bytes(&content, 100)
         ),
-        json!({ "hintId": id }),
+        json!({ "hintId": id, "intentId": body_i64(&body, "intentId") }),
     );
+    state.wake_task(task_id);
     json_ok(RuoYi::ok_msg_data(
         "纠偏提示已注入",
         json!({ "hintId": id, "kind": kind }),
@@ -420,8 +422,9 @@ pub async fn task_broadcast(
             "任务广播：{}",
             crate::context::truncate_bytes(&content, 100)
         ),
-        json!({ "hintId": id }),
+        json!({ "hintId": id, "intentId": body_i64(&body, "intentId") }),
     );
+    state.wake_task(task_id);
     json_ok(RuoYi::ok_msg_data("广播已发送", json!({ "hintId": id })))
 }
 
@@ -677,10 +680,10 @@ pub async fn scope_policy_get(
         if m.is_empty() { "all".into() } else { m }
     };
     json_ok(RuoYi::ok_data(json!({
-        "mode": mode,
+        "mode": if mode.is_empty() { "off".into() } else { mode },
         "scopeEnforced": crate::routes::tools::scope_enforced(&state),
         "options": ["all", "covered", "off"],
-        "description": "all=Agent 申请即批准（默认，所有输入默认已授权）；covered=仅已覆盖/已登记资产自动批准；off=人工逐条审批。仅在 biz.scope.enforce=true 的严格模式下 scope 才会拦截发包"
+        "description": "all=HTTP 运营端申请即批准；covered=已覆盖/已登记资产给覆盖态 coverage（Agent 工具不自动获得授权）；off=人工逐条审批（默认）。Agent add_task_scope 一律落 pending 或 coverage，绝不自动获得授权谓词。仅在 biz.scope.enforce=true 时 scope 才会拦截发包"
     })))
 }
 

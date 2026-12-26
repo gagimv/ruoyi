@@ -1473,4 +1473,12 @@ CREATE TABLE IF NOT EXISTS biz_tool_override (
 -- Planner / 运营者显式指定的目标专家 Agent（空串表示交由 select_agent_for_intent 按内容路由）。
 ALTER TABLE biz_intent ADD COLUMN IF NOT EXISTS agent_key TEXT NOT NULL DEFAULT '';
 
+-- 2026-12-26 第一批：steer 精准投递、prove_goal 证明留痕、任务绝对墙钟
+ALTER TABLE biz_task_hint ADD COLUMN IF NOT EXISTS target_intent_id BIGINT NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS idx_biz_task_hint_intent ON biz_task_hint(task_id, kind, consumed, target_intent_id);
+ALTER TABLE biz_goal ADD COLUMN IF NOT EXISTS proved_at TEXT NOT NULL DEFAULT '';
+ALTER TABLE biz_goal ADD COLUMN IF NOT EXISTS proof_evidence TEXT NOT NULL DEFAULT '';
+ALTER TABLE biz_task ADD COLUMN IF NOT EXISTS first_run_at BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE biz_task ADD COLUMN IF NOT EXISTS deadline_at BIGINT NOT NULL DEFAULT 0;
+
 "#;

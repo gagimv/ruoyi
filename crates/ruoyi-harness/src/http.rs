@@ -251,6 +251,17 @@ pub async fn send_http_resilient(
     cookie_header: Option<&str>,
     proxy: Option<&str>,
 ) -> Result<(HttpReceipt, Option<String>), String> {
+    send_http_resilient_policy(spec, cookie_header, proxy, true).await
+}
+
+/// 带严格出口策略的 HTTP 发送：`allow_direct_fallback = false` 时，代理连接失败或代理层错误
+/// 一律返回 `[egress_strict]` 错误，绝不直连泄露真实出口 IP。
+pub async fn send_http_resilient_policy(
+    spec: &HttpRequestSpec,
+    cookie_header: Option<&str>,
+    proxy: Option<&str>,
+    allow_direct_fallback: bool,
+) -> Result<(HttpReceipt, Option<String>), String> {
     let Some(p) = proxy.filter(|p| !p.trim().is_empty()) else {
         return send_http(spec, cookie_header, None)
             .await
@@ -260,6 +271,11 @@ pub async fn send_http_resilient(
         Ok(r) if !looks_like_proxy_failure(&r) => Ok((r, None)),
         Ok(r) => {
             let reason = format!("出口代理 {p} 返回疑似代理层错误 HTTP {}", r.status_code);
+            if !allow_direct_fallback {
+                return Err(format!(
+                    "[egress_strict] 出口代理不可用，已按严格出口策略拒绝直连：{reason}"
+                ));
+            }
             match send_http(spec, cookie_header, None).await {
                 Ok(d) => Ok((d, Some(reason))),
                 Err(e) => Err(format!("{reason}；直连重试失败: {e}")),
@@ -267,6 +283,11 @@ pub async fn send_http_resilient(
         }
         Err(e) => {
             let reason = format!("出口代理 {p} 请求失败: {e}");
+            if !allow_direct_fallback {
+                return Err(format!(
+                    "[egress_strict] 出口代理不可用，已按严格出口策略拒绝直连：{reason}"
+                ));
+            }
             match send_http(spec, cookie_header, None).await {
                 Ok(d) => Ok((d, Some(reason))),
                 Err(e2) => Err(format!("{reason}；直连重试失败: {e2}")),

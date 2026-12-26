@@ -120,6 +120,12 @@ pub async fn engine_stop(
     Path(task_id): Path<i64>,
 ) -> ApiResp {
     require(&user, "business:task:edit")?;
+    crate::engine::cancel_task_running_intents(&state, task_id);
+    let _ = state.db.execute(
+        "UPDATE biz_intent SET state = 'stopped', stop_reason = 'operator_stop', update_time = ? WHERE task_id = ? AND state IN ('claimed','running')",
+        &[json!(ruoyi_core::time::now_string()), json!(task_id)],
+    );
+    state.wake_task(task_id);
     if state.engine.stop(task_id) {
         crate::engine::record_activity(
             &state,

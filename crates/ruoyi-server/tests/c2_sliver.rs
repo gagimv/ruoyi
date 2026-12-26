@@ -481,7 +481,7 @@ async fn callback_listener_capture_and_agent_tools() {
     );
 
     // ---------------- Agent 工具与契约守卫（Contract-1） ----------------
-    // sliver_* 属于 FORCED_READONLY_TOOLS：即使 Agent 配置了受限 enabled_tools 白名单也应在 Schema 与运行期允许。
+    // sliver_* 不强制补齐到受限白名单（避免非 C2 专家浪费 schema token）；在白名单显式包含时可用。
     state
         .db
         .insert(
@@ -495,14 +495,38 @@ async fn callback_listener_capture_and_agent_tools() {
         )
         .expect("insert biz_agent");
     let restricted_specs = ruoyi_server::routes::p1::agent_tool_specs(&state, "sliver-test-agent");
+    let restricted_allowed =
+        ruoyi_server::agent_contract::agent_base_allowed_names(&state, "sliver-test-agent", None);
     for t in ["sliver_status", "sliver_recipe", "sliver_profile"] {
         assert!(
-            restricted_specs
+            !restricted_specs
                 .iter()
                 .any(|s| s.pointer("/function/name").and_then(|v| v.as_str()) == Some(t)),
-            "受限白名单 Agent 仍应看到强制只读工具 {t}"
+            "受限白名单未包含 {t} 时不应强制展示 {t}"
         );
+        assert!(!restricted_allowed.contains(t));
     }
+    assert!(
+        !restricted_allowed.contains("bash"),
+        "白名单不含 bash 时绝不能允许 bash"
+    );
+    assert!(
+        !restricted_specs
+            .iter()
+            .any(|s| s.pointer("/function/name").and_then(|v| v.as_str()) == Some("bash"))
+    );
+    // 显式加入白名单后立即可见可用
+    state
+        .db
+        .execute(
+            "UPDATE biz_agent SET enabled_tools = ? WHERE agent_key = 'sliver-test-agent'",
+            &[json!(r#"["http_request","bash","sliver_status"]"#)],
+        )
+        .unwrap();
+    let explicit_allowed =
+        ruoyi_server::agent_contract::agent_base_allowed_names(&state, "sliver-test-agent", None);
+    assert!(explicit_allowed.contains("bash") && explicit_allowed.contains("sliver_status"));
+    // worker 默认 enabled_tools=[]（未限制）仍可见 sliver_*
     let specs = ruoyi_server::routes::p1::agent_tool_specs(&state, "worker");
     let names: Vec<&str> = specs
         .iter()

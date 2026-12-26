@@ -18,6 +18,10 @@ fn derive_key(config: &AppConfig) -> [u8; 32] {
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| config.jwt_secret.clone());
+    key_from_raw(&raw)
+}
+
+fn key_from_raw(raw: &str) -> [u8; 32] {
     let h = sha256_hex(raw.as_bytes());
     let mut k = [0u8; 32];
     for (i, b) in k.iter_mut().enumerate() {
@@ -67,13 +71,29 @@ pub fn decrypt(config: &AppConfig, stored: &str) -> String {
     if nonce_bytes.len() != 12 {
         return String::new();
     }
-    let key = derive_key(config);
-    let cipher = Aes256Gcm::new_from_slice(&key).expect("aes key");
-    let nonce = Nonce::from_slice(&nonce_bytes);
-    match cipher.decrypt(nonce, ct.as_slice()) {
-        Ok(pt) => String::from_utf8(pt).unwrap_or_default(),
-        Err(_) => String::new(),
+    // 依次尝试：当前主密钥（RUOYI_SECRET_KEY 或当前 jwt_secret）、当前 jwt_secret 派生密钥、
+    // 历史默认 jwt_secret 派生密钥。保证轮换 RUOYI_JWT_SECRET 或配置 RUOYI_SECRET_KEY 后，
+    // 存量 enc:v1: 密文（如 LLM 通道 api_key）仍可解密，绝不静默丢 Key。
+    let mut keys: Vec<[u8; 32]> = vec![derive_key(config)];
+    for raw in [
+        config.jwt_secret.as_str(),
+        ruoyi_core::crypto::DEFAULT_JWT_SECRET,
+    ] {
+        let k = key_from_raw(raw);
+        if !keys.contains(&k) {
+            keys.push(k);
+        }
     }
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    for key in &keys {
+        let cipher = Aes256Gcm::new_from_slice(key).expect("aes key");
+        if let Ok(pt) = cipher.decrypt(nonce, ct.as_slice()) {
+            if let Ok(s) = String::from_utf8(pt) {
+                return s;
+            }
+        }
+    }
+    String::new()
 }
 
 /// 判断配置键是否属于敏感键（命中即加密落库 / 返回脱敏）。

@@ -36,7 +36,7 @@ pub use guard::{Guard, GuardResult, JsonEquals, Receipt, local_guard};
 pub use http::{
     HttpReceipt, HttpRequestSpec, build_login_body, cookie_header, host_min_interval_ms,
     host_of_url, host_wait_url, looks_like_proxy_failure, merge_set_cookies, send_http,
-    send_http_resilient, set_host_min_interval_ms,
+    send_http_resilient, send_http_resilient_policy, set_host_min_interval_ms,
 };
 pub use meter::{CostEstimate, LedgerEntry, TokenLedger, Usage};
 pub use provider::{

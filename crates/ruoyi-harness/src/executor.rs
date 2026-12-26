@@ -73,6 +73,15 @@ impl ToolExecutor for BashExecutor {
                 c
             }
         };
+        if let Some(env_obj) = arguments.get("env").and_then(|v| v.as_object()) {
+            for (k, v) in env_obj {
+                if k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    if let Some(val) = v.as_str() {
+                        cmd.env(k, val);
+                    }
+                }
+            }
+        }
         cmd.current_dir(&self.workdir);
         cmd.kill_on_drop(true);
         cmd.stdout(std::process::Stdio::piped())

@@ -66,6 +66,8 @@ pub struct RunOptions {
     pub dynamic_tools: Option<DynamicToolsProvider>,
     /// 完整替换默认运行时系统提示（Planner/MainAgent 等非 bash 角色工具循环使用）。
     pub system_override: Option<String>,
+    /// 外部取消信号（kill_work / 任务停止 / 超时取消）：触发后立即中止模型请求与正在执行的工具。
+    pub cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 /// 动态工具 Schema 提供者：每回合在模型调用前重新求值，与基础工具按名称去重后下发。
@@ -116,6 +118,7 @@ impl RunOptions {
             max_duration_secs: 0,
             dynamic_tools: None,
             system_override: None,
+            cancel_rx: None,
         }
     }
     pub fn with_system_override(mut self, s: impl Into<String>) -> Self {
@@ -124,6 +127,11 @@ impl RunOptions {
     }
     pub fn with_bash_enabled(mut self, on: bool) -> Self {
         self.bash_enabled = on;
+        self
+    }
+
+    pub fn with_cancel_receiver(mut self, rx: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.cancel_rx = Some(rx);
         self
     }
     pub fn with_max_duration_secs(mut self, secs: u64) -> Self {
@@ -206,6 +214,30 @@ pub struct RunReport {
 }
 
 pub struct HarnessRuntime;
+
+fn cancel_requested(opts: &RunOptions) -> bool {
+    opts.cancel_rx
+        .as_ref()
+        .map(|rx| *rx.borrow())
+        .unwrap_or(false)
+}
+
+async fn wait_cancelled(rx: &Option<tokio::sync::watch::Receiver<bool>>) {
+    let Some(rx) = rx else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    let mut r = rx.clone();
+    loop {
+        if *r.borrow_and_update() {
+            return;
+        }
+        if r.changed().await.is_err() {
+            std::future::pending::<()>().await;
+            return;
+        }
+    }
+}
 
 impl HarnessRuntime {
     /// 运行极简 harness 循环。
@@ -294,8 +326,13 @@ impl HarnessRuntime {
         }
         merge_unique_tools(&mut base_tools, opts.extra_tools.iter().cloned());
         let mut timed_out = false;
+        let mut cancelled = false;
 
-        while turns < opts.max_turns {
+        'turn_loop: while turns < opts.max_turns {
+            if cancel_requested(opts) {
+                cancelled = true;
+                break;
+            }
             if opts.max_duration_secs > 0 && started.elapsed().as_secs() >= opts.max_duration_secs {
                 timed_out = true;
                 break;
@@ -361,23 +398,29 @@ impl HarnessRuntime {
                         }],
                     );
                     let t0 = Instant::now();
-                    let receipt = match execute_with_budget(
-                        executor,
-                        &call_id,
-                        &cand.tool,
-                        &cand.arguments,
-                        opts,
-                        started,
-                    )
-                    .await
-                    {
-                        Ok(r) => r,
-                        Err(_) => {
-                            timed_out = true;
-                            let r = timeout_receipt(&call_id, &cand.tool);
-                            transcript.append_tool(&call_id, &cand.tool, format_receipt(&r));
+                    let receipt = tokio::select! {
+                        res = execute_with_budget(
+                            executor,
+                            &call_id,
+                            &cand.tool,
+                            &cand.arguments,
+                            opts,
+                            started,
+                        ) => match res {
+                            Ok(r) => r,
+                            Err(_) => {
+                                timed_out = true;
+                                let r = timeout_receipt(&call_id, &cand.tool);
+                                transcript.append_tool(&call_id, &cand.tool, format_receipt(&r));
+                                let _ = transcript.save();
+                                break;
+                            }
+                        },
+                        _ = wait_cancelled(&opts.cancel_rx) => {
+                            cancelled = true;
+                            transcript.append_tool(&call_id, &cand.tool, "[cancelled] 意图已被终止".to_string());
                             let _ = transcript.save();
-                            break;
+                            break 'turn_loop;
                         }
                     };
                     if let Some(obs) = &opts.observer {
@@ -468,19 +511,30 @@ impl HarnessRuntime {
                 );
             }
             let t_model = Instant::now();
-            let resp = match remaining_budget(opts, started) {
-                Some(d) if d.is_zero() => {
-                    timed_out = true;
-                    break;
+            let model_call = async {
+                match remaining_budget(opts, started) {
+                    Some(d) if d.is_zero() => Err(None),
+                    Some(d) => match tokio::time::timeout(d, provider.complete(req)).await {
+                        Ok(Ok(resp)) => Ok(resp),
+                        Ok(Err(e)) => Err(Some(e)),
+                        Err(_) => Err(None),
+                    },
+                    None => provider.complete(req).await.map_err(Some),
                 }
-                Some(d) => match tokio::time::timeout(d, provider.complete(req)).await {
-                    Ok(r) => r?,
-                    Err(_) => {
+            };
+            let resp = tokio::select! {
+                res = model_call => match res {
+                    Ok(r) => r,
+                    Err(None) => {
                         timed_out = true;
                         break;
                     }
+                    Err(Some(e)) => return Err(e),
                 },
-                None => provider.complete(req).await?,
+                _ = wait_cancelled(&opts.cancel_rx) => {
+                    cancelled = true;
+                    break;
+                }
             };
             if let Some(obs) = &opts.observer {
                 obs(
@@ -597,20 +651,26 @@ impl HarnessRuntime {
                     tc.id.clone()
                 };
                 let t_tool = Instant::now();
-                let receipt = match execute_with_budget(
-                    executor,
-                    &call_id,
-                    &tc.name,
-                    &tc.arguments,
-                    opts,
-                    started,
-                )
-                .await
-                {
-                    Ok(r) => r,
-                    Err(_) => {
-                        timed_out = true;
-                        timeout_receipt(&call_id, &tc.name)
+                let receipt = tokio::select! {
+                    res = execute_with_budget(
+                        executor,
+                        &call_id,
+                        &tc.name,
+                        &tc.arguments,
+                        opts,
+                        started,
+                    ) => match res {
+                        Ok(r) => r,
+                        Err(_) => {
+                            timed_out = true;
+                            timeout_receipt(&call_id, &tc.name)
+                        }
+                    },
+                    _ = wait_cancelled(&opts.cancel_rx) => {
+                        cancelled = true;
+                        transcript.append_tool(&call_id, &tc.name, "[cancelled] 意图已被终止".to_string());
+                        let _ = transcript.save();
+                        break 'turn_loop;
                     }
                 };
                 let preview = preview_from_args(&tc.arguments);
@@ -773,7 +833,12 @@ impl HarnessRuntime {
         // 收尾回合（对齐原版 settlement）：步数耗尽/无增量收尾时若没有最终答复，
         // 再给模型一次总结机会（禁止工具调用），把已确认结论写进 final_text。
         let finished_normally = !final_text.is_empty();
-        if final_text.is_empty() {
+        if cancelled {
+            // 被终止（kill_work / 任务停止）时立即退出，不再额外发起收尾模型调用烧 token。
+            if final_text.is_empty() {
+                final_text = last_assistant_text.clone();
+            }
+        } else if final_text.is_empty() {
             if idle_stopped {
                 final_text = last_assistant_text.clone();
             } else {
@@ -852,7 +917,9 @@ impl HarnessRuntime {
                 }
             }
         }
-        let status = if timed_out {
+        let status = if cancelled {
+            "cancelled"
+        } else if timed_out {
             "timeout"
         } else if idle_stopped {
             "idle_stop"

@@ -10,7 +10,7 @@ use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
-use ruoyi_core::crypto::{open_secret, seal_secret, sha256_hex};
+use ruoyi_core::crypto::sha256_hex;
 use ruoyi_core::response::{ApiError, RuoYi};
 use ruoyi_core::time::now_string;
 use ruoyi_domain::{
@@ -287,6 +287,29 @@ pub fn scope_guard(state: &AppState, task_id: i64, url_or_host: &str) -> Result<
 
 /// 全局出口代理：优先取设置页保存的 `biz.egress.global_proxy`，其次取启动期环境变量
 /// `RUOYI_GLOBAL_PROXY`（部署时指向本机 ProxyCat 代理池）。仅当代理池 `biz_proxy` 为空时生效。
+/// 出口严格代理开关（`biz.egress.strict_proxy` / `RUOYI_EGRESS_STRICT_PROXY`，默认 true）：
+/// 显式配置了代理（代理池或全局代理）但代理不可达时，禁止自动回退直连泄露真实出口 IP。
+pub fn strict_proxy_enabled(state: &AppState) -> bool {
+    if let Ok(v) = std::env::var("RUOYI_EGRESS_STRICT_PROXY") {
+        let t = v.trim();
+        if t == "1" || t.eq_ignore_ascii_case("true") {
+            return true;
+        }
+        if t == "0" || t.eq_ignore_ascii_case("false") {
+            return false;
+        }
+    }
+    state
+        .settings
+        .lock()
+        .get("biz.egress.strict_proxy")
+        .map(|v| {
+            let t = v.trim();
+            !(t == "false" || t == "0" || t.eq_ignore_ascii_case("off"))
+        })
+        .unwrap_or(true)
+}
+
 pub fn global_proxy(state: &AppState) -> Option<String> {
     let stored = state
         .settings
@@ -499,9 +522,20 @@ pub fn evaluate_action(
                 .map_err(db_err)?
             {
                 if row["state"].as_str() == Some("approved") && row["h"].as_str() == Some(payload_hash.as_str()) && row["tid"].as_i64() == Some(task_id) {
-                    let _ = state
+                    let affected = state
                         .db
-                        .execute("UPDATE biz_intercept_pending SET state = 'consumed', decided_at = ? WHERE pending_id = ?", &[json!(now_string()), json!(aid)]);
+                        .execute("UPDATE biz_intercept_pending SET state = 'consumed', decided_at = ? WHERE pending_id = ? AND state = 'approved' AND payload_hash = ? AND task_id = ?", &[json!(now_string()), json!(aid), json!(payload_hash), json!(task_id)])
+                        .unwrap_or(0);
+                    if affected != 1 {
+                        return Ok(EvalOutcome {
+                            action: "ask".into(),
+                            layer,
+                            rule_id,
+                            rule_name,
+                            reason: format!("审批票据 #{aid} 已被并发请求消费或失效，请重新申请审批"),
+                            pending_id: None,
+                        });
+                    }
                     return Ok(EvalOutcome {
                         action: "allow".into(),
                         layer: "approval".into(),
@@ -1882,7 +1916,7 @@ pub async fn credential_add(
         return Err(ApiError::bad_request("taskId 与凭据名称不能为空"));
     }
     let secret_plain = body_str(&body, "secret");
-    let sealed = seal_secret(state.config.jwt_secret.as_bytes(), &secret_plain);
+    let sealed = crate::datakey::seal_data(&state.config, &secret_plain);
     let id = state
         .db
         .insert(
@@ -1927,7 +1961,7 @@ pub async fn credential_edit(
     if !secret.is_empty() && !secret.contains("****") {
         cols.push((
             "secret",
-            json!(seal_secret(state.config.jwt_secret.as_bytes(), &secret)),
+            json!(crate::datakey::seal_data(&state.config, &secret)),
         ));
     }
     state
@@ -1968,7 +2002,15 @@ pub async fn credential_check(
     let task_id = row["taskId"].as_i64().unwrap_or(0);
     let username = row["username"].as_str().unwrap_or("").to_string();
     let sealed = row["secret"].as_str().unwrap_or("");
-    let password = open_secret(state.config.jwt_secret.as_bytes(), sealed).unwrap_or_default();
+    let password = crate::datakey::open_row_secret(
+        &state.config,
+        &state.db,
+        "biz_credential",
+        "credential_id",
+        credential_id,
+        sealed,
+    )
+    .map_err(ApiError::warn)?;
     let url = {
         let u = row["loginUrl"].as_str().unwrap_or("").to_string();
         if u.is_empty() {

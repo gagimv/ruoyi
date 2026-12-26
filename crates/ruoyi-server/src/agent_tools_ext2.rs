@@ -1739,13 +1739,15 @@ impl AgentToolExecutor {
         let role = c["role"].as_str().unwrap_or("").to_lowercase();
         let username = c["username"].as_str().unwrap_or("").to_string();
         let sealed = c["secret"].as_str().unwrap_or("");
-        let opened =
-            open_secret(self.state.config.jwt_secret.as_bytes(), sealed).unwrap_or_default();
-        let secret = if opened.is_empty() {
-            sealed.to_string()
-        } else {
-            opened
-        };
+        let cred_pk = c["id"].as_i64().unwrap_or(0);
+        let secret = crate::datakey::open_row_secret(
+            &self.state.config,
+            &self.state.db,
+            "biz_credential",
+            "credential_id",
+            cred_pk,
+            sealed,
+        )?;
         let secret_trim = secret.trim();
         if secret_trim.is_empty() {
             return Err("凭据 secret 为空".into());

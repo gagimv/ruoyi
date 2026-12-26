@@ -107,9 +107,7 @@ fn decrypt_row(state: &AppState, table: &str, row: &mut Value, failures: &mut u6
             if seal_secret_col(table, k) {
                 if let Value::String(s) = v {
                     if !s.is_empty() && !crate::secret::is_encrypted(s) {
-                        if let Some(plain) =
-                            ruoyi_core::crypto::open_secret(state.config.jwt_secret.as_bytes(), s)
-                        {
+                        if let Ok((plain, _)) = crate::datakey::open_data_ex(&state.config, s) {
                             *s = plain;
                             changed = true;
                         }

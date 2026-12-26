@@ -989,8 +989,17 @@ pub async fn agent_visibility_get(
         .unwrap_or_default();
     let mcp = state.db.query_json("SELECT server_id AS serverId, name, transport, status, tool_count AS toolCount FROM biz_mcp_server ORDER BY server_id", &[]).unwrap_or_default();
     let host_inv = crate::hostenv::warm_cache(&state).await;
-    let mut always_tools: Vec<String> = vec!["bash".to_string(), "search_tools".to_string()];
+    let mut always_tools: Vec<String> = vec!["search_tools".to_string()];
     always_tools.extend(FORCED_READONLY_TOOLS.iter().map(|s| s.to_string()));
+    let et = &a["enabledTools"];
+    if et.as_array().map(|arr| arr.is_empty()).unwrap_or(true)
+        || et
+            .as_array()
+            .map(|arr| arr.iter().any(|v| v.as_str() == Some("bash")))
+            .unwrap_or(false)
+    {
+        always_tools.insert(0, "bash".to_string());
+    }
     json_ok(RuoYi::ok_data(json!({
         "agentKey": key,
         "enabledTools": a["enabledTools"],
@@ -1240,9 +1249,6 @@ pub const FORCED_READONLY_TOOLS: &[&str] = &[
     "get_vuln",
     "search_recent_critical",
     "get_poc",
-    "sliver_status",
-    "sliver_recipe",
-    "sliver_profile",
 ];
 
 /// 按 Agent 配置装配领域工具集（与运行期 `agent_policy_allows` 共用同一允许集合来源 `agent_base_allowed_names`）：

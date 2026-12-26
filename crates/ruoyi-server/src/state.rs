@@ -63,6 +63,10 @@ pub struct AppState {
     pub vulnintel_started_at: Arc<AtomicU64>,
     /// 引擎并发队列（等待空闲槽位的任务 ID，FIFO）
     pub engine_queue: Arc<Mutex<Vec<i64>>>,
+    /// 运行中意图取消信号表（intent_id -> watch::Sender<bool>）；kill_work / 任务停止立即触发取消。
+    pub intent_cancels: Arc<Mutex<HashMap<i64, tokio::sync::watch::Sender<bool>>>>,
+    /// 任务级唤醒信号（worker 产出新 finding/fact、steer 写入、审批通过时唤醒引擎外层调度）。
+    pub task_wake: Arc<Mutex<HashMap<i64, Arc<tokio::sync::Notify>>>>,
     /// 当前实例标识（任务租约 lease_owner，用于跨实例接棒恢复判定）
     pub instance_id: String,
     /// 后台调度循环是否已启动
@@ -176,6 +180,8 @@ impl AppState {
             vulnintel_phase: Arc::new(Mutex::new(String::new())),
             vulnintel_started_at: Arc::new(AtomicU64::new(0)),
             engine_queue: Arc::new(Mutex::new(Vec::new())),
+            intent_cancels: Arc::new(Mutex::new(HashMap::new())),
+            task_wake: Arc::new(Mutex::new(HashMap::new())),
             instance_id: format!("inst-{}", uuid::Uuid::new_v4().simple()),
             scheduler_started: Arc::new(AtomicBool::new(false)),
             login_rl: Arc::new(Mutex::new(HashMap::new())),
@@ -796,5 +802,48 @@ impl TokenStore {
         let n = self.db.count("sys_session", "", &[]).unwrap_or(0) as usize;
         let _ = self.db.delete_where("sys_session", "1=1", &[]);
         n
+    }
+}
+
+impl AppState {
+    /// 注册运行中意图的取消接收端（execute_intent 开始时调用）。
+    pub fn register_intent_cancel(&self, intent_id: i64) -> tokio::sync::watch::Receiver<bool> {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        self.intent_cancels.lock().insert(intent_id, tx);
+        rx
+    }
+
+    pub fn unregister_intent_cancel(&self, intent_id: i64) {
+        self.intent_cancels.lock().remove(&intent_id);
+    }
+
+    /// 触发指定意图的运行期取消信号；返回是否命中本进程运行表。
+    pub fn cancel_intent(&self, intent_id: i64) -> bool {
+        let m = self.intent_cancels.lock();
+        if let Some(tx) = m.get(&intent_id) {
+            let _ = tx.send(true);
+            return true;
+        }
+        false
+    }
+
+    pub fn intent_cancel_flag(&self, intent_id: i64) -> bool {
+        self.intent_cancels
+            .lock()
+            .get(&intent_id)
+            .map(|tx| *tx.borrow())
+            .unwrap_or(false)
+    }
+
+    /// 任务级唤醒器（不存在则创建）。
+    pub fn task_notifier(&self, task_id: i64) -> Arc<tokio::sync::Notify> {
+        let mut m = self.task_wake.lock();
+        m.entry(task_id)
+            .or_insert_with(|| Arc::new(tokio::sync::Notify::new()))
+            .clone()
+    }
+
+    pub fn wake_task(&self, task_id: i64) {
+        self.task_notifier(task_id).notify_waiters();
     }
 }

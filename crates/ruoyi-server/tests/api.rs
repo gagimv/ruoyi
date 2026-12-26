@@ -1498,7 +1498,35 @@ async fn task_attachment_upload_moves_into_workspace() {
 #[tokio::test]
 async fn tunnel_cors_and_session_persistence() {
     let _guard = lock_tests();
-    let (state, dir) = test_state();
+    let (mut state, dir) = test_state();
+    // P0-2：默认 CORS 同源（不回 ACAO）；跨源 Workers 前端需显式配置白名单
+    let default_app = build_router(state.clone());
+    let preflight_req = || {
+        Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/business/task/list")
+            .header("Origin", "https://ruoyi-console.example.workers.dev")
+            .header("Access-Control-Request-Method", "GET")
+            .header(
+                "Access-Control-Request-Headers",
+                "authorization,content-type",
+            )
+            .body(Body::empty())
+            .unwrap()
+    };
+    let def_resp = default_app.clone().oneshot(preflight_req()).await.unwrap();
+    assert!(
+        def_resp
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .is_empty(),
+        "默认 CORS 必须为同源（不返回 Access-Control-Allow-Origin）"
+    );
+    let mut cfg = (*state.config).clone();
+    cfg.cors_origins = "https://ruoyi-console.example.workers.dev".into();
+    state.config = std::sync::Arc::new(cfg);
     let app = build_router(state.clone());
     let token = login(&app, "admin", "admin123").await;
 

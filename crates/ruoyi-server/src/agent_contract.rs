@@ -231,7 +231,7 @@ pub fn defaults_for_tool(
 /// Agent 基础允许工具名集合（Schema 装配与 `execute_raw` 运行期门禁共用同一来源）。
 /// - `enabled_tools` 为空：全部启用中的领域工具 + 启用中的自定义工具；
 /// - `enabled_tools` 非空：仅白名单内且存在于目录/未全局停用的工具（**不再**因为过滤结果为空就回退全量）；
-/// - 始终附加启用的强制只读工具、`bash`（未全局停用时）与 `search_tools`；
+/// - 附加启用的核心强制只读工具与 `search_tools`；`bash` 仅在 `enabled_tools` 为空（未限制）或显式包含 `bash` 时加入；
 /// - MCP 可用服务非空（或已有技能解锁 MCP）时附加 `mcp_call` / `mcp_describe` / `refresh_mcp`。
 pub fn agent_base_allowed_names(
     state: &AppState,
@@ -271,7 +271,13 @@ pub fn agent_base_allowed_names(
             allowed.insert((*name).to_string());
         }
     }
-    if tool_globally_enabled(&overrides, "bash") {
+    // bash 是宿主命令执行入口：只有默认角色（enabled_tools 为空）或显式勾选 bash 的白名单角色才允许。
+    if tool_globally_enabled(&overrides, "bash")
+        && whitelist_permits(
+            enabled_tools.is_empty(),
+            enabled_tools.iter().any(|e| e == "bash"),
+        )
+    {
         allowed.insert("bash".to_string());
     }
     if tool_globally_enabled(&overrides, "search_tools") {

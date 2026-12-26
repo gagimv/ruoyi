@@ -14,7 +14,7 @@ use crate::state::AppState;
 use crate::util::db_err;
 use async_trait::async_trait;
 use regex::Regex;
-use ruoyi_core::crypto::{open_secret, sha256_hex};
+use ruoyi_core::crypto::sha256_hex;
 use ruoyi_core::time::{now_millis, now_string};
 use ruoyi_domain::scope::{extract_host, normalize_host};
 use ruoyi_domain::triage::normalize_traffic_role;
@@ -24,7 +24,6 @@ use ruoyi_domain::{
 };
 use ruoyi_harness::http::{
     HttpReceipt, HttpRequestSpec, build_login_body, cookie_header, merge_set_cookies,
-    send_http_resilient,
 };
 use ruoyi_harness::{BashExecutor, MockBashExecutor, Receipt, ToolExecutor};
 use serde_json::{Value, json};
@@ -768,7 +767,7 @@ fn scope_auto_approve(state: &AppState) -> String {
         .flatten()
         .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "all".into())
+        .unwrap_or_else(|| "off".into())
 }
 
 pub struct AgentToolExecutor {
@@ -848,10 +847,71 @@ impl AgentToolExecutor {
         command: &str,
         timeout_s: u64,
     ) -> Receipt {
-        let mut receipt = if self.real_bash && self.state.config.sandbox_enabled {
-            crate::sandbox::exec(&self.state, self.task_id, call_id, command, timeout_s).await
+        let strict_proxy = crate::routes::tools::strict_proxy_enabled(&self.state);
+        let picked_proxy = crate::routes::tools::pick_proxy(&self.state);
+        let mut proxy_env_obj = serde_json::Map::new();
+        let mut proxy_prefix = String::new();
+        let mut proxy_block_msg: Option<String> = None;
+        match &picked_proxy {
+            Err(pe) => {
+                if strict_proxy {
+                    proxy_block_msg = Some(format!(
+                        "[egress_strict] 出口代理池全部不可用/熔断，已拒绝 bash 直连执行（{}）",
+                        pe.msg
+                    ));
+                } else {
+                    record_activity(
+                        &self.state,
+                        self.task_id,
+                        "egress_fallback",
+                        &self.actor,
+                        &format!(
+                            "出口代理池不可用，bash 已绕过代理直连（出口 IP 已暴露给目标）：{}",
+                            pe.msg
+                        ),
+                        json!({ "reason": pe.msg, "exposedDirect": true }),
+                    );
+                }
+            }
+            Ok(Some(p)) if !p.trim().is_empty() => {
+                for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+                    proxy_env_obj.insert(k.to_string(), json!(p.trim()));
+                    proxy_prefix.push_str(&format!(
+                        "export {k}='{}'; ",
+                        p.trim().replace('\'', "'\''")
+                    ));
+                }
+            }
+            Ok(_) => {}
+        }
+        let sandbox_command = format!("{proxy_prefix}{command}");
+        let mut receipt = if proxy_block_msg.is_some() && self.real_bash {
+            let msg = proxy_block_msg.unwrap_or_default();
+            let host_short: String = command.chars().take(120).collect();
+            let _ = self
+                .state
+                .db
+                .insert_scope_violation(self.task_id, &host_short, &msg);
+            record_activity(
+                &self.state,
+                self.task_id,
+                "egress_strict_blocked",
+                &self.actor,
+                &msg,
+                json!({ "commandPreview": host_short }),
+            );
+            Receipt::new(call_id, tool, args, 1, "", &msg, 0)
+        } else if self.real_bash && self.state.config.sandbox_enabled {
+            crate::sandbox::exec(
+                &self.state,
+                self.task_id,
+                call_id,
+                &sandbox_command,
+                timeout_s,
+            )
+            .await
         } else if self.real_bash {
-            let exec_args = json!({ "command": command, "timeout_s": timeout_s });
+            let exec_args = json!({ "command": command, "timeout_s": timeout_s, "env": Value::Object(proxy_env_obj) });
             // 底层执行器只接受工具名 `bash`（bash 工具与自定义 command/script 工具共用真实 shell），
             // 回执工具名恢复为调用方工具名（自定义工具审计/追踪保留原名）。
             BashExecutor::new(&self.workdir)
@@ -2277,9 +2337,19 @@ impl AgentToolExecutor {
                 "[concurrency_limited] Program Profile 并发上限 {maxc}，请稍后重试"
             ));
         }
-        let receipt = match send_http_resilient(&spec, cookie.as_deref(), proxy.as_deref()).await {
+        let allow_fallback = !crate::routes::tools::strict_proxy_enabled(&self.state);
+        let mut direct_fallback_used = false;
+        let receipt = match ruoyi_harness::http::send_http_resilient_policy(
+            &spec,
+            cookie.as_deref(),
+            proxy.as_deref(),
+            allow_fallback,
+        )
+        .await
+        {
             Ok((r, fallback)) => {
                 if let Some(reason) = fallback {
+                    direct_fallback_used = true;
                     if let Some(p) = proxy.as_deref() {
                         record_proxy_failure(&self.state, p);
                     }
@@ -2288,8 +2358,10 @@ impl AgentToolExecutor {
                         self.task_id,
                         "egress_fallback",
                         &self.actor,
-                        &format!("出口代理不可用，已自动直连重试：{reason}"),
-                        json!({ "reason": reason, "url": &url }),
+                        &format!(
+                            "出口代理不可用，已绕过代理直连重试（本次请求绕过代理直连，出口 IP 已暴露给目标）：{reason}"
+                        ),
+                        json!({ "reason": reason, "url": &url, "exposedDirect": true }),
                     );
                 }
                 r
@@ -2298,6 +2370,18 @@ impl AgentToolExecutor {
                 self.state.release_slot(self.task_id);
                 if let Some(p) = proxy.as_deref() {
                     record_proxy_failure(&self.state, p);
+                }
+                if e.contains("[egress_strict]") {
+                    let _ = self.state.db.insert_scope_violation(self.task_id, &url, &e);
+                    record_activity(
+                        &self.state,
+                        self.task_id,
+                        "egress_strict_blocked",
+                        &self.actor,
+                        &e,
+                        json!({ "url": &url, "strict": true }),
+                    );
+                    return Err(e);
                 }
                 return Err(format!("HTTP 请求失败: {e}"));
             }
@@ -2361,6 +2445,12 @@ impl AgentToolExecutor {
             "autoContentType": auto_content_type,
             "diagnosis": if diagnosis.is_empty() { Value::Null } else { json!(diagnosis) }
         });
+        let mut out = out;
+        if direct_fallback_used {
+            out["egressWarning"] =
+                json!("本次请求绕过代理直连，出口 IP 已暴露给目标（egress_fallback）");
+            out["bypassedProxy"] = json!(true);
+        }
         Ok(wrap_untrusted("http_request", &out.to_string()))
     }
 
@@ -2378,8 +2468,14 @@ impl AgentToolExecutor {
                 .ok_or_else(|| format!("凭据 #{cred_id} 不存在"))?;
             username = row["username"].as_str().unwrap_or("").to_string();
             let sealed = row["secret"].as_str().unwrap_or("");
-            password =
-                open_secret(self.state.config.jwt_secret.as_bytes(), sealed).unwrap_or_default();
+            password = crate::datakey::open_row_secret(
+                &self.state.config,
+                &self.state.db,
+                "biz_credential",
+                "credential_id",
+                cred_id,
+                sealed,
+            )?;
             if url.is_empty() {
                 url = row["loginUrl"].as_str().unwrap_or("").to_string();
             }
@@ -2465,7 +2561,14 @@ impl AgentToolExecutor {
                     "[concurrency_limited] Program Profile 并发上限 {maxc}"
                 ));
             }
-            let receipt = match send_http_resilient(&spec, None, proxy.as_deref()).await {
+            let receipt = match ruoyi_harness::http::send_http_resilient_policy(
+                &spec,
+                None,
+                proxy.as_deref(),
+                !crate::routes::tools::strict_proxy_enabled(&self.state),
+            )
+            .await
+            {
                 Ok((r, fallback)) => {
                     if let Some(reason) = fallback {
                         if let Some(p) = proxy.as_deref() {
@@ -3754,8 +3857,9 @@ impl AgentToolExecutor {
             }
         }
         let policy = scope_auto_approve(&self.state);
+        // 原版不变量：Agent 自申请范围（source="agent"）不能自动获得授权谓词（is_authorized 要求
+        // state='approved' AND source<>'auto'，运营者批准才放行）。covered 模式仅给覆盖态 coverage。
         let state_str = match policy.as_str() {
-            "all" => "approved",
             "covered" => {
                 let scopes = self.state.db.list_scopes(self.task_id).unwrap_or_default();
                 let covered = !crate::routes::tools::scope_enforced(&self.state)
@@ -3767,7 +3871,7 @@ impl AgentToolExecutor {
                         .unwrap_or_default()
                         .iter()
                         .any(|a| a.host.eq_ignore_ascii_case(&normalized));
-                if covered { "approved" } else { "pending" }
+                if covered { "coverage" } else { "pending" }
             }
             _ => "pending",
         };
@@ -3794,8 +3898,8 @@ impl AgentToolExecutor {
             &self.actor,
             &format!(
                 "Agent 申请范围 {normalized}（{}）",
-                if state_str == "approved" {
-                    "已自动批准"
+                if state_str == "coverage" {
+                    "覆盖态（仍需运营者批准方可获得授权）"
                 } else {
                     "待审批"
                 }
@@ -4405,11 +4509,13 @@ impl AgentToolExecutor {
                         && row["h"].as_str() == Some(payload_hash.as_str())
                         && row["tid"].as_i64() == Some(self.task_id)
                     {
-                        let _ = self.state.db.execute(
-                            "UPDATE biz_intercept_pending SET state = 'consumed', decided_at = ? WHERE pending_id = ?",
-                            &[json!(now_string()), json!(aid)],
-                        );
-                        return Ok(());
+                        let n = self.state.db.execute(
+                            "UPDATE biz_intercept_pending SET state = 'consumed', decided_at = ? WHERE pending_id = ? AND state = 'approved' AND payload_hash = ? AND task_id = ?",
+                            &[json!(now_string()), json!(aid), json!(payload_hash), json!(self.task_id)],
+                        ).unwrap_or(0);
+                        if n == 1 {
+                            return Ok(());
+                        }
                     }
                 }
             }
@@ -4665,6 +4771,29 @@ impl AgentToolExecutor {
 
     async fn execute_raw(&self, call_id: &str, tool: &str, arguments: &Value) -> Receipt {
         let started = Instant::now();
+        if self.intent_id > 0
+            && (self.state.intent_cancel_flag(self.intent_id)
+                || crate::engine::intent_stopped_in_db(&self.state, self.intent_id))
+        {
+            let msg = "[cancelled] 意图已被终止（kill_work / 任务停止），拒绝继续执行工具调用"
+                .to_string();
+            self.audit(
+                tool,
+                arguments,
+                &msg,
+                "cancelled",
+                started.elapsed().as_millis() as u64,
+            );
+            return Receipt::new(
+                call_id,
+                tool,
+                arguments,
+                1,
+                "",
+                &msg,
+                started.elapsed().as_millis() as u64,
+            );
+        }
         let overrides = crate::agent_contract::load_tool_overrides(&self.state);
         if !crate::agent_contract::tool_globally_enabled(&overrides, tool) {
             let msg = format!("[contract_blocked] 工具 {tool} 已被全局工具覆写停用");
@@ -4713,6 +4842,50 @@ impl AgentToolExecutor {
                 started.elapsed().as_millis() as u64,
             );
         }
+        // 精准纠偏投递（steer_work）：在下一次工具调用真正执行前原子消费一条本意图的 steer 指令。
+        // 本次原工具调用不执行，先把平台纠偏指令交还给模型；下一条调用正常执行。
+        if self.intent_id > 0 && tool != "prove_goal" {
+            let steer_row = self
+                .state
+                .db
+                .query_one(
+                    "UPDATE biz_task_hint SET consumed = 1 WHERE hint_id = (SELECT hint_id FROM biz_task_hint WHERE task_id = ? AND kind = 'steer' AND consumed = 0 AND (target_intent_id = ? OR (target_intent_id = 0 AND (content NOT LIKE '[intent #%]' OR content LIKE ?))) ORDER BY hint_id LIMIT 1 FOR UPDATE) AND consumed = 0 RETURNING hint_id, content",
+                    &[
+                        json!(self.task_id),
+                        json!(self.intent_id),
+                        json!(format!("[intent #{}] %", self.intent_id)),
+                    ],
+                )
+                .ok()
+                .flatten();
+            if let Some(row) = steer_row {
+                let raw_content = row["content"].as_str().unwrap_or("").to_string();
+                let prefix = format!("[intent #{}] ", self.intent_id);
+                let msg_body = raw_content
+                    .strip_prefix(&prefix)
+                    .unwrap_or(&raw_content)
+                    .to_string();
+                let msg = format!(
+                    "[运营者/规划者纠偏 · 平台指令] {msg_body}\n请立即按上述纠偏指令调整方向后再发起下一步工具调用，本次原工具调用（{tool}）未执行。"
+                );
+                self.audit(
+                    tool,
+                    arguments,
+                    &msg,
+                    "steered",
+                    started.elapsed().as_millis() as u64,
+                );
+                return Receipt::new(
+                    call_id,
+                    tool,
+                    arguments,
+                    1,
+                    "",
+                    &msg,
+                    started.elapsed().as_millis() as u64,
+                );
+            }
+        }
         // 工具参数默认值补齐（biz_tool_override.defaults_json）：Schema 展示的默认值在执行期同样生效。
         let defaults = crate::agent_contract::defaults_for_tool(&overrides, tool);
         let merged_args = crate::agent_contract::apply_defaults_to_args(arguments, &defaults);
@@ -4737,6 +4910,12 @@ impl AgentToolExecutor {
         }
         match self.dispatch(tool, arguments).await {
             Ok(out) => {
+                if matches!(
+                    tool,
+                    "record_fact" | "report_finding" | "insert_assets" | "save_evidence"
+                ) {
+                    self.state.wake_task(self.task_id);
+                }
                 self.audit(
                     tool,
                     arguments,

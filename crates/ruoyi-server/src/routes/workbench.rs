@@ -392,6 +392,8 @@ pub async fn task_batch_control(
                 }
             }
             "stop" => {
+                crate::engine::cancel_task_running_intents(&state, id);
+                state.wake_task(id);
                 if state.engine.stop(id) {
                     record_activity(
                         &state,
@@ -433,6 +435,7 @@ pub async fn task_batch_control(
                 .map_err(|e| e.msg),
             "delete" => {
                 if state.engine.get(id).is_some() {
+                    crate::engine::cancel_task_running_intents(&state, id);
                     state.engine.stop(id);
                     Err("任务运行中，已发送停止信号；请稍后再删除".into())
                 } else {
@@ -1029,6 +1032,14 @@ pub async fn task_goal_edit(
     }
     g.update_time = now_string();
     state.db.update_goal(&g).map_err(db_err)?;
+    let unprove = body.get("goalMet").and_then(|v| v.as_bool()) == Some(false)
+        || (body.get("status").is_some() && g.status != "met" && g.status != "achieved");
+    if unprove {
+        let _ = state.db.execute(
+            "UPDATE biz_goal SET proved_at = '', proof_evidence = '' WHERE goal_id = ?",
+            &[json!(g.goal_id)],
+        );
+    }
     record_activity(
         &state,
         task_id,
@@ -2485,7 +2496,7 @@ const EDITABLE_KEYS: &[(&str, &str)] = &[
     ("biz.llm.vision.profile_id", "视觉模型 LLM 通道 ID"),
     (
         "biz.scope.auto_approve",
-        "范围自动审批策略（all/covered/off，默认 all）",
+        "范围自动审批策略（all/covered/off，默认 off；Agent 自申请范围仅落 pending 或 coverage 覆盖态，批准后才获得授权）",
     ),
     (
         "biz.scope.enforce",
@@ -2576,6 +2587,10 @@ const EDITABLE_KEYS: &[(&str, &str)] = &[
     (
         "biz.install.proxy",
         "装机代理（用于工具安装；留空直连，支持 http:// / socks5://）",
+    ),
+    (
+        "biz.egress.strict_proxy",
+        "出口严格代理（true/false，默认 true：配置了出口代理但代理不可达时拒绝直连，防止泄露真实出口 IP）",
     ),
     (
         "biz.egress.global_proxy",
