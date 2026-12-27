@@ -501,6 +501,24 @@ impl AgentToolExecutor {
                     );
                 }
                 let script_text = render_template(raw_script, args);
+                // 脚本正文 Scope/RoE/云元数据硬闸：执行命令只是 `python script.py`，必须单独检查脚本源码中的目标。
+                if let Err(e) = crate::routes::tools::script_scope_guard(
+                    &self.state,
+                    self.task_id,
+                    &script_text,
+                )
+                .await
+                {
+                    return Receipt::new(
+                        call_id,
+                        tool,
+                        args,
+                        1,
+                        "",
+                        &e.msg,
+                        start.elapsed().as_millis() as u64,
+                    );
+                }
                 let interp = {
                     let s = a_str(def, "interpreter");
                     if s.is_empty() {

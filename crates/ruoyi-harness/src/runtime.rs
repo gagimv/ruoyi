@@ -1285,9 +1285,13 @@ fn timeout_receipt(call_id: &str, tool: &str) -> Receipt {
 }
 
 fn format_receipt(r: &Receipt) -> String {
+    // 统一在模型上下文装配边界对 stdout 做幂等不可信隔离：覆盖 bash/沙箱/自定义 shell 等
+    // 直接返回 Receipt 的执行路径；已由领域 wrap_untrusted 包裹的内容不会二次包裹。
+    // Receipt 本身保持原始值返回给代码调用方，不改变 ToolExecutor API 契约。
+    let safe_stdout = ruoyi_core::quarantine::quarantine_tool_output(&r.tool, &r.stdout);
     format!(
         "exit_code={}\nstdout:\n{}\nstderr:\n{}",
-        r.return_code, r.stdout, r.stderr
+        r.return_code, safe_stdout, r.stderr
     )
 }
 

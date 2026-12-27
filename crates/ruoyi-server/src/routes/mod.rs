@@ -13,6 +13,7 @@ pub mod engine;
 pub mod gateway;
 pub mod lateral;
 pub mod llm_knowledge;
+pub mod mcp_server;
 pub mod monitor;
 pub mod ops;
 pub mod p1;

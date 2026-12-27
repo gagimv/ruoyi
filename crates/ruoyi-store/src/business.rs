@@ -274,6 +274,8 @@ impl Db {
             "biz_skill_usage",
             "biz_intent_checkpoint",
             "biz_transcript_blob",
+            "biz_coverage_cell",
+            "biz_plan_fact",
         ];
         let owned_ids = ids.to_vec();
         self.run_in_tx(move |c| {
@@ -765,6 +767,35 @@ impl Db {
                 ("update_time", json!(now_string())),
             ],
         )?;
+        // 批次 2 内容哈希兜底：report_finding / triage_finding / 网页编辑 / 复测等所有 update_finding 调用方，
+        // 只要改动了哈希覆盖的内容字段，就把旧 verdict 回退为 unverified 并清空绑定哈希。
+        if let Ok(Some(row)) = self.query_one(
+            "SELECT COALESCE(verification_status,'') AS vs, COALESCE(verdict_content_hash,'') AS vh, COALESCE(cvss_vector,'') AS vec FROM biz_finding WHERE finding_id = ?",
+            &[json!(f.finding_id)],
+        ) {
+            let vs = row["vs"].as_str().unwrap_or("");
+            let bound = row["vh"].as_str().unwrap_or("");
+            if !bound.is_empty() && vs != "unverified" {
+                let cur_hash = ruoyi_domain::verify::finding_content_hash(
+                    &ruoyi_domain::verify::FindingContent {
+                        title: f.title.clone(),
+                        cwe: f.cwe.clone(),
+                        severity: f.severity.clone(),
+                        evidence_level: f.evidence_level.clone(),
+                        summary: f.summary.clone(),
+                        detail: f.detail.clone(),
+                        remediation: f.remediation.clone(),
+                        cvss_vector: row["vec"].as_str().unwrap_or("").to_string(),
+                    },
+                );
+                if cur_hash != bound {
+                    self.execute(
+                        "UPDATE biz_finding SET verification_status = 'unverified', verdict_content_hash = '', verification_rationale = COALESCE(verification_rationale, '') || ' [内容变更：字段已修改，原验证结论自动失效]' WHERE finding_id = ?",
+                        &[json!(f.finding_id)],
+                    )?;
+                }
+            }
+        }
         Ok(())
     }
 

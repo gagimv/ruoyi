@@ -41,6 +41,7 @@ pub mod routes;
 pub mod sandbox;
 pub mod scheduler;
 pub mod secret;
+pub mod skill_meta;
 pub mod sliver;
 pub mod state;
 pub mod state_md;
@@ -2048,6 +2049,13 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::p2ext::webshell_audit_list),
         )
         .route("/business/egress/status", get(routes::p2ext::egress_status))
+        // ---------- 对外 Engagement MCP Server（Decepticon 移植批次 4：Streamable HTTP，Bearer 鉴权） ----------
+        .route(
+            "/api/mcp",
+            get(routes::mcp_server::mcp_info)
+                .post(routes::mcp_server::mcp_endpoint)
+                .delete(routes::mcp_server::mcp_close),
+        )
         .route(
             "/business/api-token/list",
             get(routes::advanced::api_token_list),

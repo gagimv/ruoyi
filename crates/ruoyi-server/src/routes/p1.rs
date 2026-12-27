@@ -1674,6 +1674,32 @@ fn ensure_skill_dir(
     if !skill_md.exists() {
         let _ = std::fs::write(&skill_md, content.as_bytes());
     }
+    // 同步 biz_skill_file 中的参考附件到技能目录（仅写缺失文件，不覆盖用户在磁盘上的修改），
+    // 使前端 /business/skills/{name}/files 与 Agent 的 load_skill(path=...) 看到一致的附件集合。
+    let att_rows = state
+        .db
+        .query_json(
+            "SELECT file_path AS path, content FROM biz_skill_file WHERE skill_name = ? ORDER BY file_path LIMIT 300",
+            &[json!(name)],
+        )
+        .unwrap_or_default();
+    for row in att_rows {
+        let rel = row["path"].as_str().unwrap_or("");
+        let Ok(safe_rel) = sanitize_rel(rel) else {
+            continue;
+        };
+        if safe_rel.is_empty() || safe_rel == "SKILL.md" {
+            continue;
+        }
+        let target = dir.join(&safe_rel);
+        if !target.exists() {
+            if let Some(parent) = target.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let body = row["content"].as_str().unwrap_or("");
+            let _ = std::fs::write(&target, body.as_bytes());
+        }
+    }
     Ok(dir)
 }
 
@@ -1714,7 +1740,7 @@ pub async fn skills_list(
     require(&user, "business:agent:list")?;
     let rows = state
         .db
-        .query_json("SELECT skill_id AS skillId, name, category, description, content, enabled, create_time AS createTime, update_time AS updateTime FROM biz_skill ORDER BY name", &[])
+        .query_json("SELECT skill_id AS skillId, name, category, description, content, enabled, subdomain, when_to_use AS whenToUse, mitre_attack AS mitreAttack, tags, capability_contract AS capabilityContract, safety_critical AS safetyCritical, source_path AS sourcePath, create_time AS createTime, update_time AS updateTime FROM biz_skill ORDER BY name", &[])
         .map_err(db_err)?;
     let usage = state
         .db
@@ -1726,6 +1752,7 @@ pub async fn skills_list(
     }
     let mut out = Vec::new();
     for mut r in rows {
+        crate::skill_meta::enrich_skill_row_json(&mut r);
         let name = r["name"].as_str().unwrap_or("").to_string();
         let dir = skills_root(&state).join(&name);
         let mut files = Vec::new();
@@ -1860,14 +1887,12 @@ pub async fn skill_file_write(
     std::fs::write(&target, body_str(&body, "content").as_bytes())
         .map_err(|e| ApiError::error(e.to_string()))?;
     if safe == "SKILL.md" {
+        let new_content = body_str(&body, "content");
         let _ = state.db.execute(
             "UPDATE biz_skill SET content = ?, update_time = ? WHERE name = ?",
-            &[
-                json!(body_str(&body, "content")),
-                json!(now_string()),
-                json!(name),
-            ],
+            &[json!(new_content), json!(now_string()), json!(name)],
         );
+        crate::skill_meta::refresh_skill_meta_by_name(&state.db, &name, &new_content);
     }
     json_ok(RuoYi::ok_msg_data("文件已保存", json!({ "path": safe })))
 }

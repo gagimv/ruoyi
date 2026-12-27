@@ -2658,6 +2658,18 @@ const EDITABLE_KEYS: &[(&str, &str)] = &[
         "RoE 最小授权（fail-closed）：仅在 biz.scope.enforce=true 的严格模式下生效（true/false，默认 true）",
     ),
     (
+        "biz.verify.required",
+        "独立验证闭环与覆盖收尾门禁（true/false，默认 false）：开启后仅 verifier 可给验证结论，收官前必须全部漏洞 verified 且覆盖台账无 untested/running/needs_follow_up",
+    ),
+    (
+        "biz.sandbox.per_task_network",
+        "沙箱按任务隔离 bridge 网络（true/false，默认 true，仅默认网络 ruoyi-sandbox-net 下生效）",
+    ),
+    (
+        "biz.security.allow_cloud_metadata",
+        "允许沙箱/命令直连云元数据服务（true/false，默认 false；仅授权目标侧 SSRF 测试确需时开启）",
+    ),
+    (
         "biz.roe.window_start",
         "RoE 全局授权时间窗开始（YYYY-MM-DD HH:MM:SS，留空不限制）",
     ),
@@ -2938,6 +2950,9 @@ pub async fn settings_put(
                 | "biz.opsec.identity_enabled"
                 | "biz.opsec.lateral_enabled"
                 | "biz.roe.require_scope"
+                | "biz.verify.required"
+                | "biz.sandbox.per_task_network"
+                | "biz.security.allow_cloud_metadata"
                 | "biz.llmguard.enabled"
                 | "biz.auto_gc.enabled"
                 | "biz.enrich.enabled"

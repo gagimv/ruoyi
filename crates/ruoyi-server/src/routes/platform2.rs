@@ -48,12 +48,13 @@ pub async fn skill_list(
         }
     }
     let sql = format!(
-        "SELECT skill_id AS skillId, name, category, description, content, enabled, create_time AS createTime, update_time AS updateTime FROM biz_skill WHERE {where_sql} ORDER BY skill_id"
+        "SELECT skill_id AS skillId, name, category, description, content, enabled, subdomain, when_to_use AS whenToUse, mitre_attack AS mitreAttack, tags, capability_contract AS capabilityContract, safety_critical AS safetyCritical, source_path AS sourcePath, create_time AS createTime, update_time AS updateTime FROM biz_skill WHERE {where_sql} ORDER BY skill_id"
     );
     let rows = state.db.query_json(&sql, &params).map_err(db_err)?;
     let rows: Vec<Value> = rows
         .into_iter()
         .map(|mut r| {
+            crate::skill_meta::enrich_skill_row_json(&mut r);
             if let Some(obj) = r.as_object_mut() {
                 let en = obj.get("enabled").and_then(|v| v.as_i64()).unwrap_or(1) != 0;
                 obj.insert("enabled".into(), json!(en));
@@ -74,28 +75,25 @@ pub async fn skill_add(
     if name.is_empty() {
         return Err(ApiError::bad_request("name 不能为空"));
     }
-    let id = state
-        .db
-        .insert(
-            "biz_skill",
-            &[
-                ("name", json!(name)),
-                ("category", json!(body_str(&body, "category"))),
-                ("description", json!(body_str(&body, "description"))),
-                ("content", json!(body_str(&body, "content"))),
-                (
-                    "enabled",
-                    json!(
-                        body.get("enabled")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(true)
-                    ),
-                ),
-                ("create_time", json!(now_string())),
-                ("update_time", json!(now_string())),
-            ],
-        )
-        .map_err(db_err)?;
+    let content = body_str(&body, "content");
+    let mut cols: Vec<(&str, Value)> = vec![
+        ("name", json!(name)),
+        ("category", json!(body_str(&body, "category"))),
+        ("description", json!(body_str(&body, "description"))),
+        ("content", json!(content)),
+        (
+            "enabled",
+            json!(
+                body.get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true)
+            ),
+        ),
+        ("create_time", json!(now_string())),
+        ("update_time", json!(now_string())),
+    ];
+    cols.extend(crate::skill_meta::meta_columns_for_content(&content));
+    let id = state.db.insert("biz_skill", &cols).map_err(db_err)?;
     json_ok(RuoYi::ok_msg_data("新增成功", json!({ "skillId": id })))
 }
 
@@ -105,28 +103,28 @@ pub async fn skill_edit(
     Json(body): Json<Value>,
 ) -> ApiResp {
     require(&user, "business:agent:edit")?;
+    let content = body_str(&body, "content");
+    let mut cols: Vec<(&str, Value)> = vec![
+        ("name", json!(body_str(&body, "name"))),
+        ("category", json!(body_str(&body, "category"))),
+        ("description", json!(body_str(&body, "description"))),
+        ("content", json!(content)),
+        (
+            "enabled",
+            json!(
+                body.get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true)
+            ),
+        ),
+        ("update_time", json!(now_string())),
+    ];
+    if !content.is_empty() {
+        cols.extend(crate::skill_meta::meta_columns_for_content(&content));
+    }
     state
         .db
-        .update(
-            "biz_skill",
-            "skill_id",
-            body_i64(&body, "skillId"),
-            &[
-                ("name", json!(body_str(&body, "name"))),
-                ("category", json!(body_str(&body, "category"))),
-                ("description", json!(body_str(&body, "description"))),
-                ("content", json!(body_str(&body, "content"))),
-                (
-                    "enabled",
-                    json!(
-                        body.get("enabled")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(true)
-                    ),
-                ),
-                ("update_time", json!(now_string())),
-            ],
-        )
+        .update("biz_skill", "skill_id", body_i64(&body, "skillId"), &cols)
         .map_err(db_err)?;
     json_ok(RuoYi::ok_msg("修改成功"))
 }

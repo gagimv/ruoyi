@@ -11,6 +11,7 @@ pub fn seed_all(db: &Db) -> Result<(), StoreError> {
     seed_system(db)?;
     seed_business(db)?;
     seed_ext(db)?;
+    seed_workflows(db)?;
     repair_builtin_agent_tools(db)?;
     // 种子数据显式写入了主键，重置 PostgreSQL 自增序列，避免后续新增记录主键冲突
     db.reset_sequences()?;
@@ -127,7 +128,7 @@ fn repair_builtin_agent_tools(db: &Db) -> Result<(), StoreError> {
             let Some(key) = row["agent_key"].as_str() else {
                 continue;
             };
-            let (tools, c1) = clean_list(str_list(row.get("tools")));
+            let (mut tools, c1) = clean_list(str_list(row.get("tools")));
             let (mut enabled, c2) = clean_list(str_list(row.get("enabled_tools")));
             let mut changed = c1 || c2;
             if key == "reporter" && enabled.is_empty() {
@@ -137,6 +138,40 @@ fn repair_builtin_agent_tools(db: &Db) -> Result<(), StoreError> {
                     .collect();
                 changed = true;
             }
+            // 批次 2 独立验证/覆盖台账工具：已有部署的 Agent 白名单幂等补入（新工具否则会被契约守卫拒绝）
+            let extra: &[&str] = match key {
+                "verifier" => &[
+                    "verify_finding",
+                    "coverage_cell_update",
+                    "coverage_status",
+                    "workflow_guide",
+                ],
+                "planner" => &[
+                    "coverage_cell_update",
+                    "coverage_status",
+                    "commit_plan_dag",
+                    "revoke_fact",
+                    "record_plan_fact",
+                    "workflow_guide",
+                ],
+                "reporter" => &["coverage_cell_update", "coverage_status", "workflow_guide"],
+                "mainagent" => &["coverage_status", "record_plan_fact", "workflow_guide"],
+                "worker" | "recon" | "web_operator" | "ad_operator" | "cloud_operator" => {
+                    &["record_plan_fact", "workflow_guide"]
+                }
+                _ => &[],
+            };
+            for t in extra {
+                if !enabled.is_empty() && !enabled.iter().any(|x| x == t) {
+                    enabled.push((*t).to_string());
+                    changed = true;
+                }
+                if !tools.is_empty() && !tools.iter().any(|x| x == t) {
+                    // tools 为展示清单，保持与 enabled 同步
+                    tools.push((*t).to_string());
+                    changed = true;
+                }
+            }
             if changed {
                 db.execute(
                     "UPDATE biz_agent SET tools = ?, enabled_tools = ?, update_time = ? WHERE agent_key = ?",
@@ -144,6 +179,31 @@ fn repair_builtin_agent_tools(db: &Db) -> Result<(), StoreError> {
                 )?;
             }
         }
+    }
+    Ok(())
+}
+
+/// 内置业务工作流种子（幂等）：biz_workflow 按 (workflow_key, version, purpose) 唯一。
+fn seed_workflows(db: &Db) -> Result<(), StoreError> {
+    for (key, version, purpose, content) in ruoyi_domain::workflow::builtin_workflows() {
+        let snap =
+            ruoyi_domain::workflow::build_snapshot(key, version, purpose, "builtin", content);
+        let sha = snap["sha256"].as_str().unwrap_or("").to_string();
+        let stages = ruoyi_domain::workflow::stage_names(&snap);
+        let now = now_string();
+        let _ = db.execute(
+            "INSERT INTO biz_workflow (workflow_key, version, purpose, source, sha256, content, stages_json, enabled, create_time, update_time) VALUES (?, ?, ?, 'builtin', ?, ?, ?, 1, ?, ?) ON CONFLICT (workflow_key, version, purpose) DO NOTHING",
+            &[
+                json!(key),
+                json!(version),
+                json!(purpose),
+                json!(sha),
+                json!(content),
+                json!(stages),
+                json!(now),
+                json!(now),
+            ],
+        )?;
     }
     Ok(())
 }
@@ -262,6 +322,10 @@ fn seed_ext(db: &Db) -> Result<(), StoreError> {
             )?;
         }
     }
+    // Decepticon 移植技能：回填 frontmatter 元数据（subdomain/when_to_use/mitre_attack/tags/capability_contract）
+    // 并补齐 16 个技能内参考附件；绝不覆盖用户修改过的技能正文 content。
+    crate::skill_seed::backfill_decepticon_skill_meta_and_files(db)?;
+
     if db.count("biz_vuln_intel", "", &[])? == 0 {
         for it in ruoyi_domain::builtin_intel() {
             db.insert(
@@ -3072,6 +3136,9 @@ fn seed_business(db: &Db) -> Result<(), StoreError> {
                 "oast_poll",
                 "browser_render",
                 "vision_analyze",
+                "verify_finding",
+                "coverage_cell_update",
+                "coverage_status",
             ],
             &[
                 "load_skill",
@@ -3090,6 +3157,9 @@ fn seed_business(db: &Db) -> Result<(), StoreError> {
                 "oast_poll",
                 "browser_render",
                 "vision_analyze",
+                "verify_finding",
+                "coverage_cell_update",
+                "coverage_status",
             ],
             &[
                 "pentest-verification",

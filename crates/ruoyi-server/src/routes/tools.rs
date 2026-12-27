@@ -68,7 +68,7 @@ pub(crate) fn path_of_url(url: &str) -> String {
 }
 
 fn host_pattern_match(host: &str, pattern: &str) -> bool {
-    let h = host.to_lowercase();
+    let h = scope_host_canon(host);
     let p = pattern.trim().to_lowercase();
     if p.is_empty() {
         return false;
@@ -76,10 +76,18 @@ fn host_pattern_match(host: &str, pattern: &str) -> bool {
     if p == "*" {
         return true;
     }
+    if p.contains('/') {
+        return ruoyi_domain::cidr_contains_any(&p, &h);
+    }
     if let Some(suffix) = p.strip_prefix("*.") {
         return h == suffix || h.ends_with(&format!(".{suffix}"));
     }
     h == p
+}
+
+pub(crate) fn scope_host_canon(host: &str) -> String {
+    let h = ruoyi_domain::scope::normalize_host(host);
+    ruoyi_domain::canonical_ip_literal(&h).unwrap_or(h)
 }
 
 pub(crate) fn program_profile_of(state: &AppState, task_id: i64) -> Option<Value> {
@@ -162,10 +170,15 @@ fn scope_guard_precheck(
     url_or_host: &str,
 ) -> Result<(String, f64), ApiError> {
     let enforce = scope_enforced(state);
-    let host = if url_or_host.contains("://") {
-        host_of_url(url_or_host)
+    let cidr_token = if url_or_host.contains("://") {
+        None
     } else {
-        ruoyi_domain::scope::normalize_host(url_or_host)
+        ruoyi_domain::canonical_cidr(url_or_host).map(|(c, _)| c)
+    };
+    let host = if url_or_host.contains("://") {
+        scope_host_canon(&host_of_url(url_or_host))
+    } else {
+        scope_host_canon(&ruoyi_domain::scope::normalize_host(url_or_host))
     };
     if host.is_empty() {
         return Err(ApiError::bad_request("无法解析目标主机"));
@@ -256,10 +269,15 @@ fn scope_guard_precheck(
             "[roe_blocked] 任务尚无已批准 scope（RoE fail-closed），目标 {host} 请求未发出：请先由运营者登记并批准范围，或关闭 biz.roe.require_scope"
         )));
     }
-    if enforce && has_scope && !scope_allows_host(&scopes, &host) {
+    let scope_ok = match &cidr_token {
+        Some(c) => ruoyi_domain::scope_allows_cidr(&scopes, c),
+        None => scope_allows_host(&scopes, &host),
+    };
+    if enforce && has_scope && !scope_ok {
+        let shown = cidr_token.as_deref().unwrap_or(&host);
         let _ = state
             .db
-            .insert_scope_violation(task_id, &host, "不在本任务已批准范围，请求未发出");
+            .insert_scope_violation(task_id, shown, "不在本任务已批准范围，请求未发出");
         return Err(ApiError::forbidden(format!(
             "[scope_blocked] 目标 {host} 不在本任务已授权 scope 内：请求未发出，请先由运营者批准范围"
         )));
@@ -309,6 +327,108 @@ pub async fn scope_guard_paced(
         }
     }
     Ok(host)
+}
+
+/// 是否允许 Runner/沙箱本地直连云元数据服务（默认禁止，防宿主云凭据泄露；
+/// 不影响通过目标 URL 参数触发的目标侧 SSRF 测试）。可用 `biz.security.allow_cloud_metadata=true`
+/// 或环境变量 `RUOYI_ALLOW_CLOUD_METADATA=1` 显式开启。
+pub fn allow_cloud_metadata(state: &AppState) -> bool {
+    if let Ok(v) = std::env::var("RUOYI_ALLOW_CLOUD_METADATA") {
+        let t = v.trim();
+        if t == "1" || t.eq_ignore_ascii_case("true") {
+            return true;
+        }
+    }
+    state
+        .settings
+        .lock()
+        .get("biz.security.allow_cloud_metadata")
+        .map(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+/// Shell / 脚本 / 后台作业执行前的统一 Scope 与 RoE 硬闸（与 `http_request` 的 `scope_guard_precheck` 完全同源）：
+/// - 按 shell 分词抽取真实连接目标（含分号/管道各段、`bash -c`、URL userinfo 与 packed/hex/octal IP 归一）；
+/// - Program Profile 拒绝/允许名单、dry-run、时间窗与 RoE 时间窗、`biz.scope.enforce` 授权谓词全量生效；
+/// - 直连云元数据端点默认硬拒（与 Scope 开关无关）；
+/// - 平滑限速只预约一次命令批次槽位，不对批量目标逐个累加 sleep。
+pub async fn command_scope_guard(
+    state: &AppState,
+    task_id: i64,
+    command: &str,
+) -> Result<Vec<String>, ApiError> {
+    let targets = ruoyi_domain::extract_command_targets(command);
+    guard_target_list(state, task_id, targets).await
+}
+
+/// 自定义脚本正文（Python/Bash 源码）Scope/RoE/云元数据检查：与命令行文本分开抽取，
+/// 防止 `python script.py` 命令行无目标而正文越界。
+pub async fn script_scope_guard(
+    state: &AppState,
+    task_id: i64,
+    script_text: &str,
+) -> Result<(), ApiError> {
+    let targets = ruoyi_domain::extract_script_targets(script_text);
+    guard_target_list(state, task_id, targets).await?;
+    Ok(())
+}
+
+async fn guard_target_list(
+    state: &AppState,
+    task_id: i64,
+    targets: Vec<String>,
+) -> Result<Vec<String>, ApiError> {
+    if targets.is_empty() {
+        return Ok(targets);
+    }
+    if !allow_cloud_metadata(state) {
+        if let Some(meta) = targets
+            .iter()
+            .find(|t| ruoyi_domain::is_cloud_metadata_host(t))
+        {
+            let msg = format!(
+                "[scope_blocked] 命令直连云元数据端点 {meta} 已被默认安全策略拦截（防宿主/Runner 云凭据泄露；目标侧 SSRF 请通过目标 URL 参数触发；确需授权可设 biz.security.allow_cloud_metadata=true）"
+            );
+            let _ = state.db.insert_scope_violation(task_id, meta, &msg);
+            crate::engine::record_activity(
+                state,
+                task_id,
+                "command_scope_blocked",
+                "command_scope_guard",
+                &msg,
+                json!({ "target": meta, "reason": "cloud_metadata_direct" }),
+            );
+            return Err(ApiError::forbidden(msg));
+        }
+    }
+    let mut eff_rps = 0.0f64;
+    for target in &targets {
+        let (_h, rps) = match scope_guard_precheck(state, task_id, target) {
+            Ok(ok) => ok,
+            Err(e) => {
+                crate::engine::record_activity(
+                    state,
+                    task_id,
+                    "command_scope_blocked",
+                    "command_scope_guard",
+                    &e.msg,
+                    json!({ "target": target, "code": e.code }),
+                );
+                return Err(e);
+            }
+        };
+        if rps > 0.0 && (eff_rps <= 0.0 || rps < eff_rps) {
+            eff_rps = rps;
+        }
+    }
+    if eff_rps > 0.0 {
+        let start_ms = reserve_rate_slot_ms(state, task_id, eff_rps);
+        let now_ms = ruoyi_core::time::now_millis();
+        if start_ms > now_ms {
+            tokio::time::sleep(std::time::Duration::from_millis((start_ms - now_ms) as u64)).await;
+        }
+    }
+    Ok(targets)
 }
 
 /// 全局出口代理：优先取设置页保存的 `biz.egress.global_proxy`，其次取启动期环境变量

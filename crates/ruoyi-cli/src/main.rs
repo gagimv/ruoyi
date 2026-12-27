@@ -79,8 +79,24 @@ enum Commands {
         #[arg(long)]
         force: bool,
     },
+    /// 对外 Engagement MCP Server（stdio JSON-RPC；本机直连数据库，复用 /api/mcp 同一处理器）
+    Mcp {
+        #[command(subcommand)]
+        cmd: McpCmd,
+    },
     /// 版本与架构信息
     Version,
+}
+
+#[derive(Subcommand)]
+enum McpCmd {
+    /// stdio 模式启动 MCP Server（供 Claude Code / Codex / WorkBuddy 等外部编码 Agent 接入）
+    Serve {
+        #[arg(long, alias = "database-url")]
+        pg_dsn: Option<String>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -138,6 +154,9 @@ async fn main() -> Result<()> {
             no_captcha,
         } => serve(addr, pg_dsn, data_dir, no_captcha).await,
         Commands::Migrate { pg_dsn } => migrate(pg_dsn),
+        Commands::Mcp { cmd } => match cmd {
+            McpCmd::Serve { pg_dsn, data_dir } => mcp_serve(pg_dsn, data_dir).await,
+        },
         Commands::Bt { cmd } => bt(cmd),
         Commands::Harness { cmd } => harness(cmd).await,
         Commands::ResetPassword {
@@ -280,6 +299,61 @@ async fn serve(
     axum::serve(listener, app)
         .await
         .context("HTTP 服务异常退出")?;
+    Ok(())
+}
+
+/// stdio MCP Server：逐行读取 JSON-RPC 2.0 请求，复用服务端 `handle_jsonrpc`（同一套工具与权限语义）。
+/// 本机进程直接持有数据库凭据，隐式以本地管理员身份运行（不经过 HTTP 鉴权）。
+async fn mcp_serve(pg_dsn: Option<String>, data_dir: Option<PathBuf>) -> Result<()> {
+    use std::io::{BufRead, Write};
+    let mut cfg = AppConfig::from_env();
+    if let Some(dsn) = pg_dsn {
+        cfg.pg_dsn = dsn;
+    }
+    if let Some(d) = data_dir {
+        cfg.data_dir = d;
+    }
+    std::fs::create_dir_all(&cfg.data_dir)
+        .with_context(|| format!("创建数据目录失败: {}", cfg.data_dir.display()))?;
+    let db = Db::connect_with_ssl(&cfg.pg_dsn, cfg.pg_ssl_accept_invalid)
+        .with_context(|| format!("连接 PostgreSQL 失败: {}", mask_dsn(&cfg.pg_dsn)))?;
+    seed_all(&db)?;
+    let state = AppState::new(db, cfg);
+    let local_user = ruoyi_server::auth::CurrentUser {
+        user_id: 0,
+        user_name: "mcp-stdio".into(),
+        nick_name: "MCP stdio".into(),
+        dept_id: 0,
+        dept_name: String::new(),
+        token_id: "mcp-stdio".into(),
+        roles: vec!["admin".into()],
+        permissions: vec!["*:*:*".into()],
+        admin: true,
+    };
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    for line in stdin.lock().lines() {
+        let line = line.context("读取 stdin 失败")?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(req) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            let err = serde_json::json!({
+                "jsonrpc": "2.0", "id": null,
+                "error": { "code": -32700, "message": "Parse error" }
+            });
+            writeln!(stdout, "{err}")?;
+            stdout.flush()?;
+            continue;
+        };
+        if let Some(resp) =
+            ruoyi_server::routes::mcp_server::handle_jsonrpc(&state, &local_user, &req).await
+        {
+            writeln!(stdout, "{resp}")?;
+            stdout.flush()?;
+        }
+    }
     Ok(())
 }
 

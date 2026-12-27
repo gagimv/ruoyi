@@ -168,8 +168,20 @@ pub(super) fn extra_tool_specs() -> Vec<Value> {
         ),
         tool(
             "triage_finding",
-            "Triage a finding: adjust severity/status with a note and record the decision in activity log.",
-            json!({"finding_id": {"type": "integer"}, "severity": {"type": "string"}, "status": {"type": "string"}, "note": {"type": "string"}}),
+            "Triage a finding: adjust severity/status with a note and record the decision in activity log. Also records separated cognitive dimensions (result_kind / report_status / program_eligibility / novelty_status / confidence / counterevidence). Cannot change the independent verification verdict (use verify_finding).",
+            json!({
+                "finding_id": {"type": "integer"},
+                "severity": {"type": "string"},
+                "status": {"type": "string"},
+                "note": {"type": "string"},
+                "result_kind": {"type": "string", "enum": ["vulnerability", "negative_result", "observation", "hypothesis"]},
+                "report_status": {"type": "string", "enum": ["draft", "triaged", "reported", "accepted", "rejected", "duplicate", "informational"]},
+                "program_eligibility": {"type": "string", "enum": ["unknown", "eligible", "ineligible", "out_of_scope", "duplicate"]},
+                "novelty_status": {"type": "string", "enum": ["unknown", "novel", "known", "duplicate"]},
+                "confidence": {"type": "string", "enum": ["high", "medium", "low"]},
+                "confidence_rationale": {"type": "string"},
+                "counterevidence": {"type": "string"}
+            }),
             &["finding_id"],
         ),
         tool(
@@ -1342,33 +1354,51 @@ impl AgentToolExecutor {
         );
         let all = self.state.db.list_goals(self.task_id).unwrap_or_default();
         let all_met = !all.is_empty() && all.iter().all(|x| x.goal_met || x.status == "met");
+        let mut gate_blocked: Option<String> = None;
         if all_met {
-            let _ = self
-                .state
-                .db
-                .set_task_status(self.task_id, "completed", Some(100));
-            let _ = self.state.db.update(
-                "biz_task",
-                "task_id",
-                self.task_id,
-                &[
-                    (
-                        "stop_reason",
-                        json!(format!(
-                            "所有 {} 个目标均已 met（最后由 goal {goal_id} 触发）",
-                            all.len()
-                        )),
-                    ),
-                    ("finished_at", json!(now_string())),
-                ],
-            );
+            // 批次 2：biz.verify.required=true 时，全部目标 met 也不得跳过独立验证/覆盖收尾门禁
+            match super::agent_tools_verify::enforce_finish_gate(&self.state, self.task_id) {
+                Ok(()) => {
+                    let _ = self
+                        .state
+                        .db
+                        .set_task_status(self.task_id, "completed", Some(100));
+                    let _ = self.state.db.update(
+                        "biz_task",
+                        "task_id",
+                        self.task_id,
+                        &[
+                            (
+                                "stop_reason",
+                                json!(format!(
+                                    "所有 {} 个目标均已 met（最后由 goal {goal_id} 触发）",
+                                    all.len()
+                                )),
+                            ),
+                            ("finished_at", json!(now_string())),
+                        ],
+                    );
+                }
+                Err(e) => {
+                    gate_blocked = Some(e.clone());
+                    record_activity(
+                        &self.state,
+                        self.task_id,
+                        "finish_gate_blocked",
+                        &self.actor,
+                        &format!("全部目标已 met，但收尾门禁拦截任务完成：{e}"),
+                        json!({ "goalId": goal_id, "reason": e }),
+                    );
+                }
+            }
         }
         Ok(json!({
             "goalId": goal_id,
             "status": "met",
             "proofs": proof_list,
             "allGoalsMet": all_met,
-            "taskStatus": if all_met { "completed" } else { "running" },
+            "taskStatus": if all_met && gate_blocked.is_none() { "completed" } else { "running" },
+            "finishGateBlocked": gate_blocked,
         })
         .to_string())
     }
@@ -1392,6 +1422,8 @@ impl AgentToolExecutor {
                 ids.join("、")
             ));
         }
+        // 批次 2：biz.verify.required=true 时强制独立验证 + 覆盖台账收尾门禁（默认关闭，不影响旧流程）
+        super::agent_tools_verify::enforce_finish_gate(&self.state, self.task_id)?;
         self.state
             .db
             .set_task_status(self.task_id, "completed", Some(100))
@@ -1999,6 +2031,81 @@ impl AgentToolExecutor {
         let note = a_str(args, "note");
         let old_sev = f.severity.clone();
         let old_status = f.status.clone();
+        // 批次 2：多维认知状态分离（report_status / program_eligibility / novelty_status / result_kind /
+        // confidence / counterevidence）。verdict（verification_status）只能由 verify_finding 写入，
+        // 此处刻意不接受该参数，防止生产者/报告者改写独立验证结论。
+        let dim_row = self
+            .state
+            .db
+            .query_one(
+                "SELECT result_kind AS rk, report_status AS rs, program_eligibility AS pe, novelty_status AS ns, confidence AS cf, confidence_rationale AS cfr, counterevidence AS ce, cvss, cvss_vector AS vec FROM biz_finding WHERE finding_id = ?",
+                &[json!(f.finding_id)],
+            )
+            .ok()
+            .flatten()
+            .unwrap_or(Value::Null);
+        let mut new_rk = dim_row["rk"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("vulnerability")
+            .to_string();
+        let mut new_rs = dim_row["rs"].as_str().unwrap_or("draft").to_string();
+        let mut new_pe = dim_row["pe"].as_str().unwrap_or("unknown").to_string();
+        let mut new_ns = dim_row["ns"].as_str().unwrap_or("unknown").to_string();
+        let mut new_cf = dim_row["cf"].as_str().unwrap_or("").to_string();
+        let mut new_cfr = dim_row["cfr"].as_str().unwrap_or("").to_string();
+        let mut new_ce = dim_row["ce"].as_str().unwrap_or("").to_string();
+        {
+            let k = a_str(args, "result_kind");
+            if !k.trim().is_empty() {
+                new_rk = ruoyi_domain::verify::parse_result_kind(&k)
+                    .map_err(|e| format!("result_kind 校验失败：{e}"))?
+                    .to_string();
+            }
+            let v = a_str(args, "report_status");
+            if !v.trim().is_empty() {
+                new_rs = ruoyi_domain::verify::parse_report_status(&v)
+                    .map_err(|e| format!("report_status 校验失败：{e}"))?
+                    .to_string();
+            }
+            let v = a_str(args, "program_eligibility");
+            if !v.trim().is_empty() {
+                new_pe = ruoyi_domain::verify::parse_program_eligibility(&v)
+                    .map_err(|e| format!("program_eligibility 校验失败：{e}"))?
+                    .to_string();
+            }
+            let v = a_str(args, "novelty_status");
+            if !v.trim().is_empty() {
+                new_ns = ruoyi_domain::verify::parse_novelty_status(&v)
+                    .map_err(|e| format!("novelty_status 校验失败：{e}"))?
+                    .to_string();
+            }
+            let v = a_str(args, "confidence");
+            if !v.trim().is_empty() {
+                if !matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "high" | "medium" | "low"
+                ) {
+                    return Err("confidence 仅支持 high/medium/low".into());
+                }
+                new_cf = v.trim().to_ascii_lowercase();
+            }
+            let v = a_str(args, "confidence_rationale");
+            if !v.trim().is_empty() {
+                new_cfr = v;
+            }
+            let v = a_str(args, "counterevidence");
+            if !v.trim().is_empty() {
+                new_ce = v;
+            }
+        }
+        let has_cvss = dim_row["cvss"].as_f64().unwrap_or(0.0) != 0.0
+            || !dim_row["vec"].as_str().unwrap_or("").trim().is_empty();
+        if new_rk != "vulnerability" && has_cvss {
+            return Err(format!(
+                "result_kind={new_rk} 为非漏洞结果，不得携带 CVSS 分数/向量；请先清除 CVSS 再调整 result_kind"
+            ));
+        }
         if !severity.is_empty() {
             if !matches!(
                 severity.as_str(),
@@ -2024,6 +2131,22 @@ impl AgentToolExecutor {
             .db
             .update_finding(&f)
             .map_err(|e| e.to_string())?;
+        self.state
+            .db
+            .execute(
+                "UPDATE biz_finding SET result_kind = ?, report_status = ?, program_eligibility = ?, novelty_status = ?, confidence = ?, confidence_rationale = ?, counterevidence = ? WHERE finding_id = ?",
+                &[
+                    json!(new_rk),
+                    json!(new_rs),
+                    json!(new_pe),
+                    json!(new_ns),
+                    json!(new_cf),
+                    json!(new_cfr),
+                    json!(new_ce),
+                    json!(f.finding_id),
+                ],
+            )
+            .map_err(|e| e.to_string())?;
         let _ = self.state.db.refresh_task_counts(self.task_id);
         record_activity(
             &self.state,
@@ -2043,13 +2166,18 @@ impl AgentToolExecutor {
                     format!("（{note}）")
                 }
             ),
-            json!({ "findingId": f.finding_id, "from": { "severity": old_sev, "status": old_status }, "to": { "severity": f.severity, "status": f.status }, "note": note }),
+            json!({ "findingId": f.finding_id, "from": { "severity": old_sev, "status": old_status }, "to": { "severity": f.severity, "status": f.status }, "note": note, "resultKind": new_rk, "reportStatus": new_rs, "programEligibility": new_pe, "noveltyStatus": new_ns }),
         );
         Ok(json!({
             "findingId": f.finding_id,
             "severity": f.severity,
             "status": f.status,
             "evidenceLevel": f.evidence_level,
+            "resultKind": new_rk,
+            "reportStatus": new_rs,
+            "programEligibility": new_pe,
+            "noveltyStatus": new_ns,
+            "confidence": new_cf,
         })
         .to_string())
     }

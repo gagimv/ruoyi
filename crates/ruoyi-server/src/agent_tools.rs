@@ -177,6 +177,8 @@ pub fn domain_tool_specs() -> Vec<Value> {
                 "remediation": {"type": "string"},
                 "cwe": {"type": "string"},
                 "traffic_id": {"type": "integer"},
+                "cvss_vector": {"type": "string", "description": "可选：CVSS 3.1 向量（提供时服务端按官方公式重算 cvss 分数并强校验 severity 与向量等级一致，禁止虚标高危）"},
+                "result_kind": {"type": "string", "enum": ["vulnerability", "negative_result", "observation", "hypothesis"], "description": "可选：结果类型（默认 vulnerability；非漏洞结果不得携带 CVSS）"},
                 "status": {"type": "string"}
             }),
             &["title", "severity", "evidence_level"],
@@ -371,8 +373,8 @@ pub fn domain_tool_specs() -> Vec<Value> {
         ),
         tool(
             "load_skill",
-            "Load a skill playbook by name (e.g. ad-attack-chain, initial-access-web, lateral-movement-playbook), or search skills by keyword with query. Omit both to list the skill index.",
-            json!({"name": {"type": "string"}, "query": {"type": "string", "description": "Keyword search over skill name/category/description/content"}, "offset": {"type": "integer", "description": "字节偏移（默认0）；上次返回 truncated=true 时传返回的 nextOffset 继续读取下一段"}, "path": {"type": "string", "description": "可选：读取技能附件相对路径（如 references/xxx.md），同样支持 offset 分段"}}),
+            "Load a skill playbook by name (e.g. ad-attack-chain, initial-access-web, lateral-movement-playbook), or search/filter skills with query, canonical subdomain and mitre_id. Omit filters to list the skill index.",
+            json!({"name": {"type": "string"}, "query": {"type": "string", "description": "Keyword search over skill name/category/description/content/subdomain/when_to_use/mitre_attack"}, "subdomain": {"type": "string", "description": "可选：按规范子域精确过滤（如 web-exploitation / active-directory / reverse-engineering）"}, "mitre_id": {"type": "string", "description": "可选：按 MITRE ATT&CK 技术号过滤（如 T1190）"}, "offset": {"type": "integer", "description": "字节偏移（默认0）；上次返回 truncated=true 时传返回的 nextOffset 继续读取下一段"}, "path": {"type": "string", "description": "可选：读取技能附件相对路径（如 references/xxx.md），同样支持 offset 分段"}}),
             &[],
         ),
         tool(
@@ -467,6 +469,9 @@ pub fn domain_tool_specs() -> Vec<Value> {
     specs.extend(agent_tools_ext::extra_tool_specs());
     specs.extend(agent_tools_web::web_tool_specs());
     specs.extend(agent_tools_osint::osint_tool_specs());
+    specs.extend(agent_tools_audit::audit_tool_specs());
+    specs.extend(agent_tools_verify::verify_tool_specs());
+    specs.extend(agent_tools_plan::plan_tool_specs());
     specs
 }
 
@@ -477,12 +482,23 @@ pub use agent_custom::{
     validate_custom_tool_input,
 };
 
+#[path = "agent_tools_audit.rs"]
+mod agent_tools_audit;
 #[path = "agent_tools_ext.rs"]
 mod agent_tools_ext;
 #[path = "agent_tools_ext2.rs"]
 mod agent_tools_ext2;
 #[path = "agent_tools_osint.rs"]
 mod agent_tools_osint;
+#[path = "agent_tools_plan.rs"]
+mod agent_tools_plan;
+
+/// 引擎启动时为任务 pin 工作流快照（best-effort：自定义 workflow_key 未登记时不阻断引擎）。
+pub(crate) fn ensure_task_workflow_pin(state: &AppState, task_id: i64) {
+    let _ = agent_tools_plan::ensure_workflow_snapshot(state, task_id);
+}
+#[path = "agent_tools_verify.rs"]
+mod agent_tools_verify;
 #[path = "agent_tools_web.rs"]
 mod agent_tools_web;
 
@@ -851,6 +867,13 @@ impl AgentToolExecutor {
         command: &str,
         timeout_s: u64,
     ) -> Receipt {
+        // 与 http_request 同源的 Scope / Program Profile / RoE 时间窗 / 云元数据直连硬闸（所有调用 run_bash 的
+        // bash、run_script、自定义 shell 工具统一在此收口，绝不绕过 scope_guard）。
+        if let Err(e) =
+            crate::routes::tools::command_scope_guard(&self.state, self.task_id, command).await
+        {
+            return Receipt::new(call_id, tool, args, 1, "", &e.msg, 0);
+        }
         let strict_proxy = crate::routes::tools::strict_proxy_enabled(&self.state);
         let picked_proxy = crate::routes::tools::pick_proxy(&self.state);
         let mut proxy_env_obj = serde_json::Map::new();
@@ -951,11 +974,14 @@ impl AgentToolExecutor {
             let n = row["name"].as_str().unwrap_or("");
             crate::agent_contract::skill_allowed(&enabled_skills, n)
         };
-        if name.trim().is_empty() && !query.trim().is_empty() {
-            // 多词查询（如「IDOR 越权 订单 支付流水」）按词 OR 检索：历史实现把整串
-            // 当成一个 ILIKE 模式，几乎永远 0 命中，模型拿不到方法论后直接跑偏。
+        let sub_filter = a_str(args, "subdomain").trim().to_string();
+        let mitre_filter = a_str(args, "mitre_id").trim().to_string();
+        if name.trim().is_empty()
+            && (!query.trim().is_empty() || !sub_filter.is_empty() || !mitre_filter.is_empty())
+        {
+            // 多词查询（如「IDOR 越权 订单 支付流水」）按词 OR 检索；同时覆盖恢复后的 frontmatter 元数据列。
             let terms = skill_query_terms(&query);
-            if terms.is_empty() {
+            if terms.is_empty() && sub_filter.is_empty() && mitre_filter.is_empty() {
                 return Ok(json!({ "query": query.trim(), "matches": [] }).to_string());
             }
             let mut conds: Vec<String> = Vec::new();
@@ -963,18 +989,31 @@ impl AgentToolExecutor {
             for t in &terms {
                 let pat = format!("%{}%", t);
                 conds.push(
-                    "(name ILIKE ? OR category ILIKE ? OR description ILIKE ? OR content ILIKE ?)"
+                    "(name ILIKE ? OR category ILIKE ? OR description ILIKE ? OR content ILIKE ? OR subdomain ILIKE ? OR when_to_use ILIKE ? OR mitre_attack ILIKE ?)"
                         .to_string(),
                 );
-                params.push(json!(pat));
-                params.push(json!(pat));
-                params.push(json!(pat));
-                params.push(json!(pat));
+                for _ in 0..7 {
+                    params.push(json!(pat.clone()));
+                }
+            }
+            let mut where_clause = if conds.is_empty() {
+                "1=1".to_string()
+            } else {
+                conds.join(" OR ")
+            };
+            if !sub_filter.is_empty() {
+                where_clause.push_str(" AND subdomain = ?");
+                params.push(json!(ruoyi_domain::skill_audit::resolve_subdomain(
+                    &sub_filter
+                )));
+            }
+            if !mitre_filter.is_empty() {
+                where_clause.push_str(" AND mitre_attack ILIKE ?");
+                params.push(json!(format!("%{}%", mitre_filter.to_ascii_uppercase())));
             }
             let whole = query.trim().to_lowercase();
             let sql = format!(
-                "SELECT name, category, description, LEFT(content, 700) AS snippet FROM biz_skill WHERE enabled = 1 AND ({}) ORDER BY CASE WHEN lower(name) = ? THEN 0 WHEN name ILIKE ? THEN 1 WHEN description ILIKE ? OR category ILIKE ? THEN 2 ELSE 3 END, length(content) DESC, category, name LIMIT 60",
-                conds.join(" OR ")
+                "SELECT name, category, description, LEFT(content, 700) AS snippet, subdomain, when_to_use AS whenToUse, mitre_attack AS mitreAttack FROM biz_skill WHERE enabled = 1 AND ({where_clause}) ORDER BY CASE WHEN lower(name) = ? THEN 0 WHEN name ILIKE ? THEN 1 WHEN description ILIKE ? OR category ILIKE ? THEN 2 ELSE 3 END, length(content) DESC, category, name LIMIT 60"
             );
             params.push(json!(whole));
             params.push(json!(format!("%{}%", query.trim())));
@@ -990,6 +1029,10 @@ impl AgentToolExecutor {
             let rows: Vec<Value> = rows
                 .into_iter()
                 .filter(|r| allowed_row(r))
+                .map(|mut r| {
+                    crate::skill_meta::enrich_skill_row_json(&mut r);
+                    r
+                })
                 .take(12)
                 .collect();
             return Ok(json!({
@@ -1032,7 +1075,7 @@ impl AgentToolExecutor {
             .state
             .db
             .query_one(
-                "SELECT name, category, description, content FROM biz_skill WHERE name = ? AND enabled = 1",
+                "SELECT name, category, description, content, subdomain, when_to_use AS whenToUse, mitre_attack AS mitreAttack, tags, capability_contract AS capabilityContract, safety_critical AS safetyCritical FROM biz_skill WHERE name = ? AND enabled = 1",
                 &[json!(wanted)],
             )
             .map_err(|e| e.to_string())?;
@@ -1147,6 +1190,32 @@ impl AgentToolExecutor {
                 }
                 if !attachment_rows.is_empty() {
                     out["attachments"] = Value::Array(attachment_rows);
+                }
+                if resolved_path.is_empty() {
+                    // 主正文读取：附带恢复的 frontmatter 元数据；capability_contract 渲染到独立字段，
+                    // 不改变正文 content 与 totalBytes 字节计数（保持分段拼接逐字节一致）。
+                    let cc_raw = r["capabilityContract"].as_str().unwrap_or("").to_string();
+                    let cc_val: Value = if cc_raw.trim().is_empty() {
+                        Value::Null
+                    } else {
+                        serde_json::from_str(&cc_raw).unwrap_or(Value::Null)
+                    };
+                    let contract_text = if cc_val.is_null() {
+                        String::new()
+                    } else {
+                        ruoyi_domain::render_contract_block(&cc_val)
+                    };
+                    out["subdomain"] = r["subdomain"].clone();
+                    out["whenToUse"] = r["whenToUse"].clone();
+                    out["mitreAttack"] = r["mitreAttack"].clone();
+                    out["tags"] = r["tags"].clone();
+                    crate::skill_meta::enrich_skill_row_json(&mut out);
+                    out["capabilityContract"] = cc_val;
+                    out["capabilityContractText"] = json!(contract_text);
+                    out["safetyCritical"] = json!(
+                        r["safetyCritical"].as_i64() == Some(1)
+                            || r["safetyCritical"].as_bool() == Some(true)
+                    );
                 }
                 Ok(out.to_string())
             }
@@ -2296,6 +2365,23 @@ impl AgentToolExecutor {
                 )
             }
             "load_skill" => self.tool_load_skill(args),
+            "cvss_score"
+            | "check_finding_quality"
+            | "audit_skill_content"
+            | "adcs_analyze"
+            | "iam_policy_audit"
+            | "s3_buckets_from_text"
+            | "user_data_secrets"
+            | "tfstate_audit"
+            | "k8s_audit"
+            | "binary_identify" => self.dispatch_audit_tool(tool, args),
+            "verify_finding" | "coverage_cell_update" | "coverage_status" => {
+                self.dispatch_verify_tool(tool, args, &format!("verify-{}", now_millis()))
+                    .await
+            }
+            "commit_plan_dag" | "revoke_fact" | "record_plan_fact" | "workflow_guide" => {
+                self.dispatch_plan_tool(tool, args)
+            }
             "send_agent_message" => self.tool_send_agent_message(args),
             "nmap_scan" => self.tool_nmap_scan(args).await,
             "nuclei_scan" => self.tool_nuclei_scan(args).await,
@@ -2353,11 +2439,98 @@ impl AgentToolExecutor {
                     })
                     .collect();
                 self.grants.unlock_tools(unlocked.iter().cloned());
+                // 跨 MCP 服务搜索具体工具（借鉴 Decepticon search_mcp_tools）：不污染平台工具 unlocked 集，
+                // 仅返回已授权且对当前 Agent 可见的 MCP 服务内的匹配工具摘要，指引模型用 mcp_describe / mcp_call。
+                let mcp_terms = skill_query_terms(&q);
+                let mcp_tools_out = if mcp_terms.is_empty()
+                    || !crate::agent_contract::agent_policy_allows(
+                        &self.state,
+                        self.effective_agent_key(),
+                        self.policy_override.as_ref(),
+                        &self.grants,
+                        "mcp_call",
+                    ) {
+                    Vec::new()
+                } else {
+                    let servers = self
+                        .state
+                        .db
+                        .query_json(
+                            "SELECT server_id, name, tools, visibility_agents FROM biz_mcp_server WHERE enabled = 1 ORDER BY server_id",
+                            &[],
+                        )
+                        .unwrap_or_default();
+                    let mut found: Vec<Value> = Vec::new();
+                    for srv in servers {
+                        if found.len() >= limit * 2 {
+                            break;
+                        }
+                        let sname = srv["name"].as_str().unwrap_or("");
+                        let vis = srv["visibility_agents"].as_str().unwrap_or("[]");
+                        if !crate::agent_contract::mcp_visible_to_agent(
+                            vis,
+                            self.effective_agent_key(),
+                        ) {
+                            continue;
+                        }
+                        if crate::agent_contract::mcp_server_allowed_for_agent(
+                            &self.state,
+                            self.effective_agent_key(),
+                            self.policy_override.as_ref(),
+                            &self.grants,
+                            sname,
+                        )
+                        .is_err()
+                        {
+                            continue;
+                        }
+                        let tools_val = match &srv["tools"] {
+                            Value::String(s) => {
+                                serde_json::from_str::<Value>(s).unwrap_or(json!([]))
+                            }
+                            other => other.clone(),
+                        };
+                        if let Some(arr) = tools_val.as_array() {
+                            for t in arr {
+                                let tname = t["name"].as_str().unwrap_or("");
+                                if tname.is_empty() {
+                                    continue;
+                                }
+                                let desc = t["description"].as_str().unwrap_or("");
+                                let hay = format!("{tname} {desc}").to_lowercase();
+                                let score: usize = mcp_terms
+                                    .iter()
+                                    .map(|t| {
+                                        if hay.contains(&t.to_lowercase()) {
+                                            1
+                                        } else {
+                                            0
+                                        }
+                                    })
+                                    .sum();
+                                if score == 0 {
+                                    continue;
+                                }
+                                found.push(json!({
+                                    "server": sname,
+                                    "tool": tname,
+                                    "description": crate::context::truncate_bytes(desc, 200),
+                                    "score": score,
+                                    "call": "mcp_call",
+                                    "hint": format!("先 mcp_describe(server=\"{sname}\", tool=\"{tname}\") 查看 inputSchema，再 mcp_call(server=\"{sname}\", tool=\"{tname}\", arguments={{...}}) 调用"),
+                                }));
+                            }
+                        }
+                    }
+                    found.sort_by(|a, b| b["score"].as_i64().cmp(&a["score"].as_i64()));
+                    found.into_iter().take(limit).collect()
+                };
                 Ok(json!({
                     "query": q,
                     "tools": list,
                     "unlocked": unlocked,
-                    "note": "命中工具的完整 Schema 已解锁并在下一回合下发（仅限当前 Agent 允许集合内）"
+                    "mcpTools": mcp_tools_out,
+                    "note": "命中工具的完整 Schema 已解锁并在下一回合下发（仅限当前 Agent 允许集合内）；mcpTools 为已授权 MCP 服务内匹配工具，用 mcp_describe + mcp_call 调用"
                 })
                 .to_string())
             }
@@ -3030,9 +3203,30 @@ impl AgentToolExecutor {
 
     fn tool_report_finding(&self, args: &Value) -> Result<String, String> {
         let title = a_str(args, "title");
+        let cvss_vector = a_str(args, "cvss_vector").trim().to_string();
+        let mut cvss_computed_score: Option<f64> = None;
+        let mut cvss_expected_sev: Option<String> = None;
+        if !cvss_vector.is_empty() {
+            let sc = ruoyi_domain::cvss::score_vector(&cvss_vector).map_err(|e| {
+                format!("cvss_vector 非法：{e}（请先用 cvss_score 工具计算正确向量与等级）")
+            })?;
+            let s = sc["environmental_score"].as_f64().unwrap_or(0.0);
+            cvss_computed_score = Some(s);
+            cvss_expected_sev = Some(ruoyi_domain::cvss::severity_code(s).to_string());
+        }
+        let severity_given = !a_str(args, "severity").trim().is_empty();
         let severity = {
             let s = a_str(args, "severity");
-            if s.is_empty() {
+            if let Some(exp) = &cvss_expected_sev {
+                if severity_given && s.to_lowercase() != exp.as_str() {
+                    return Err(format!(
+                        "CVSS 等级不一致：向量重算得分为 {}（等级 {exp}），与传入 severity={} 不符；请修正向量或用 cvss_score 核对后填写 {exp}",
+                        cvss_computed_score.unwrap_or(0.0),
+                        s.to_lowercase()
+                    ));
+                }
+                exp.clone()
+            } else if s.is_empty() {
                 "medium".into()
             } else {
                 s.to_lowercase()
@@ -3077,6 +3271,9 @@ impl AgentToolExecutor {
             .db
             .query_one("SELECT finding_id AS id FROM biz_finding WHERE task_id = ? AND fingerprint = ? LIMIT 1", &[json!(self.task_id), json!(fp)])
             .map_err(|e| e.to_string())?;
+        let mut final_summary = summary.clone();
+        let mut final_detail = detail.clone();
+        let mut final_remediation = remediation.clone();
         let finding_id = if let Some(row) = existing {
             let id = row["id"].as_i64().unwrap_or(0);
             let mut f = self
@@ -3099,6 +3296,9 @@ impl AgentToolExecutor {
             f.evidence_level = level.clone();
             f.status = status.clone();
             f.update_time = now_string();
+            final_summary = f.summary.clone();
+            final_detail = f.detail.clone();
+            final_remediation = f.remediation.clone();
             let _ = self.state.db.update_finding(&f);
             id
         } else {
@@ -3125,6 +3325,69 @@ impl AgentToolExecutor {
                 .map_err(|e| e.to_string())?;
             id
         };
+        if let Some(sc) = cvss_computed_score {
+            let _ = self.state.db.execute(
+                "UPDATE biz_finding SET cvss = ?, cvss_vector = ? WHERE finding_id = ?",
+                &[json!(sc), json!(cvss_vector), json!(finding_id)],
+            );
+        }
+        // 批次 2：result_kind 多维状态 + verdict 内容哈希绑定（内容变化使旧独立验证结论失效）
+        let meta_row = self
+            .state
+            .db
+            .query_one(
+                "SELECT cvss, cvss_vector AS vec, result_kind AS rk, verdict_content_hash AS h, verification_status AS vs FROM biz_finding WHERE finding_id = ?",
+                &[json!(finding_id)],
+            )
+            .ok()
+            .flatten()
+            .unwrap_or(Value::Null);
+        let eff_vec = meta_row["vec"].as_str().unwrap_or("").to_string();
+        let kind_arg = a_str(args, "result_kind");
+        if !kind_arg.trim().is_empty() {
+            let k = ruoyi_domain::verify::parse_result_kind(&kind_arg)
+                .map_err(|e| format!("result_kind 校验失败：{e}"))?;
+            let has_cvss =
+                !eff_vec.trim().is_empty() || meta_row["cvss"].as_f64().unwrap_or(0.0) != 0.0;
+            if k != "vulnerability" && has_cvss {
+                return Err(format!(
+                    "result_kind={k} 为非漏洞结果，不得携带 CVSS 分数/向量；请去掉 cvss_vector 或改回 vulnerability"
+                ));
+            }
+            let _ = self.state.db.execute(
+                "UPDATE biz_finding SET result_kind = ? WHERE finding_id = ?",
+                &[json!(k), json!(finding_id)],
+            );
+        }
+        let content_hash =
+            ruoyi_domain::verify::finding_content_hash(&ruoyi_domain::verify::FindingContent {
+                title: title.clone(),
+                cwe: cwe.clone(),
+                severity: severity.clone(),
+                evidence_level: level.clone(),
+                summary: final_summary.clone(),
+                detail: final_detail.clone(),
+                remediation: final_remediation.clone(),
+                cvss_vector: eff_vec.clone(),
+            });
+        let old_hash = meta_row["h"].as_str().unwrap_or("").to_string();
+        let old_vs = meta_row["vs"].as_str().unwrap_or("unverified").to_string();
+        if !old_hash.is_empty() && old_hash != content_hash {
+            let _ = self.state.db.execute(
+                "UPDATE biz_finding SET verification_status = 'unverified', verdict_content_hash = '', verification_rationale = CASE WHEN verification_rationale = '' THEN '内容变更导致验证失效，需重新独立验证' ELSE verification_rationale || ' [内容变更导致验证失效]' END WHERE finding_id = ?",
+                &[json!(finding_id)],
+            );
+            record_activity(
+                &self.state,
+                self.task_id,
+                "finding_verdict_invalidated",
+                &self.actor,
+                &format!(
+                    "漏洞 #{finding_id} 内容变更，旧验证结论（{old_vs}）已失效，需重新独立验证"
+                ),
+                json!({ "findingId": finding_id, "oldVerdict": old_vs, "oldHash": old_hash, "newHash": content_hash }),
+            );
+        }
         // 绑定证明流量（proof）
         let traffic_id = a_i64(args, "traffic_id");
         if traffic_id > 0 {
@@ -3194,7 +3457,7 @@ impl AgentToolExecutor {
             json!({ "findingId": finding_id, "fingerprint": fp }),
         );
         self.state.wake_task(self.task_id);
-        Ok(json!({ "findingId": finding_id, "fingerprint": fp, "assetId": asset_id, "evidenceLevel": level, "severity": severity }).to_string())
+        Ok(json!({ "findingId": finding_id, "fingerprint": fp, "assetId": asset_id, "evidenceLevel": level, "severity": severity, "cvss": cvss_computed_score.unwrap_or(0.0), "cvssVector": cvss_vector }).to_string())
     }
 
     fn tool_add_intent(&self, args: &Value) -> Result<String, String> {
@@ -3876,6 +4139,9 @@ impl AgentToolExecutor {
         if command.trim().is_empty() {
             return Err("command is required".into());
         }
+        crate::routes::tools::command_scope_guard(&self.state, self.task_id, &command)
+            .await
+            .map_err(|e| e.msg)?;
         let outcome = self
             .guard_eval("job_start", "command", &command, true, None)
             .await?;
@@ -5135,6 +5401,11 @@ impl AgentToolExecutor {
             ),
             if receipt.return_code == 0 {
                 "ok"
+            } else if receipt.stderr.contains("[scope_blocked]")
+                || receipt.stderr.contains("[program_blocked]")
+                || receipt.stderr.contains("[roe_blocked]")
+            {
+                "blocked"
             } else {
                 "error"
             },

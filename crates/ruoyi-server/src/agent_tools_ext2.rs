@@ -2846,21 +2846,21 @@ impl AgentToolExecutor {
         } else {
             1
         };
+        let mut cols: Vec<(&str, Value)> = vec![
+            ("name", json!(name.trim())),
+            ("category", json!(a_str(args, "category"))),
+            ("description", json!(a_str(args, "description"))),
+            ("content", json!(content)),
+            ("enabled", json!(enabled)),
+            ("create_time", json!(now_string())),
+            ("update_time", json!(now_string())),
+        ];
+        cols.extend(crate::skill_meta::meta_columns_for_content(&content));
+        let audit_warnings = crate::skill_meta::audit_warnings_for_content(name.trim(), &content);
         let id = self
             .state
             .db
-            .insert(
-                "biz_skill",
-                &[
-                    ("name", json!(name.trim())),
-                    ("category", json!(a_str(args, "category"))),
-                    ("description", json!(a_str(args, "description"))),
-                    ("content", json!(content)),
-                    ("enabled", json!(enabled)),
-                    ("create_time", json!(now_string())),
-                    ("update_time", json!(now_string())),
-                ],
-            )
+            .insert("biz_skill", &cols)
             .map_err(|e| e.to_string())?;
         record_activity(
             &self.state,
@@ -2870,7 +2870,7 @@ impl AgentToolExecutor {
             &format!("创建技能 {}（#{id}）", name.trim()),
             json!({ "skillId": id }),
         );
-        Ok(json!({ "skillId": id, "name": name.trim(), "enabled": enabled != 0 }).to_string())
+        Ok(json!({ "skillId": id, "name": name.trim(), "enabled": enabled != 0, "auditWarnings": audit_warnings }).to_string())
     }
 
     pub(super) fn tool_update_skill_file(&self, args: &Value) -> Result<String, String> {
@@ -2902,7 +2902,11 @@ impl AgentToolExecutor {
         let mut cols: Vec<(&str, Value)> = vec![("update_time", json!(now_string()))];
         let content = a_str(args, "content");
         if !content.is_empty() {
-            cols.push(("content", json!(content)));
+            cols.push(("content", json!(content.clone())));
+            for (k, v) in crate::skill_meta::meta_columns_for_content(&content) {
+                cols.retain(|(ek, _)| *ek != k);
+                cols.push((k, v));
+            }
         }
         let description = a_str(args, "description");
         if !description.is_empty() {

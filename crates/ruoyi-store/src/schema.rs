@@ -1558,4 +1558,94 @@ DELETE FROM biz_transcript_blob tb WHERE NOT EXISTS (
   SELECT 1 FROM biz_task t WHERE t.task_id = tb.task_id
 );
 
+-- Decepticon 移植批次 1：技能 frontmatter 元数据列与 CVSS 向量列（幂等追加，绝不修改既有列）
+ALTER TABLE biz_skill ADD COLUMN IF NOT EXISTS subdomain TEXT NOT NULL DEFAULT '';
+ALTER TABLE biz_skill ADD COLUMN IF NOT EXISTS when_to_use TEXT NOT NULL DEFAULT '';
+ALTER TABLE biz_skill ADD COLUMN IF NOT EXISTS mitre_attack TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE biz_skill ADD COLUMN IF NOT EXISTS tags TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE biz_skill ADD COLUMN IF NOT EXISTS source_path TEXT NOT NULL DEFAULT '';
+ALTER TABLE biz_skill ADD COLUMN IF NOT EXISTS capability_contract TEXT NOT NULL DEFAULT '';
+ALTER TABLE biz_skill ADD COLUMN IF NOT EXISTS safety_critical BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE biz_skill ADD COLUMN IF NOT EXISTS content_sha256 TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_biz_skill_subdomain ON biz_skill(subdomain);
+CREATE INDEX IF NOT EXISTS idx_biz_skill_source_path ON biz_skill(source_path);
+ALTER TABLE biz_finding ADD COLUMN IF NOT EXISTS cvss_vector TEXT NOT NULL DEFAULT '';
+
+-- Decepticon 移植批次 2：独立验证闭环字段（verdict 与 result_kind / report_status 分离）与覆盖台账表
+ALTER TABLE biz_finding ADD COLUMN IF NOT EXISTS verification_status TEXT NOT NULL DEFAULT 'unverified';
+ALTER TABLE biz_finding ADD COLUMN IF NOT EXISTS verification_rationale TEXT NOT NULL DEFAULT '';
+ALTER TABLE biz_finding ADD COLUMN IF NOT EXISTS verified_by TEXT NOT NULL DEFAULT '';
+ALTER TABLE biz_finding ADD COLUMN IF NOT EXISTS verified_by_intent_id BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE biz_finding ADD COLUMN IF NOT EXISTS verdict_content_hash TEXT NOT NULL DEFAULT '';
+ALTER TABLE biz_finding ADD COLUMN IF NOT EXISTS result_kind TEXT NOT NULL DEFAULT 'vulnerability';
+ALTER TABLE biz_finding ADD COLUMN IF NOT EXISTS report_status TEXT NOT NULL DEFAULT 'draft';
+ALTER TABLE biz_finding ADD COLUMN IF NOT EXISTS program_eligibility TEXT NOT NULL DEFAULT 'unknown';
+ALTER TABLE biz_finding ADD COLUMN IF NOT EXISTS novelty_status TEXT NOT NULL DEFAULT 'unknown';
+ALTER TABLE biz_finding ADD COLUMN IF NOT EXISTS confidence TEXT NOT NULL DEFAULT '';
+ALTER TABLE biz_finding ADD COLUMN IF NOT EXISTS confidence_rationale TEXT NOT NULL DEFAULT '';
+ALTER TABLE biz_finding ADD COLUMN IF NOT EXISTS counterevidence TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_biz_finding_verification ON biz_finding(task_id, verification_status);
+CREATE TABLE IF NOT EXISTS biz_coverage_cell (
+  cell_id BIGSERIAL PRIMARY KEY,
+  task_id BIGINT NOT NULL DEFAULT 0,
+  cell_key TEXT NOT NULL DEFAULT '',
+  surface TEXT NOT NULL DEFAULT '',
+  risk_area TEXT NOT NULL DEFAULT '',
+  vector TEXT NOT NULL DEFAULT '',
+  actor TEXT NOT NULL DEFAULT '',
+  state TEXT NOT NULL DEFAULT 'untested',
+  outcome TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '',
+  evidence_ref TEXT NOT NULL DEFAULT '',
+  waive_reason TEXT NOT NULL DEFAULT '',
+  create_by TEXT NOT NULL DEFAULT '',
+  create_time TEXT NOT NULL DEFAULT '',
+  update_time TEXT NOT NULL DEFAULT '',
+  UNIQUE(task_id, cell_key)
+);
+CREATE INDEX IF NOT EXISTS idx_biz_coverage_cell_task ON biz_coverage_cell(task_id);
+
+-- Decepticon 移植批次 3：版本化 OPPLAN DAG（意图依赖/乐观锁/事实撤销）与 WORKFLOW 快照 pin
+ALTER TABLE biz_intent ADD COLUMN IF NOT EXISTS stable_key TEXT NOT NULL DEFAULT '';
+ALTER TABLE biz_intent ADD COLUMN IF NOT EXISTS plan_revision BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE biz_intent ADD COLUMN IF NOT EXISTS depends_on TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE biz_intent ADD COLUMN IF NOT EXISTS any_of TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE biz_intent ADD COLUMN IF NOT EXISTS required_fact_ids TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE biz_intent ADD COLUMN IF NOT EXISTS outcome_kind TEXT NOT NULL DEFAULT '';
+ALTER TABLE biz_intent ADD COLUMN IF NOT EXISTS invalidated_reason TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_biz_intent_stable_key ON biz_intent(task_id, stable_key);
+CREATE TABLE IF NOT EXISTS biz_plan_fact (
+  fact_id BIGSERIAL PRIMARY KEY,
+  task_id BIGINT NOT NULL DEFAULT 0,
+  fact_key TEXT NOT NULL DEFAULT '',
+  title TEXT NOT NULL DEFAULT '',
+  verified BIGINT NOT NULL DEFAULT 1,
+  evidence_ref TEXT NOT NULL DEFAULT '',
+  revoked_reason TEXT NOT NULL DEFAULT '',
+  notes TEXT NOT NULL DEFAULT '',
+  plan_revision BIGINT NOT NULL DEFAULT 0,
+  create_time TEXT NOT NULL DEFAULT '',
+  update_time TEXT NOT NULL DEFAULT '',
+  UNIQUE(task_id, fact_key)
+);
+CREATE INDEX IF NOT EXISTS idx_biz_plan_fact_task ON biz_plan_fact(task_id);
+CREATE TABLE IF NOT EXISTS biz_workflow (
+  workflow_id BIGSERIAL PRIMARY KEY,
+  workflow_key TEXT NOT NULL DEFAULT '',
+  version TEXT NOT NULL DEFAULT '1',
+  purpose TEXT NOT NULL DEFAULT 'execution',
+  source TEXT NOT NULL DEFAULT 'builtin',
+  sha256 TEXT NOT NULL DEFAULT '',
+  content TEXT NOT NULL DEFAULT '',
+  stages_json TEXT NOT NULL DEFAULT '[]',
+  enabled BIGINT NOT NULL DEFAULT 1,
+  create_time TEXT NOT NULL DEFAULT '',
+  update_time TEXT NOT NULL DEFAULT '',
+  UNIQUE(workflow_key, version, purpose)
+);
+ALTER TABLE biz_task ADD COLUMN IF NOT EXISTS workflow_key TEXT NOT NULL DEFAULT '';
+ALTER TABLE biz_task ADD COLUMN IF NOT EXISTS workflow_version TEXT NOT NULL DEFAULT '';
+ALTER TABLE biz_task ADD COLUMN IF NOT EXISTS workflow_snapshot TEXT NOT NULL DEFAULT '';
+ALTER TABLE biz_task ADD COLUMN IF NOT EXISTS plan_revision BIGINT NOT NULL DEFAULT 0;
+
 "#;

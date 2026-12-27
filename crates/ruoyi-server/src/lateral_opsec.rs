@@ -470,7 +470,15 @@ fn scope_state(state: &AppState, task_id: i64, host: &str) -> Option<bool> {
         .iter()
         .any(|s| ruoyi_domain::is_authorized(&s.state, &s.source));
     if !has_scope {
-        return None;
+        // fail-closed：与 scope_guard_precheck 的 roe_require_scope 语义保持一致
+        // （默认要求已批准 scope 时返回 Some(false) 拦截，杜绝原先返回 None 被当作“不拦截”放行）。
+        let roe_require_scope = state
+            .settings
+            .lock()
+            .get("biz.roe.require_scope")
+            .map(|v| v.trim() != "false")
+            .unwrap_or(true);
+        return Some(!roe_require_scope);
     }
     Some(ruoyi_domain::scope_allows_host(&scopes, host))
 }

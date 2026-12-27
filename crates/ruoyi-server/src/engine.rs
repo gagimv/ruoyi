@@ -158,7 +158,8 @@ pub struct AgentLoopOutcome {
     pub tool_calls: usize,
 }
 
-/// Planner 可用的只读检索工具集合（永不含 bash / 扫描器 / 发包 / 写回类工具）。
+/// Planner 可用工具集合：只读检索工具 + 计划管理工具（commit_plan_dag / revoke_fact / record_plan_fact / workflow_guide），
+/// 永不含 bash / http_request / 扫描器发包 / 通用 record_fact 写回类工具。
 pub fn planner_allowed_tools(state: &AppState) -> std::collections::BTreeSet<String> {
     let mut set: std::collections::BTreeSet<String> = [
         "kb_search",
@@ -179,6 +180,10 @@ pub fn planner_allowed_tools(state: &AppState) -> std::collections::BTreeSet<Str
         "get_task_graph",
         "get_task_node_detail",
         "expand_digest",
+        "commit_plan_dag",
+        "revoke_fact",
+        "record_plan_fact",
+        "workflow_guide",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -415,6 +420,8 @@ async fn start_engine_inner(
         );
     }
     let _ = state.db.set_task_status(task_id, "running", None);
+    // 批次 3：任务引擎启动即 pin 工作流快照（只写一次，续跑沿用；best-effort 不影响自定义 workflow_key）
+    crate::agent_tools::ensure_task_workflow_pin(&state, task_id);
     let _ = state.db.execute(
         "UPDATE biz_task SET progress = GREATEST(progress, 5) WHERE task_id = ?",
         &[json!(task_id)],
@@ -857,7 +864,81 @@ fn failed_intents_block(intents: &[Intent], limit: usize) -> String {
     out
 }
 
-/// 规划一轮意图：优先复用 open/pending；否则调用 Planner（LLM 或启发式）。
+/// 计算版本化 DAG 的领取修订号映射与 ready open/pending 意图集合。
+/// 未设置 stable_key / depends_on / any_of / required_fact_ids 的传统意图一律视为 ready（完全兼容旧流程）。
+fn dag_readiness(
+    state: &AppState,
+    task_id: i64,
+    all: &[Intent],
+) -> (
+    std::collections::HashMap<i64, i64>,
+    std::collections::HashSet<i64>,
+) {
+    let mut plan_meta: std::collections::HashMap<
+        i64,
+        (String, Vec<String>, Vec<Vec<String>>, Vec<String>, i64),
+    > = std::collections::HashMap::new();
+    for r in state.db.query_json("SELECT intent_id AS id, stable_key AS k, depends_on AS d, any_of AS a, required_fact_ids AS rf, COALESCE(plan_revision,0) AS rev FROM biz_intent WHERE task_id = ?", &[json!(task_id)]).unwrap_or_default() {
+        let id = r["id"].as_i64().unwrap_or(0);
+        if id <= 0 {
+            continue;
+        }
+        let k = r["k"].as_str().unwrap_or("").to_string();
+        let d: Vec<String> = serde_json::from_str(r["d"].as_str().unwrap_or("[]")).unwrap_or_default();
+        let a: Vec<Vec<String>> = serde_json::from_str(r["a"].as_str().unwrap_or("[]")).unwrap_or_default();
+        let rf: Vec<String> = serde_json::from_str(r["rf"].as_str().unwrap_or("[]")).unwrap_or_default();
+        let rev = r["rev"].as_i64().unwrap_or(0);
+        plan_meta.insert(id, (k, d, a, rf, rev));
+    }
+    let verified_facts: std::collections::HashSet<String> = state
+        .db
+        .query_json(
+            "SELECT fact_key AS k FROM biz_plan_fact WHERE task_id = ? AND verified = 1",
+            &[json!(task_id)],
+        )
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|r| r["k"].as_str().map(|s| s.to_string()))
+        .collect();
+    let done_keys: std::collections::HashSet<String> = all
+        .iter()
+        .filter(|i| i.state == "done")
+        .filter_map(|i| plan_meta.get(&i.intent_id).map(|m| m.0.clone()))
+        .filter(|k| !k.is_empty())
+        .collect();
+    let mut revs = std::collections::HashMap::new();
+    let mut ready_ids = std::collections::HashSet::new();
+    for i in all {
+        let Some((k, deps, any_of, req_facts, rev)) = plan_meta.get(&i.intent_id) else {
+            continue;
+        };
+        revs.insert(i.intent_id, *rev);
+        if !matches!(i.state.as_str(), "open" | "pending") {
+            continue;
+        }
+        if k.is_empty() && deps.is_empty() && any_of.is_empty() && req_facts.is_empty() {
+            ready_ids.insert(i.intent_id);
+            continue;
+        }
+        let ok = ruoyi_domain::plan_dag::node_ready(
+            &ruoyi_domain::plan_dag::PlanNode {
+                stable_key: k.clone(),
+                depends_on: deps.clone(),
+                any_of: any_of.clone(),
+                required_fact_ids: req_facts.clone(),
+                ..Default::default()
+            },
+            &done_keys,
+            &verified_facts,
+        );
+        if ok {
+            ready_ids.insert(i.intent_id);
+        }
+    }
+    (revs, ready_ids)
+}
+
+/// 规划一轮意图：优先复用 ready 的 open/pending；否则调用 Planner（LLM 或启发式）。
 async fn plan_round(
     state: &AppState,
     task: &ruoyi_domain::Task,
@@ -870,9 +951,10 @@ async fn plan_round(
     let _ = tier;
     let mut planner_err: Option<String> = None;
     let existing = state.db.list_intents(task_id, None).unwrap_or_default();
-    let has_open = existing
-        .iter()
-        .any(|i| matches!(i.state.as_str(), "open" | "pending"));
+    let (_, ready_open_ids) = dag_readiness(state, task_id, &existing);
+    let has_open = existing.iter().any(|i| {
+        matches!(i.state.as_str(), "open" | "pending") && ready_open_ids.contains(&i.intent_id)
+    });
     if has_open {
         record_activity(
             state,
@@ -962,8 +1044,9 @@ async fn plan_round(
         } else {
             ""
         };
+        let dag_rule = "\n【版本化计划 DAG（可选推荐）】当后续动作存在先后依赖、并行备选分支或前置事实门控时，优先调用工具 commit_plan_dag（expected_revision 必须等于下方给出的当前 planRevision）整图提交带 stable_key / depends_on / any_of / required_fact_ids 的节点；已证实事实在 facts 中带 evidence_ref（自动视为 verified），未证实的预期前置条件必须设 verified=false（后续由 worker/verifier 用 record_plan_fact 附证据核实后才会解锁下游节点）。事实被证伪时用 revoke_fact 级联失效下游。若本轮已成功通过工具提交 DAG（系统检测 plan_revision 增长），正文只写一行简短确认，不要再逐条重复输出意图（引擎会跳过文本意图建单，避免重复执行）。";
         let planner_system = format!(
-            "{planner_prompt}\n基于任务图谱索引、已登记事实与未达成目标，输出 1-4 条新的中文探索意图，每行一条，不要编号与多余解释。不要重复已完成的意图。即使目标闸门已达成，只要还有未覆盖的攻击面（越权/IDOR、支付与资金逻辑、验证码/密码重置、文件上传/读取、注入、SSRF、配置泄露等）或已登记事实指向的深挖方向，必须继续输出新意图；只有在所有可测方向都已 exhausted 且无新线索时才停止产出。{wildcard_note}\n{PLANNER_EASY_FIRST_RULE}\n{PLANNER_QUALITY_RULE}\n{COVERAGE_RULE}\n{PLANNER_DELEGATE_RULE}"
+            "{planner_prompt}\n基于任务图谱索引、已登记事实与未达成目标，输出 1-4 条新的中文探索意图，每行一条，不要编号与多余解释。不要重复已完成的意图。即使目标闸门已达成，只要还有未覆盖的攻击面（越权/IDOR、支付与资金逻辑、验证码/密码重置、文件上传/读取、注入、SSRF、配置泄露等）或已登记事实指向的深挖方向，必须继续输出新意图；只有在所有可测方向都已 exhausted 且无新线索时才停止产出。{wildcard_note}\n{PLANNER_EASY_FIRST_RULE}\n{PLANNER_QUALITY_RULE}\n{COVERAGE_RULE}\n{PLANNER_DELEGATE_RULE}{dag_rule}"
         );
         let planner_user = format!(
             "任务目标：{}\n授权目标：{}\n{}\n{}\n{}\n{}\n未达成目标：{}\n已有意图：{}\n请输出下一轮意图（每行一条，必须具体到接口/账号/验证方法与成功判据）。
@@ -1001,6 +1084,18 @@ async fn plan_round(
                 ))
                 .collect::<Vec<_>>()
                 .join(" | ")
+        );
+        let plan_rev_before: i64 = state
+            .db
+            .query_i64(
+                "SELECT COALESCE(plan_revision,0) FROM biz_task WHERE task_id = ?",
+                &[json!(task_id)],
+            )
+            .unwrap_or(0);
+        let dag_facts_txt: String = state.db.query_json("SELECT fact_key AS k, verified AS v FROM biz_plan_fact WHERE task_id = ? ORDER BY fact_id ASC LIMIT 30", &[json!(task_id)]).unwrap_or_default().iter().map(|r| format!("{}:{}", r["k"].as_str().unwrap_or(""), if r["v"].as_i64().unwrap_or(0) == 1 { "已核实" } else { "待核实" })).collect::<Vec<_>>().join("，");
+        let dag_keys_txt: String = state.db.query_json("SELECT stable_key AS k FROM biz_intent WHERE task_id = ? AND stable_key <> '' ORDER BY intent_id ASC LIMIT 40", &[json!(task_id)]).unwrap_or_default().iter().filter_map(|r| r["k"].as_str().map(|s| s.to_string())).collect::<Vec<_>>().join(",");
+        let planner_user = format!(
+            "{planner_user}\n\n【版本化 DAG 上下文】当前 planRevision={plan_rev_before}。已声明计划事实（无则留空）：{dag_facts_txt}。已有 stable_key：{dag_keys_txt}。"
         );
         let planner_allowed = planner_allowed_tools(state);
         let planner_tools = crate::agent_tools::specs_for_tool_names(state, &planner_allowed);
@@ -1066,6 +1161,28 @@ async fn plan_round(
                             json!({ "round": round, "added": added }),
                         );
                     }
+                }
+                // 若本轮 Planner 已通过工具调用 commit_plan_dag 成功推进了 plan_revision，
+                // 说明 DAG 节点已由工具落库，跳过把正文文本解析成 legacy 意图（防双重派单）。
+                let plan_rev_after: i64 = state
+                    .db
+                    .query_i64(
+                        "SELECT COALESCE(plan_revision,0) FROM biz_task WHERE task_id = ?",
+                        &[json!(task_id)],
+                    )
+                    .unwrap_or(plan_rev_before);
+                if plan_rev_after > plan_rev_before {
+                    record_activity(
+                        state,
+                        task_id,
+                        "plan_dag_adopted",
+                        "planner",
+                        &format!(
+                            "Planner 本轮已提交版本化 DAG（v{plan_rev_before} → v{plan_rev_after}），跳过文本意图重复建单"
+                        ),
+                        json!({ "fromRevision": plan_rev_before, "toRevision": plan_rev_after }),
+                    );
+                    return (Vec::new(), None);
                 }
                 let raw_lines: Vec<String> = resp_content
                     .lines()
@@ -3063,11 +3180,14 @@ async fn run_engine(
                     let slots = worker_conc.saturating_sub(in_flight_ids.len());
                     if slots > 0 {
                         let all = state.db.list_intents(task_id, None).unwrap_or_default();
+                        // 批次 3：OPPLAN DAG ready 判定（depends_on AND / any_of 备选分支 OR / required_fact_ids 已核实）
+                        let (plan_revs, ready_open_ids) = dag_readiness(&state, task_id, &all);
                         let candidates: Vec<Intent> = all
                             .into_iter()
                             .filter(|i| {
                                 (i.state == "open" || i.state == "pending")
                                     && !in_flight_ids.contains(&i.intent_id)
+                                    && ready_open_ids.contains(&i.intent_id)
                             })
                             .collect();
                         let task_remaining_secs = {
@@ -3092,9 +3212,10 @@ async fn run_engine(
                             }
                             worker_seq += 1;
                             let worker = format!("worker-{}", ((worker_seq - 1) % worker_conc) + 1);
+                            let plan_rev = plan_revs.get(&intent.intent_id).copied().unwrap_or(0);
                             let claimed = state.db.execute(
-                                "UPDATE biz_intent SET state = 'claimed', worker = ?, update_time = ? WHERE intent_id = ? AND state IN ('open','pending')",
-                                &[json!(worker), json!(now_string()), json!(intent.intent_id)],
+                                "UPDATE biz_intent SET state = 'claimed', worker = ?, update_time = ? WHERE intent_id = ? AND state IN ('open','pending') AND COALESCE(plan_revision,0) = ?",
+                                &[json!(worker), json!(now_string()), json!(intent.intent_id), json!(plan_rev)],
                             ).unwrap_or(0);
                             if claimed != 1 {
                                 continue;

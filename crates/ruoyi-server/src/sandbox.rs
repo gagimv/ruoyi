@@ -23,6 +23,39 @@ pub fn container_name(task_id: i64) -> String {
     format!("ruoyi-sbx-{task_id}")
 }
 
+/// 计算任务沙箱使用的 bridge 网络名：默认共享网络 `ruoyi-sandbox-net` 下按任务隔离为
+/// `ruoyi-sbx-net-{task_id}`（借助 Docker 原生跨 bridge DOCKER-ISOLATION 链阻断不同任务沙箱互访），
+/// 同时避免所有沙箱同处一个二层广播域；显式自定义网络或关闭 per-task 开关时沿用配置值。
+pub fn task_network_for(base_network: &str, task_id: i64, per_task_enabled: bool) -> String {
+    let base = if base_network.trim().is_empty() {
+        "ruoyi-sandbox-net"
+    } else {
+        base_network.trim()
+    };
+    if per_task_enabled && task_id > 0 && base == "ruoyi-sandbox-net" {
+        format!("ruoyi-sbx-net-{task_id}")
+    } else {
+        base.to_string()
+    }
+}
+
+pub fn per_task_network_enabled(state: &AppState) -> bool {
+    state
+        .settings
+        .lock()
+        .get("biz.sandbox.per_task_network")
+        .map(|v| v.trim() != "false" && v.trim() != "0")
+        .unwrap_or_else(|| env_bool("RUOYI_SANDBOX_PER_TASK_NETWORK", true))
+}
+
+pub fn task_network(state: &AppState, task_id: i64) -> String {
+    task_network_for(
+        &state.config.sandbox_network,
+        task_id,
+        per_task_network_enabled(state),
+    )
+}
+
 fn env_bool(name: &str, default: bool) -> bool {
     std::env::var(name)
         .map(|v| {
@@ -307,7 +340,7 @@ pub async fn ensure(state: &AppState, task_id: i64) -> Result<String, String> {
     let host_data = host_data_dir(state);
     ensure_inner(
         &state.config.sandbox_image,
-        &state.config.sandbox_network,
+        &task_network(state, task_id),
         &state.config.sandbox_extra_args,
         &host_data,
         task_id,
@@ -393,7 +426,7 @@ pub async fn exec(
     let host_data = host_data_dir(state);
     exec_inner(
         &state.config.sandbox_image,
-        &state.config.sandbox_network,
+        &task_network(state, task_id),
         &state.config.sandbox_extra_args,
         &host_data,
         task_id,
@@ -432,6 +465,11 @@ impl ruoyi_harness::ToolExecutor for SandboxToolExecutor {
             .get("timeout_s")
             .and_then(|v| v.as_u64())
             .unwrap_or(30);
+        if let Err(e) =
+            crate::routes::tools::command_scope_guard(&self.state, self.task_id, command).await
+        {
+            return Receipt::new(call_id, tool, arguments, 1, "", &e.msg, 0);
+        }
         exec(&self.state, self.task_id, call_id, command, timeout_s).await
     }
 }
@@ -442,6 +480,17 @@ pub async fn cleanup(state: &AppState, task_id: i64) {
         return;
     }
     remove_container(&container_name(task_id)).await;
+    let net = task_network(state, task_id);
+    // 只清理本任务专属 bridge 网络，绝不删共享网络或用户自定义网络
+    if task_id > 0 && net == format!("ruoyi-sbx-net-{task_id}") {
+        let _ = tokio::process::Command::new("docker")
+            .args(["network", "rm", &net])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
 }
 
 /// 沙箱运行态（供接口/前端展示）。
@@ -482,6 +531,7 @@ pub async fn status(state: &AppState) -> Value {
         "dockerAvailable": docker_ok,
         "image": state.config.sandbox_image,
         "network": state.config.sandbox_network,
+        "perTaskNetwork": per_task_network_enabled(state),
         "workdir": WORKDIR_IN_CONTAINER,
         "containers": containers,
         "runningCount": containers.len(),
@@ -593,6 +643,24 @@ mod tests {
         assert_eq!(args[4], "-lc");
         assert_eq!(args[5], "nmap -Pn 127.0.0.1; echo hi");
         assert_eq!(args.len(), 6);
+    }
+
+    #[test]
+    fn per_task_network_isolates_default_bridge_only() {
+        assert_eq!(
+            task_network_for("ruoyi-sandbox-net", 12, true),
+            "ruoyi-sbx-net-12"
+        );
+        assert_ne!(
+            task_network_for("ruoyi-sandbox-net", 12, true),
+            task_network_for("ruoyi-sandbox-net", 13, true)
+        );
+        assert_eq!(
+            task_network_for("ruoyi-sandbox-net", 12, false),
+            "ruoyi-sandbox-net"
+        );
+        assert_eq!(task_network_for("custom-net", 12, true), "custom-net");
+        assert_eq!(task_network_for("", 0, true), "ruoyi-sandbox-net");
     }
 
     /// 真实 Docker 冒烟测试：默认 ignored，CI 中设置 RUOYI_TEST_DOCKER=1 运行

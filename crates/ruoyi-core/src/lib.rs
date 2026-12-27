@@ -5,6 +5,7 @@
 
 pub mod config;
 pub mod crypto;
+pub mod quarantine;
 pub mod query;
 pub mod response;
 pub mod time;

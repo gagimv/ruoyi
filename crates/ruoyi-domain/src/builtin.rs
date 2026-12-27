@@ -1050,6 +1050,11 @@ WAF 是位于源站前的“签名 + 评分”引擎。绕过目标只有三类�
 /// Decepticon（Apache-2.0）移植技能包：`{name, category, description, content, enabled}` 数组。
 const DECEPTICON_SKILLS_JSON: &str = include_str!("../assets/decepticon_skills.json");
 
+/// 不过滤名称冲突的完整 328 个 Decepticon 原始技能列表（供种子按 source_path 补全被内置同名遮蔽的条目）。
+pub fn decepticon_raw_skills() -> Vec<Skill> {
+    serde_json::from_str::<Vec<Skill>>(DECEPTICON_SKILLS_JSON).unwrap_or_default()
+}
+
 /// 内置漏洞情报样例（NVD/KEV 风格；离线可用，可通过 `/business/vulnintel/sync` 导入/覆盖）。
 pub fn builtin_intel() -> Vec<VulnIntel> {
     let mk = |cve: &str,

@@ -105,11 +105,8 @@ fn host_matches_target(host: &str, target: &str, include_subdomains: bool) -> bo
 }
 
 pub fn normalize_host(raw: &str) -> String {
-    let s = raw.trim().to_lowercase();
-    let s = s.split("://").nth(1).unwrap_or(&s).to_string();
-    let s = s.split('/').next().unwrap_or("").to_string();
-    let s = s.split(':').next().unwrap_or("").to_string();
-    s.trim_end_matches('.').to_string()
+    // 统一走 canon_host（正确处理 userinfo@、IPv6 [::1]:port、非标准 IP 归一），并保留 `*.` 通配前缀。
+    crate::command_targets::canon_host(raw)
 }
 
 pub fn extract_host(url: &str) -> Option<String> {
@@ -235,12 +232,14 @@ pub fn cidr_contains(cidr: &str, ip: &str) -> bool {
 }
 
 /// 判断主机是否落在任务已授权范围内（只认授权谓词）。
+/// 对 IP 字面量先做非标准编码归一（packed/hex/八进制/短地址），防 `http://2852039166` 绕过 CIDR 黑名单。
 pub fn scope_allows_host(entries: &[ScopeEntry], host: &str) -> bool {
     let h = normalize_host(host);
     if h.is_empty() {
         return false;
     }
-    let ip = parse_ipv4(&h);
+    let canon_ip = crate::command_targets::canonical_ip_literal(&h).unwrap_or_else(|| h.clone());
+    let ip = parse_ipv4(&canon_ip);
     for e in entries {
         if !is_authorized(&e.state, &e.source) {
             continue;
@@ -248,7 +247,11 @@ pub fn scope_allows_host(entries: &[ScopeEntry], host: &str) -> bool {
         let target = e.target.trim().to_lowercase();
         match e.scope_type.as_str() {
             "host" => {
-                if host_matches_target(&h, &target, false) {
+                let th = crate::command_targets::canonical_ip_literal(&target)
+                    .unwrap_or_else(|| target.clone());
+                if host_matches_target(&canon_ip, &th, false)
+                    || host_matches_target(&h, &target, false)
+                {
                     return true;
                 }
             }
@@ -263,10 +266,15 @@ pub fn scope_allows_host(entries: &[ScopeEntry], host: &str) -> bool {
                         return true;
                     }
                 }
+                if target.contains(':') && ipv6_cidr_contains(&target, &canon_ip) {
+                    return true;
+                }
             }
             "url" => {
                 if let Some(uh) = extract_host(&target) {
-                    if uh == h {
+                    let uh_canon =
+                        crate::command_targets::canonical_ip_literal(&uh).unwrap_or(uh.clone());
+                    if uh == h || uh_canon == canon_ip {
                         return true;
                     }
                 }
@@ -275,6 +283,77 @@ pub fn scope_allows_host(entries: &[ScopeEntry], host: &str) -> bool {
         }
     }
     false
+}
+
+fn ipv6_cidr_contains(cidr: &str, ip: &str) -> bool {
+    use std::net::Ipv6Addr;
+    use std::str::FromStr;
+    let Some((net_s, p_s)) = cidr.split_once('/') else {
+        return false;
+    };
+    let Ok(p) = p_s.parse::<u32>() else {
+        return false;
+    };
+    if p > 128 {
+        return false;
+    }
+    let (Ok(net), Ok(addr)) = (Ipv6Addr::from_str(net_s), Ipv6Addr::from_str(ip)) else {
+        return false;
+    };
+    let mask: u128 = if p == 0 { 0 } else { u128::MAX << (128 - p) };
+    (u128::from(net) & mask) == (u128::from(addr) & mask)
+}
+
+/// 判断 CIDR 目标（如 `10.20.0.0/24`）是否被任务已授权范围完整覆盖。
+/// 规则：前缀 >= 32/128（单 IP）按主机判定；否则要求存在一条已授权 CIDR 网段完整包含该目标网段。
+/// 判断 IP 地址是否落在指定 CIDR 网段内（支持 IPv4/IPv6）。
+pub fn cidr_contains_any(cidr: &str, ip: &str) -> bool {
+    if cidr.contains(':') {
+        ipv6_cidr_contains(cidr, ip)
+    } else {
+        cidr_contains(cidr, ip)
+    }
+}
+
+pub fn scope_allows_cidr(entries: &[ScopeEntry], cidr: &str) -> bool {
+    let Some((base_ip, prefix)) = crate::command_targets::canonical_cidr(cidr).map(|(s, p)| {
+        let ip = s.split('/').next().unwrap_or("").to_string();
+        (ip, p)
+    }) else {
+        return false;
+    };
+    if (prefix == 32 && base_ip.contains('.')) || (prefix == 128 && base_ip.contains(':')) {
+        return scope_allows_host(entries, &base_ip);
+    }
+    entries.iter().any(|e| {
+        if !is_authorized(&e.state, &e.source) || e.scope_type != "cidr" {
+            return false;
+        }
+        let Some((s_net, s_p)) = e
+            .target
+            .split_once('/')
+            .and_then(|(n, ps)| ps.parse::<u8>().ok().map(|p| (n.trim().to_string(), p)))
+        else {
+            return false;
+        };
+        if base_ip.contains('.') && !s_net.contains(':') {
+            if s_p > 32 || s_p > prefix {
+                return false;
+            }
+            let (Some(sn), Some(ti)) = (parse_ipv4(&s_net), parse_ipv4(&base_ip)) else {
+                return false;
+            };
+            let mask: u32 = if s_p == 0 { 0 } else { u32::MAX << (32 - s_p) };
+            (sn & mask) == (ti & mask)
+        } else if base_ip.contains(':') && s_net.contains(':') {
+            s_p <= 128 && s_p <= prefix && {
+                let net_str = format!("{s_net}/{s_p}");
+                ipv6_cidr_contains(&net_str, &base_ip)
+            }
+        } else {
+            false
+        }
+    })
 }
 
 fn format_ipv4(ip: u32) -> String {
@@ -362,5 +441,26 @@ mod tests {
         assert!(!scope_allows_host(&entries, "auto.example.net"));
         assert!(!scope_allows_host(&entries, "evil.com"));
         assert!(!scope_allows_host(&entries, "10.11.0.1"));
+        // 非标准编码 IP 同样归一后匹配 CIDR
+        assert!(scope_allows_host(&entries, "http://0xa0a0304/")); // hex 0xa0a0304 = 10.10.3.4
+        assert!(!scope_allows_host(&entries, "http://2852039166/")); // packed 169.254.169.254 不在 10.10.0.0/16 内
+    }
+
+    #[test]
+    fn cidr_scope_containment_and_ipv6_host_normalize() {
+        let entries = vec![
+            entry("10.20.0.0/16", "cidr", "approved", "manual"),
+            entry("::1", "host", "approved", "manual"),
+        ];
+        assert!(scope_allows_cidr(&entries, "10.20.1.0/24"));
+        assert!(scope_allows_cidr(&entries, "10.20.1.5/32"));
+        assert!(!scope_allows_cidr(&entries, "10.21.0.0/16"));
+        assert!(!scope_allows_cidr(&entries, "10.16.0.0/12"));
+        assert!(scope_allows_host(&entries, "[::1]"));
+        assert_eq!(
+            normalize_host("https://root@[2001:db8::2]:443/x"),
+            "2001:db8::2"
+        );
+        assert_eq!(normalize_host("*.Example.com"), "*.example.com");
     }
 }

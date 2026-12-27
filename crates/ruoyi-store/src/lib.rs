@@ -8,6 +8,7 @@ pub mod db;
 pub mod schema;
 pub mod seed;
 pub mod skill_files_data;
+pub mod skill_seed;
 pub mod system;
 
 pub use db::{Db, StoreError};
