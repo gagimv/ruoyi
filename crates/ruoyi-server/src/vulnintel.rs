@@ -388,6 +388,37 @@ fn url_encode(s: &str) -> String {
     out
 }
 
+/// 仅对 `%XX` 做百分号解码（不改动 `+` 或其他字节），可重复执行至收敛：
+/// 修复 Link 头取出的 `after=...%3D%3D` 未解码就被再次 `url_encode` 成 `%253D` 导致 GitHub 400 的 Bug，
+/// 同时兼容库里已经存有单层编码 `after` 的旧游标。
+fn url_decode_pct(s: &str) -> String {
+    let mut cur = s.as_bytes().to_vec();
+    for _ in 0..3 {
+        let mut out = Vec::with_capacity(cur.len());
+        let mut changed = false;
+        let mut i = 0;
+        while i < cur.len() {
+            if cur[i] == b'%' && i + 2 < cur.len() {
+                let h1 = (cur[i + 1] as char).to_digit(16);
+                let h2 = (cur[i + 2] as char).to_digit(16);
+                if let (Some(a), Some(b)) = (h1, h2) {
+                    out.push(((a << 4) | b) as u8);
+                    i += 3;
+                    changed = true;
+                    continue;
+                }
+            }
+            out.push(cur[i]);
+            i += 1;
+        }
+        cur = out;
+        if !changed {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&cur).into_owned()
+}
+
 fn rfc3339_secs_ago(secs: i64) -> String {
     (chrono::Utc::now() - chrono::Duration::seconds(secs))
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
@@ -401,7 +432,7 @@ fn ghsa_parse_cursor(_state: &AppState, raw: &str) -> (String, i64, String) {
         if let Ok(v) = serde_json::from_str::<Value>(t) {
             let since = s_field(&v, "since").to_string();
             let page = v.get("page").and_then(|x| x.as_i64()).unwrap_or(1).max(1);
-            let after = s_field(&v, "after").to_string();
+            let after = url_decode_pct(s_field(&v, "after"));
             return (since, page, after);
         }
     }
@@ -434,7 +465,7 @@ fn extract_after_from_link(link_header: Option<&str>) -> (String, bool) {
                 if let Some(qpos) = url.find('?') {
                     for kv in url[qpos + 1..].split('&') {
                         if let Some(val) = kv.strip_prefix("after=") {
-                            return (val.to_string(), true);
+                            return (url_decode_pct(val), true);
                         }
                     }
                 }
@@ -575,7 +606,13 @@ pub async fn sync_ghsa(
             return Err(reason);
         }
         if !resp.status().is_success() {
-            let msg = format!("GHSA HTTP {code}（第 {page} 页）");
+            let body_txt = resp.text().await.unwrap_or_default();
+            let detail = crate::context::truncate_bytes(body_txt.trim(), 200);
+            let msg = if detail.is_empty() {
+                format!("GHSA HTTP {code}（第 {page} 页）")
+            } else {
+                format!("GHSA HTTP {code}（第 {page} 页）：{detail}")
+            };
             let cursor_now = ghsa_cursor_json(&since, page, &after);
             crate::routes::platform2::intel_sync_cursor_save(state, "ghsa", &cursor_now);
             crate::routes::platform2::intel_sync_state_fail(state, "ghsa", &msg);

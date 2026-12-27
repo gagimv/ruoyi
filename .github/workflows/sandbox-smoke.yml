@@ -101,7 +101,7 @@ jobs:
             gobuster version | head -n 1
             smbclient --version | head -n 1
             python3 --version
-            python3 -c "import impacket; print('impacket ok')"
+            python3 -c "import impacket; print(1)"
             which chisel evil-winrm ldapsearch bloodhound-python nxc || true
           '
 

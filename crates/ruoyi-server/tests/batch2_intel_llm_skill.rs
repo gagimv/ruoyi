@@ -468,6 +468,157 @@ async fn batch2_ghsa_ratelimit_cursor_and_multisource() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn batch2_ghsa_percent_encoded_after_cursor_and_heal() {
+    let _g = lock_tests();
+    let (state, _dir) = test_state("ghsa_pct_after");
+    const RAW_AFTER: &str = "Y3Vyc29yOnYyOpK0MjAyNi0xMi0yNlQxNTozMTo0MFrOAAibBA==";
+    const ENC_AFTER: &str = "Y3Vyc29yOnYyOpK0MjAyNi0xMi0yNlQxNTozMTo0MFrOAAibBA%3D%3D";
+    let seen: Arc<std::sync::Mutex<Vec<(String, String)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_cl = seen.clone();
+
+    let app = Router::new().route(
+        "/advisories",
+        get(
+            move |Query(q): Query<std::collections::HashMap<String, String>>| {
+                let seen = seen_cl.clone();
+                async move {
+                    let after = q.get("after").cloned().unwrap_or_default();
+                    let page = q.get("page").cloned().unwrap_or_default();
+                    seen.lock().unwrap().push((page, after.clone()));
+                    let item = |n: &str, cve: &str| {
+                        json!({
+                            "ghsa_id": n, "cve_id": cve, "summary": format!("title {n}"),
+                            "severity": "high", "published_at": "2026-12-26T10:00:00Z",
+                            "updated_at": "2026-12-26T10:00:00Z", "description": "desc",
+                            "references": [], "vulnerabilities": []
+                        })
+                    };
+                    let mut h = HeaderMap::new();
+                    if after.is_empty() {
+                        h.insert(
+                            "link",
+                            format!(
+                                "<https://api.github.com/advisories?per_page=100&after={ENC_AFTER}>; rel=\"next\""
+                            )
+                            .parse()
+                            .unwrap(),
+                        );
+                        return (
+                            StatusCode::OK,
+                            h,
+                            Json(json!([item("GHSA-PCT-0001", "CVE-B2-PCT-0001")])),
+                        )
+                            .into_response();
+                    }
+                    if after == RAW_AFTER {
+                        // 末页：显式给 rel="last"（无 rel="next"）让同步收尾
+                        h.insert(
+                            "link",
+                            "<https://api.github.com/advisories?per_page=100>; rel=\"last\""
+                                .parse()
+                                .unwrap(),
+                        );
+                        return (
+                            StatusCode::OK,
+                            h,
+                            Json(json!([item("GHSA-PCT-0002", "CVE-B2-PCT-0002")])),
+                        )
+                            .into_response();
+                    }
+                    // 模拟 GitHub 对双重编码 / 非法游标返回 HTTP 400
+                    (
+                        StatusCode::BAD_REQUEST,
+                        h,
+                        Json(json!({"message": format!("`{after}` does not appear to be a valid cursor.")})),
+                    )
+                        .into_response()
+                }
+            },
+        ),
+    );
+    let base = bind_tcp(app).await;
+    state
+        .settings
+        .lock()
+        .insert("biz.vulnintel.ghsa_api_base".into(), base);
+
+    // 场景 A：从 Link 头提取 %3D%3D 编码游标，第 2 页必须带解码后的原始 base64 请求成功
+    state
+        .db
+        .insert(
+            "biz_vuln_sync_state",
+            &[
+                ("source", json!("ghsa")),
+                ("last_sync", json!(now_string())),
+                ("last_url", json!("")),
+                ("last_count", json!(0)),
+                ("last_error", json!("")),
+                ("cursor", json!("61")),
+                ("ok", json!(0)),
+                ("total_synced", json!(0)),
+            ],
+        )
+        .unwrap();
+    let client = reqwest::Client::new();
+    let r1 = sync_ghsa(
+        &state,
+        &client,
+        "",
+        Instant::now() + Duration::from_secs(30),
+    )
+    .await;
+    assert!(
+        r1.is_ok(),
+        "带 %3D%3D 的真实 GitHub Link 游标不应在 page2 报 400: {r1:?}"
+    );
+    let snap1 = seen.lock().unwrap().clone();
+    assert_eq!(snap1.len(), 2, "{snap1:?}");
+    assert_eq!(snap1[1].0, "2");
+    assert_eq!(
+        snap1[1].1, RAW_AFTER,
+        "第 2 页必须收到单层解码后的 base64 游标"
+    );
+
+    // 场景 B：库里已存线上坏游标（after 内含 %3D%3D，page=2）→ 自动治愈继续同步成功
+    state
+        .db
+        .execute(
+            "UPDATE biz_vuln_sync_state SET cursor = ?, ok = 0, last_error = '' WHERE source = 'ghsa'",
+            &[json!(format!(
+                "{{\"since\":\"2026-12-20T02:16:48Z\",\"page\":2,\"after\":\"{ENC_AFTER}\"}}"
+            ))],
+        )
+        .unwrap();
+    seen.lock().unwrap().clear();
+    let r2 = sync_ghsa(
+        &state,
+        &client,
+        "",
+        Instant::now() + Duration::from_secs(30),
+    )
+    .await;
+    assert!(r2.is_ok(), "已持久化的 %3D%3D 坏游标应自动解码治愈: {r2:?}");
+    let snap2 = seen.lock().unwrap().clone();
+    assert_eq!(snap2.len(), 1, "{snap2:?}");
+    assert_eq!(snap2[0].0, "2");
+    assert_eq!(
+        snap2[0].1, RAW_AFTER,
+        "坏游标必须被解码成原始 base64 再请求"
+    );
+
+    let row = state
+        .db
+        .query_one(
+            "SELECT COUNT(*) AS n FROM biz_vuln_intel WHERE cve IN ('CVE-B2-PCT-0001','CVE-B2-PCT-0002') AND ghsa <> ''",
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(row["n"].as_i64(), Some(2), "{row}");
+}
+
 // ============================================================================
 // 3. NVD 多产品子区间 + search_vulns 三态排序 / relatedSkills / get_vuln ranges
 // ============================================================================
