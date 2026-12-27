@@ -14,8 +14,8 @@ metadata:
 需要让外部编码 Agent 直接驱动 ruoyi 任务（而非手工点工作台）时使用本 MCP。
 
 ## 接入方式
-- Streamable HTTP（MCP 2025-03-26）：`POST /api/mcp`，请求头 `Authorization: Bearer <JWT 或 rypat_ API Token>`、`Accept: application/json, text/event-stream`（若客户端只接受 SSE，服务端也支持 `text/event-stream` 单条 SSE 响应）、`MCP-Protocol-Version: 2025-03-26`（可选）。
-  - 服务端不提供独立 GET SSE 通知流：`GET /api/mcp` 返回 `405 Method Not Allowed`（官方 StreamableHTTPClientTransport 会自动忽略独立流）；`DELETE /api/mcp` 返回 200。
+- Streamable HTTP（MCP 2025-03-26）：`POST /api/mcp` 或 `POST /mcp`（两者均已挂载到受保护路由组：若前置反代/Worker 剥离 `/api` 前缀，`/api/mcp` 会被转发为 `/mcp`，因此两条路径等价可用），请求头 `Authorization: Bearer <JWT 或 rypat_ API Token>`、`Accept: application/json, text/event-stream`（若客户端只接受 SSE，服务端也支持 `text/event-stream` 单条 SSE 响应）、`MCP-Protocol-Version: 2025-03-26`（可选）。
+  - 服务端不提供独立 GET SSE 通知流：`GET /api/mcp`（或 `/mcp`）返回 `405 Method Not Allowed`（官方 StreamableHTTPClientTransport 会自动忽略独立流）；`DELETE /api/mcp`（或 `/mcp`）返回 200。
 - stdio（本机直连数据库）：`ruoyi mcp serve --pg-dsn ...`，隐式本地管理员上下文。
 
 ## 工具面与所需权限（薄控制面，不自行执行渗透逻辑）

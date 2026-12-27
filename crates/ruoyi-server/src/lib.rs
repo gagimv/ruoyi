@@ -2050,6 +2050,14 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/business/egress/status", get(routes::p2ext::egress_status))
         // ---------- 对外 Engagement MCP Server（Decepticon 移植批次 4：Streamable HTTP，Bearer 鉴权） ----------
+        // 同时挂载 /mcp 与 /api/mcp：前置反代/Worker 会先剥离 /api 前缀（/api/mcp -> /mcp），
+        // 直连后端使用 /api/mcp 或 /mcp 均命中同一受保护 handler。
+        .route(
+            "/mcp",
+            get(routes::mcp_server::mcp_info)
+                .post(routes::mcp_server::mcp_endpoint)
+                .delete(routes::mcp_server::mcp_close),
+        )
         .route(
             "/api/mcp",
             get(routes::mcp_server::mcp_info)

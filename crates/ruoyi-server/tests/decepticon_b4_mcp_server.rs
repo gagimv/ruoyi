@@ -409,6 +409,29 @@ async fn b4_mcp_http_endpoint_auth_and_tools_roundtrip() {
     // 10.5) 传输与 Streamable HTTP 规范检查：GET 405 + Allow、DELETE 200、SSE Accept、坏 JSON -32700、协议头校验、Mcp-Session-Id
     let (get_st, _) = http_req(&app, Method::GET, "/api/mcp", Some(&token), None).await;
     assert_eq!(get_st, StatusCode::METHOD_NOT_ALLOWED);
+    // /mcp（前置反代剥离 /api 前缀后的实际到达路径）与 /api/mcp 必须等价且同样强制鉴权
+    let (unauth_mcp_st, unauth_mcp) = http_req(
+        &app,
+        Method::POST,
+        "/mcp",
+        None,
+        Some(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})),
+    )
+    .await;
+    assert_eq!(unauth_mcp_st, StatusCode::OK);
+    assert_eq!(unauth_mcp["code"], 401, "/mcp 未认证必须拒绝: {unauth_mcp}");
+    let (get_mcp_st, _) = http_req(&app, Method::GET, "/mcp", Some(&token), None).await;
+    assert_eq!(get_mcp_st, StatusCode::METHOD_NOT_ALLOWED);
+    let (ping_mcp_st, ping_mcp) = http_req(
+        &app,
+        Method::POST,
+        "/mcp",
+        Some(&token),
+        Some(json!({"jsonrpc":"2.0","id":78,"method":"ping"})),
+    )
+    .await;
+    assert_eq!(ping_mcp_st, StatusCode::OK);
+    assert_eq!(ping_mcp["result"], json!({}));
     let del_resp = app
         .clone()
         .oneshot(
