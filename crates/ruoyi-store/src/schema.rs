@@ -1648,4 +1648,267 @@ ALTER TABLE biz_task ADD COLUMN IF NOT EXISTS workflow_version TEXT NOT NULL DEF
 ALTER TABLE biz_task ADD COLUMN IF NOT EXISTS workflow_snapshot TEXT NOT NULL DEFAULT '';
 ALTER TABLE biz_task ADD COLUMN IF NOT EXISTS plan_revision BIGINT NOT NULL DEFAULT 0;
 
+-- ==================== HexBrain 情报库（报告/write-up、绕过段落与引用、PATT、CVE/KEV/EPSS、子域元数据、logo） ====================
+CREATE TABLE IF NOT EXISTS biz_hb_report (
+  id BIGINT PRIMARY KEY,
+  title TEXT NOT NULL DEFAULT '',
+  program TEXT NOT NULL DEFAULT '',
+  program_name TEXT NOT NULL DEFAULT '',
+  severity TEXT NOT NULL DEFAULT '',
+  weakness TEXT NOT NULL DEFAULT '',
+  weakness_guess TEXT NOT NULL DEFAULT '',
+  cve_ids TEXT NOT NULL DEFAULT '[]',
+  bounty DOUBLE PRECISION NOT NULL DEFAULT 0,
+  votes BIGINT NOT NULL DEFAULT 0,
+  reporter TEXT NOT NULL DEFAULT '',
+  substate TEXT NOT NULL DEFAULT '',
+  asset_type TEXT NOT NULL DEFAULT '',
+  asset TEXT NOT NULL DEFAULT '',
+  disclosed_at TEXT NOT NULL DEFAULT '',
+  submitted_at TEXT NOT NULL DEFAULT '',
+  summary TEXT NOT NULL DEFAULT '',
+  body TEXT NOT NULL DEFAULT '',
+  detail_status BIGINT NOT NULL DEFAULT 0,
+  detail_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_biz_hb_report_pname ON biz_hb_report(lower(program_name));
+CREATE INDEX IF NOT EXISTS idx_biz_hb_report_handle ON biz_hb_report(lower(program));
+CREATE INDEX IF NOT EXISTS idx_biz_hb_report_weak ON biz_hb_report(weakness);
+CREATE INDEX IF NOT EXISTS idx_biz_hb_report_votes ON biz_hb_report(votes DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS biz_hb_section (
+  section_id BIGSERIAL PRIMARY KEY,
+  report_id BIGINT NOT NULL,
+  heading TEXT NOT NULL DEFAULT '',
+  text TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_biz_hb_section_report ON biz_hb_section(report_id);
+
+CREATE TABLE IF NOT EXISTS biz_hb_report_tag (
+  report_id BIGINT NOT NULL,
+  tag TEXT NOT NULL,
+  PRIMARY KEY (report_id, tag)
+);
+CREATE INDEX IF NOT EXISTS idx_biz_hb_report_tag_tag ON biz_hb_report_tag(tag);
+
+CREATE TABLE IF NOT EXISTS biz_hb_report_ref (
+  report_id BIGINT NOT NULL,
+  ref_id BIGINT NOT NULL,
+  PRIMARY KEY (report_id, ref_id)
+);
+
+CREATE TABLE IF NOT EXISTS biz_hb_technique (
+  technique_id BIGSERIAL PRIMARY KEY,
+  source TEXT NOT NULL DEFAULT 'PayloadsAllTheThings',
+  topic TEXT NOT NULL DEFAULT '',
+  class_id TEXT,
+  path TEXT NOT NULL DEFAULT '',
+  text TEXT NOT NULL DEFAULT '',
+  url TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_biz_hb_technique_topic ON biz_hb_technique(topic);
+CREATE INDEX IF NOT EXISTS idx_biz_hb_technique_class ON biz_hb_technique(class_id);
+
+CREATE TABLE IF NOT EXISTS biz_hb_cve (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL DEFAULT '',
+  severity TEXT NOT NULL DEFAULT '',
+  description TEXT NOT NULL DEFAULT '',
+  impact TEXT NOT NULL DEFAULT '',
+  remediation TEXT NOT NULL DEFAULT '',
+  vendor TEXT NOT NULL DEFAULT '',
+  product TEXT NOT NULL DEFAULT '',
+  cpe TEXT NOT NULL DEFAULT '',
+  cvss DOUBLE PRECISION,
+  cwe TEXT NOT NULL DEFAULT '',
+  tags TEXT NOT NULL DEFAULT '',
+  verified BIGINT NOT NULL DEFAULT 0,
+  protocol TEXT NOT NULL DEFAULT '',
+  refs TEXT NOT NULL DEFAULT '[]',
+  template_path TEXT NOT NULL DEFAULT '',
+  template TEXT,
+  check_summary TEXT NOT NULL DEFAULT '',
+  kev BIGINT NOT NULL DEFAULT 0,
+  kev_added TEXT,
+  kev_ransomware BIGINT NOT NULL DEFAULT 0,
+  kev_action TEXT,
+  epss DOUBLE PRECISION,
+  epss_pct DOUBLE PRECISION,
+  headline TEXT NOT NULL DEFAULT '',
+  fixed TEXT NOT NULL DEFAULT '',
+  published TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_biz_hb_cve_product ON biz_hb_cve(lower(product));
+CREATE INDEX IF NOT EXISTS idx_biz_hb_cve_vendor ON biz_hb_cve(lower(vendor));
+CREATE INDEX IF NOT EXISTS idx_biz_hb_cve_kev ON biz_hb_cve(kev, epss);
+
+CREATE TABLE IF NOT EXISTS biz_hb_program (
+  name TEXT PRIMARY KEY,
+  handle TEXT NOT NULL DEFAULT '',
+  logo_url TEXT NOT NULL DEFAULT '',
+  logo_file TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS biz_hb_program_asset (
+  handle TEXT PRIMARY KEY,
+  name TEXT NOT NULL DEFAULT '',
+  total BIGINT NOT NULL DEFAULT 0,
+  roots TEXT NOT NULL DEFAULT '[]',
+  branches TEXT NOT NULL DEFAULT '[]',
+  source TEXT NOT NULL DEFAULT 'chaos',
+  source_updated TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT '',
+  hosts_text TEXT NOT NULL DEFAULT ''
+);
+ALTER TABLE biz_hb_program_asset ADD COLUMN IF NOT EXISTS hosts_text TEXT NOT NULL DEFAULT '';
+
+CREATE TABLE IF NOT EXISTS biz_hb_meta (
+  k TEXT PRIMARY KEY,
+  v TEXT NOT NULL DEFAULT ''
+);
+
+-- ==================== 专家 Agent 可见与调用适配 ====================
+ALTER TABLE biz_agent ADD COLUMN IF NOT EXISTS route_keywords TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE biz_agent ADD COLUMN IF NOT EXISTS invoke_expose BIGINT NOT NULL DEFAULT 1;
+ALTER TABLE biz_task ADD COLUMN IF NOT EXISTS harness_version_id BIGINT NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS biz_expert_invocation (
+  invocation_id BIGSERIAL PRIMARY KEY,
+  task_id BIGINT NOT NULL DEFAULT 0,
+  agent_key TEXT NOT NULL DEFAULT '',
+  caller TEXT NOT NULL DEFAULT '',
+  depth BIGINT NOT NULL DEFAULT 0,
+  instruction TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'running',
+  mode TEXT NOT NULL DEFAULT 'llm',
+  result_summary TEXT NOT NULL DEFAULT '',
+  turns BIGINT NOT NULL DEFAULT 0,
+  tool_calls BIGINT NOT NULL DEFAULT 0,
+  harness_version_id BIGINT NOT NULL DEFAULT 0,
+  duration_ms BIGINT NOT NULL DEFAULT 0,
+  create_time TEXT NOT NULL DEFAULT '',
+  finish_time TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_biz_expert_inv_task ON biz_expert_invocation(task_id, invocation_id DESC);
+CREATE INDEX IF NOT EXISTS idx_biz_expert_inv_key ON biz_expert_invocation(agent_key, invocation_id DESC);
+
+-- ==================== Agent RSI Harness 自进化（声明式基因组谱系、评测、历史、经验） ====================
+CREATE TABLE IF NOT EXISTS biz_harness_version (
+  version_id BIGSERIAL PRIMARY KEY,
+  lineage_id TEXT NOT NULL DEFAULT 'default',
+  parent_id BIGINT NOT NULL DEFAULT 0,
+  generation BIGINT NOT NULL DEFAULT 0,
+  label TEXT NOT NULL DEFAULT '',
+  genome TEXT NOT NULL DEFAULT '{}',
+  genome_hash TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'candidate',
+  origin TEXT NOT NULL DEFAULT 'manual',
+  edits_json TEXT NOT NULL DEFAULT '[]',
+  critic_json TEXT NOT NULL DEFAULT '{}',
+  gates_json TEXT NOT NULL DEFAULT '{}',
+  eval_json TEXT NOT NULL DEFAULT '{}',
+  heldout_json TEXT NOT NULL DEFAULT '{}',
+  notes TEXT NOT NULL DEFAULT '',
+  create_by TEXT NOT NULL DEFAULT '',
+  create_time TEXT NOT NULL DEFAULT '',
+  activate_time TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_biz_hv_lineage ON biz_harness_version(lineage_id, version_id DESC);
+
+CREATE TABLE IF NOT EXISTS biz_harness_lineage (
+  lineage_id TEXT PRIMARY KEY,
+  active_version_id BIGINT NOT NULL DEFAULT 0,
+  s_best DOUBLE PRECISION NOT NULL DEFAULT 0,
+  auto_promote BIGINT NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS biz_harness_lesson (
+  lesson_id BIGSERIAL PRIMARY KEY,
+  lineage_id TEXT NOT NULL DEFAULT 'default',
+  component TEXT NOT NULL DEFAULT '',
+  lesson TEXT NOT NULL DEFAULT '',
+  evidence_json TEXT NOT NULL DEFAULT '{}',
+  support_count BIGINT NOT NULL DEFAULT 1,
+  status TEXT NOT NULL DEFAULT 'active',
+  create_by TEXT NOT NULL DEFAULT '',
+  create_time TEXT NOT NULL DEFAULT '',
+  update_time TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_biz_hl_lineage ON biz_harness_lesson(lineage_id, status);
+
+CREATE TABLE IF NOT EXISTS biz_rsi_eval_case (
+  case_id BIGSERIAL PRIMARY KEY,
+  case_key TEXT NOT NULL DEFAULT '',
+  suite TEXT NOT NULL DEFAULT 'evolve',
+  name TEXT NOT NULL DEFAULT '',
+  agent_key TEXT NOT NULL DEFAULT 'worker',
+  scenario TEXT NOT NULL DEFAULT 'generic',
+  prompt TEXT NOT NULL DEFAULT '',
+  expected_tools TEXT NOT NULL DEFAULT '[]',
+  rubric TEXT NOT NULL DEFAULT '{}',
+  weight DOUBLE PRECISION NOT NULL DEFAULT 1,
+  enabled BIGINT NOT NULL DEFAULT 1,
+  create_time TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_biz_rsi_case_suite ON biz_rsi_eval_case(suite, enabled);
+
+CREATE TABLE IF NOT EXISTS biz_rsi_eval_run (
+  eval_id BIGSERIAL PRIMARY KEY,
+  batch_id TEXT NOT NULL DEFAULT '',
+  version_id BIGINT NOT NULL DEFAULT 0,
+  lineage_id TEXT NOT NULL DEFAULT 'default',
+  split TEXT NOT NULL DEFAULT 'evolve',
+  mode TEXT NOT NULL DEFAULT 'sim',
+  s_score DOUBLE PRECISION NOT NULL DEFAULT 0,
+  c_cost DOUBLE PRECISION,
+  n_expected BIGINT NOT NULL DEFAULT 0,
+  missing BIGINT NOT NULL DEFAULT 0,
+  detail_json TEXT NOT NULL DEFAULT '{}',
+  guards_json TEXT NOT NULL DEFAULT '{}',
+  create_by TEXT NOT NULL DEFAULT '',
+  create_time TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_biz_rsi_eval_ver ON biz_rsi_eval_run(version_id, split);
+
+CREATE TABLE IF NOT EXISTS biz_rsi_history (
+  history_id BIGSERIAL PRIMARY KEY,
+  run_key TEXT NOT NULL DEFAULT '',
+  lineage_id TEXT NOT NULL DEFAULT 'default',
+  round BIGINT NOT NULL DEFAULT 0,
+  variant TEXT NOT NULL DEFAULT '',
+  version_id BIGINT NOT NULL DEFAULT 0,
+  edit_id TEXT NOT NULL DEFAULT '',
+  component TEXT NOT NULL DEFAULT '',
+  hypothesis TEXT NOT NULL DEFAULT '',
+  diff_json TEXT NOT NULL DEFAULT '{}',
+  delta_s DOUBLE PRECISION,
+  delta_c DOUBLE PRECISION,
+  accepted BIGINT NOT NULL DEFAULT 0,
+  outcome TEXT NOT NULL DEFAULT '',
+  s_score DOUBLE PRECISION,
+  c_cost DOUBLE PRECISION,
+  bundle BIGINT NOT NULL DEFAULT 1,
+  detail TEXT NOT NULL DEFAULT '',
+  create_time TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_biz_rsi_hist_run ON biz_rsi_history(run_key, round);
+
+CREATE TABLE IF NOT EXISTS biz_rsi_run (
+  run_key TEXT PRIMARY KEY,
+  lineage_id TEXT NOT NULL DEFAULT 'default',
+  total_rounds BIGINT NOT NULL DEFAULT 10,
+  current_round BIGINT NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'idle',
+  mode TEXT NOT NULL DEFAULT 'sim',
+  config_json TEXT NOT NULL DEFAULT '{}',
+  trajectory_json TEXT NOT NULL DEFAULT '[]',
+  s_star DOUBLE PRECISION NOT NULL DEFAULT 0,
+  stop_requested BIGINT NOT NULL DEFAULT 0,
+  baseline_eval_id BIGINT NOT NULL DEFAULT 0,
+  create_by TEXT NOT NULL DEFAULT '',
+  create_time TEXT NOT NULL DEFAULT '',
+  update_time TEXT NOT NULL DEFAULT ''
+);
+
 "#;

@@ -299,5 +299,8 @@
   "nav.payload": "载荷实验室",
   "nav.asset-intercept": "资产拦截",
   "nav.workbench": "任务工作台",
-  "nav.lateral": "资源调度"
+  "nav.lateral": "资源调度",
+  "nav.experts": "专家调用",
+  "nav.hexbrain": "HexBrain 情报",
+  "nav.rsi": "RSI 自进化"
 }

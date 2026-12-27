@@ -256,6 +256,14 @@ pub fn pk_of(table: &str) -> Option<&'static str> {
         "biz_kb_retrieval_log" => "log_id",
         "sys_api_token" => "token_id",
         "biz_config_audit" => "audit_id",
+        "biz_hb_section" => "section_id",
+        "biz_hb_technique" => "technique_id",
+        "biz_expert_invocation" => "invocation_id",
+        "biz_harness_version" => "version_id",
+        "biz_harness_lesson" => "lesson_id",
+        "biz_rsi_eval_case" => "case_id",
+        "biz_rsi_eval_run" => "eval_id",
+        "biz_rsi_history" => "history_id",
         _ => return None,
     })
 }
@@ -346,6 +354,14 @@ pub const SERIAL_TABLES: &[(&str, &str)] = &[
     ("biz_kb_retrieval_log", "log_id"),
     ("sys_api_token", "token_id"),
     ("biz_config_audit", "audit_id"),
+    ("biz_hb_section", "section_id"),
+    ("biz_hb_technique", "technique_id"),
+    ("biz_expert_invocation", "invocation_id"),
+    ("biz_harness_version", "version_id"),
+    ("biz_harness_lesson", "lesson_id"),
+    ("biz_rsi_eval_case", "case_id"),
+    ("biz_rsi_eval_run", "eval_id"),
+    ("biz_rsi_history", "history_id"),
 ];
 
 type DbResult = Result<Box<dyn Any + Send>, StoreError>;
@@ -479,6 +495,111 @@ impl Db {
                     Err(e)
                 }
             }
+        })
+    }
+
+    /// 乐观 CAS 晋升 Harness 谱系激活版本：在单事务内对 lineage 行加 `FOR UPDATE` 锁，
+    /// 若锁定后的 `active_version_id` 与 `expected_active_id` 不一致则返回 `Ok(false)`（不写任何更新）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn cas_promote_harness(
+        &self,
+        lineage_id: &str,
+        expected_active_id: Option<i64>,
+        new_version_id: i64,
+        new_best: f64,
+        genome_json: &str,
+        genome_hash: &str,
+        parent_id: i64,
+        eval_json: &str,
+        gates_json: &str,
+        heldout_json: &str,
+        now: &str,
+    ) -> Result<bool, StoreError> {
+        let lid = lineage_id.to_string();
+        let gj = genome_json.to_string();
+        let gh = genome_hash.to_string();
+        let ej = eval_json.to_string();
+        let gjates = gates_json.to_string();
+        let hj = heldout_json.to_string();
+        let now_s = now.to_string();
+        self.run_in_tx(move |c| {
+            use postgres::types::ToSql;
+            let p_lid = SqlParam(Value::String(lid.clone()));
+            let p_now = SqlParam(Value::String(now_s.clone()));
+            let init_sql = pg_sql("INSERT INTO biz_harness_lineage (lineage_id, active_version_id, s_best, auto_promote, updated_at) VALUES (?, 0, 0, 0, ?) ON CONFLICT (lineage_id) DO NOTHING");
+            let init_refs: [&(dyn ToSql + Sync); 2] = [&p_lid, &p_now];
+            c.execute(init_sql.as_str(), &init_refs)?;
+
+            let lock_sql = pg_sql("SELECT active_version_id FROM biz_harness_lineage WHERE lineage_id = ? FOR UPDATE");
+            let lock_refs: [&(dyn ToSql + Sync); 1] = [&p_lid];
+            let lrow = c.query_one(lock_sql.as_str(), &lock_refs)?;
+            let locked_active: i64 = lrow.try_get::<_, Option<i64>>(0).ok().flatten().unwrap_or(0);
+            if let Some(exp) = expected_active_id {
+                if locked_active != exp {
+                    return Ok(false);
+                }
+            }
+
+            let ret_sql = pg_sql("UPDATE biz_harness_version SET status = 'retired' WHERE lineage_id = ? AND status = 'active'");
+            let ret_refs: [&(dyn ToSql + Sync); 1] = [&p_lid];
+            c.execute(ret_sql.as_str(), &ret_refs)?;
+
+            let upd_v = pg_sql("UPDATE biz_harness_version SET genome = ?, genome_hash = ?, parent_id = ?, status = 'active', activate_time = ?, eval_json = ?, gates_json = ?, heldout_json = ? WHERE version_id = ?");
+            let p_g = SqlParam(Value::String(gj.clone()));
+            let p_h = SqlParam(Value::String(gh.clone()));
+            let p_par = SqlParam(Value::from(parent_id));
+            let p_now2 = SqlParam(Value::String(now_s.clone()));
+            let p_ev = SqlParam(Value::String(ej.clone()));
+            let p_gates = SqlParam(Value::String(gjates.clone()));
+            let p_ho = SqlParam(Value::String(hj.clone()));
+            let p_id = SqlParam(Value::from(new_version_id));
+            let u_refs: [&(dyn ToSql + Sync); 8] = [&p_g, &p_h, &p_par, &p_now2, &p_ev, &p_gates, &p_ho, &p_id];
+            c.execute(upd_v.as_str(), &u_refs)?;
+
+            let p_best = SqlParam(Value::from(new_best));
+            let upd_l = pg_sql("UPDATE biz_harness_lineage SET active_version_id = ?, s_best = ?, updated_at = ? WHERE lineage_id = ?");
+            let l_refs: [&(dyn ToSql + Sync); 4] = [&p_id, &p_best, &p_now, &p_lid];
+            c.execute(upd_l.as_str(), &l_refs)?;
+            Ok(true)
+        })
+    }
+
+    /// 乐观 CAS 回滚 Harness 谱系激活版本（同样行级锁校验 `from_version_id` 防并发覆盖）。
+    pub fn cas_rollback_harness(
+        &self,
+        lineage_id: &str,
+        from_version_id: i64,
+        to_version_id: i64,
+        now: &str,
+    ) -> Result<bool, StoreError> {
+        let lid = lineage_id.to_string();
+        let now_s = now.to_string();
+        self.run_in_tx(move |c| {
+            use postgres::types::ToSql;
+            let p_lid = SqlParam(Value::String(lid.clone()));
+            let lock_sql = pg_sql("SELECT active_version_id FROM biz_harness_lineage WHERE lineage_id = ? FOR UPDATE");
+            let lock_refs: [&(dyn ToSql + Sync); 1] = [&p_lid];
+            let lrow = c.query_one(lock_sql.as_str(), &lock_refs)?;
+            let locked_active: i64 = lrow.try_get::<_, Option<i64>>(0).ok().flatten().unwrap_or(0);
+            if locked_active != from_version_id {
+                return Ok(false);
+            }
+            let p_cur = SqlParam(Value::from(from_version_id));
+            let p_target = SqlParam(Value::from(to_version_id));
+            let p_now = SqlParam(Value::String(now_s.clone()));
+            c.execute(
+                pg_sql("UPDATE biz_harness_version SET status = 'rolled_back' WHERE version_id = ?").as_str(),
+                &[&p_cur as &(dyn ToSql + Sync)],
+            )?;
+            c.execute(
+                pg_sql("UPDATE biz_harness_version SET status = 'active', activate_time = ? WHERE version_id = ?").as_str(),
+                &[&p_now as &(dyn ToSql + Sync), &p_target as &(dyn ToSql + Sync)],
+            )?;
+            c.execute(
+                pg_sql("UPDATE biz_harness_lineage SET active_version_id = ?, updated_at = ? WHERE lineage_id = ?").as_str(),
+                &[&p_target as &(dyn ToSql + Sync), &p_now as &(dyn ToSql + Sync), &p_lid as &(dyn ToSql + Sync)],
+            )?;
+            Ok(true)
         })
     }
 

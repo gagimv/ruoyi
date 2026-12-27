@@ -1964,6 +1964,7 @@ dependencies = [
 name = "ruoyi-domain"
 version = "1.0.0"
 dependencies = [
+ "flate2",
  "regex",
  "ruoyi-core",
  "serde",

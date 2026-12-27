@@ -21,7 +21,9 @@ pub mod context;
 pub mod datakey;
 pub mod engine;
 pub mod enterprise_auth;
+pub mod expert;
 pub mod gateway;
+pub mod hexbrain_sync;
 pub mod honeyguard;
 pub mod host_install;
 pub mod hostenv;
@@ -38,6 +40,7 @@ pub mod redact;
 pub mod report_docx;
 pub mod report_sync;
 pub mod routes;
+pub mod rsi;
 pub mod sandbox;
 pub mod scheduler;
 pub mod secret;
@@ -103,6 +106,14 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::advanced::terminal_ws),
         )
         .route("/version", get(version))
+        .route(
+            "/business/hexbrain/public-logo/{file}",
+            get(routes::hexbrain::public_logo),
+        )
+        .route(
+            "/api/business/hexbrain/public-logo/{file}",
+            get(routes::hexbrain::public_logo),
+        )
         .route("/mfa/verify", post(routes::auth::mfa_verify))
         .route("/i18n/locales", get(routes::p2::i18n_locales))
         .route("/i18n/messages", get(routes::p2::i18n_messages))
@@ -2064,6 +2075,169 @@ pub fn build_router(state: AppState) -> Router {
                 .post(routes::mcp_server::mcp_endpoint)
                 .delete(routes::mcp_server::mcp_close),
         )
+        // ---------- HexBrain 情报库（11 只读工具 + REST 别名 + 导入与在线同步） ----------
+        .route(
+            "/business/hexbrain/status",
+            get(routes::hexbrain::hb_status),
+        )
+        .route("/business/hexbrain/tools", get(routes::hexbrain::hb_tools))
+        .route(
+            "/business/hexbrain/tools/{tool_name}",
+            get(routes::hexbrain::hb_tool_call_get).post(routes::hexbrain::hb_tool_call_post),
+        )
+        .route(
+            "/business/hexbrain/classes",
+            get(routes::hexbrain::hb_classes),
+        )
+        .route(
+            "/business/hexbrain/reports",
+            get(routes::hexbrain::hb_reports_get).post(routes::hexbrain::hb_reports_post),
+        )
+        .route(
+            "/business/hexbrain/reports/{id}",
+            get(routes::hexbrain::hb_report_by_id),
+        )
+        .route(
+            "/business/hexbrain/playbook",
+            get(routes::hexbrain::hb_playbook),
+        )
+        .route(
+            "/business/hexbrain/program-history",
+            get(routes::hexbrain::hb_program_history),
+        )
+        .route(
+            "/business/hexbrain/bypasses",
+            get(routes::hexbrain::hb_bypasses),
+        )
+        .route(
+            "/business/hexbrain/payloads",
+            get(routes::hexbrain::hb_payloads),
+        )
+        .route(
+            "/business/hexbrain/plan",
+            get(routes::hexbrain::hb_plan_get).post(routes::hexbrain::hb_plan_post),
+        )
+        .route(
+            "/business/hexbrain/cves",
+            get(routes::hexbrain::hb_cves_get).post(routes::hexbrain::hb_cves_post),
+        )
+        .route(
+            "/business/hexbrain/cves/{id}",
+            get(routes::hexbrain::hb_cve_by_id),
+        )
+        .route(
+            "/business/hexbrain/surface",
+            get(routes::hexbrain::hb_surface),
+        )
+        .route(
+            "/business/hexbrain/programs",
+            get(routes::hexbrain::hb_programs_list),
+        )
+        .route(
+            "/business/hexbrain/import",
+            post(routes::hexbrain::hb_import),
+        )
+        .route(
+            "/business/hexbrain/sync",
+            post(routes::hexbrain::hb_sync_start),
+        )
+        .route(
+            "/business/hexbrain/sync/stop",
+            post(routes::hexbrain::hb_sync_stop),
+        )
+        .route(
+            "/business/hexbrain/sync/details-batch",
+            post(routes::hexbrain::hb_sync_details_batch),
+        )
+        // ---------- 专家 Agent 可见与点对点调用适配 ----------
+        .route("/business/experts", get(routes::expert::experts_list))
+        .route(
+            "/business/experts/{agent_key}",
+            get(routes::expert::expert_get),
+        )
+        .route(
+            "/business/experts/{agent_key}/invoke",
+            post(routes::expert::expert_invoke),
+        )
+        .route(
+            "/business/experts/{agent_key}/invocations",
+            get(routes::expert::expert_invocations),
+        )
+        .route(
+            "/business/agents/{agent_key}/invoke-config",
+            put(routes::expert::expert_invoke_config_put),
+        )
+        // ---------- Agent RSI Harness 自进化 ----------
+        .route("/business/rsi/lineages", get(routes::rsi::rsi_lineages))
+        .route(
+            "/business/rsi/lineages/{lineage_id}",
+            get(routes::rsi::rsi_lineage_detail),
+        )
+        .route(
+            "/business/rsi/lineages/{lineage_id}/rollback",
+            post(routes::rsi::rsi_lineage_rollback),
+        )
+        .route(
+            "/business/rsi/lineages/{lineage_id}/auto-promote",
+            put(routes::rsi::rsi_auto_promote_toggle),
+        )
+        .route(
+            "/business/rsi/versions",
+            post(routes::rsi::rsi_version_create),
+        )
+        .route(
+            "/business/rsi/versions/preview",
+            post(routes::rsi::rsi_version_preview),
+        )
+        .route(
+            "/business/rsi/versions/{version_id}",
+            get(routes::rsi::rsi_version_get),
+        )
+        .route(
+            "/business/rsi/versions/{version_id}/evaluate",
+            post(routes::rsi::rsi_version_evaluate),
+        )
+        .route(
+            "/business/rsi/versions/{version_id}/promote",
+            post(routes::rsi::rsi_version_promote),
+        )
+        .route(
+            "/business/rsi/runs",
+            get(routes::rsi::rsi_runs_list).post(routes::rsi::rsi_run_create),
+        )
+        .route(
+            "/business/rsi/runs/{run_key}/step",
+            post(routes::rsi::rsi_run_step),
+        )
+        .route(
+            "/business/rsi/runs/{run_key}/run",
+            post(routes::rsi::rsi_run_execute_all),
+        )
+        .route(
+            "/business/rsi/runs/{run_key}/stop",
+            post(routes::rsi::rsi_run_stop),
+        )
+        .route("/business/rsi/refine", post(routes::rsi::rsi_refine))
+        .route(
+            "/business/rsi/cases",
+            get(routes::rsi::rsi_cases_list).post(routes::rsi::rsi_case_create),
+        )
+        .route(
+            "/business/rsi/cases/{case_id}",
+            axum::routing::delete(routes::rsi::rsi_case_delete),
+        )
+        .route(
+            "/business/rsi/lessons",
+            get(routes::rsi::rsi_lessons_list).post(routes::rsi::rsi_lesson_create),
+        )
+        .route(
+            "/business/rsi/lessons/{lesson_id}",
+            put(routes::rsi::rsi_lesson_toggle),
+        )
+        .route(
+            "/business/rsi/rebase-preview",
+            post(routes::rsi::rsi_rebase_preview),
+        )
         .route(
             "/business/api-token/list",
             get(routes::advanced::api_token_list),
@@ -2146,6 +2320,8 @@ pub fn build_router(state: AppState) -> Router {
     } else {
         runtime_prefix.trim().trim_end_matches('/').to_string()
     };
+    let _ = crate::rsi::ensure_rsi_seed(&state);
+    crate::hexbrain_sync::maybe_resume_auto_details_sync(&state);
     let metrics = state.telemetry.clone();
     let log_ring = state.logs.clone();
     let health_state = state.clone();

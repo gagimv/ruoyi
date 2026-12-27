@@ -184,6 +184,18 @@ pub fn planner_allowed_tools(state: &AppState) -> std::collections::BTreeSet<Str
         "revoke_fact",
         "record_plan_fact",
         "workflow_guide",
+        "list_experts",
+        "hexbrain_list_classes",
+        "hexbrain_search_reports",
+        "hexbrain_get_report",
+        "hexbrain_get_testing_playbook",
+        "hexbrain_get_program_history",
+        "hexbrain_find_bypasses",
+        "hexbrain_find_payloads",
+        "hexbrain_plan_tests",
+        "hexbrain_find_cves",
+        "hexbrain_get_attack_surface",
+        "hexbrain_get_cve",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -203,6 +215,11 @@ pub fn planner_allowed_tools(state: &AppState) -> std::collections::BTreeSet<Str
             "graph_overview",
             "search_tools",
             "expand_digest",
+            "list_experts",
+            "hexbrain_search_reports",
+            "hexbrain_plan_tests",
+            "hexbrain_find_bypasses",
+            "hexbrain_find_payloads",
         ] {
             set.insert(k.to_string());
         }
@@ -1026,15 +1043,20 @@ async fn plan_round(
         let planner_experts: Vec<String> = state
             .db
             .query_json(
-                "SELECT agent_key AS k FROM biz_agent WHERE enabled = 1 ORDER BY agent_key",
+                "SELECT agent_key AS k, agent_name AS n, description AS d, route_keywords AS rk FROM biz_agent WHERE enabled = 1 ORDER BY CASE WHEN agent_key LIKE 'hexbrain_%' THEN 0 ELSE 1 END, agent_id",
                 &[],
             )
             .unwrap_or_default()
             .into_iter()
-            .filter_map(|r| r["k"].as_str().map(|s| s.to_string()))
+            .map(|r| {
+                let k = r["k"].as_str().unwrap_or("");
+                let d = r["d"].as_str().unwrap_or("");
+                let short_d: String = d.chars().take(55).collect();
+                format!("{k}（{short_d}）")
+            })
             .collect();
         let planner_prompt = format!(
-            "{}\n{}\n\n【Planner 只读工具】你可以直接调用只读工具补齐情报后再规划（kb_search/kb_get/load_skill/search_vulns/get_vuln/search_recent_critical/get_poc/graph_overview/list_assets/get_findings/traffic_search/goal_status/search_tools/expand_digest）；可用 expand_digest(node_id=...) 展开冷图摘要；如需跨轮持久待办可另起一行写 `TODO: <具体待办>`（不派单）；你不能执行 bash、不能发包、不能写回资产/事实/漏洞。\n【专家指派】启用中的专家 key：{}。若某条意图明确由特定专家执行，可在行首写 `@专家key 意图正文`（如 `@recon 对目标做全端口扫描与服务指纹识别`）；不写则引擎按关键词自动路由。",
+            "{}\n{}\n\n【Planner 只读工具】你可以直接调用只读工具补齐情报后再规划（kb_search/kb_get/load_skill/search_vulns/get_vuln/search_recent_critical/get_poc/graph_overview/list_assets/get_findings/traffic_search/goal_status/search_tools/expand_digest）；可用 expand_digest(node_id=...) 展开冷图摘要；如需跨轮持久待办可另起一行写 `TODO: <具体待办>`（不派单）；你不能执行 bash、不能发包、不能写回资产/事实/漏洞。\n【专家指派】启用中的专家及其擅长领域（含 HexBrain 报告/绕过/CVE 情报专家）：{}。若某条意图明确由特定专家执行，可在行首写 `@专家key 意图正文`（如 `@recon 对目标做全端口扫描与服务指纹识别`、`@hexbrain_bypass 查 WAF 拦截绕过案例`）；不写则引擎按关键词与专家 route_keywords 自动路由。你可先直接调用只读 hexbrain_* 工具（hexbrain_plan_tests/hexbrain_get_testing_playbook/hexbrain_find_bypasses/hexbrain_find_payloads/hexbrain_find_cves/hexbrain_get_attack_surface 等）补齐情报再派单。",
             crate::routes::p1::agent_prompt_for(state, "planner", &vars),
             crate::routes::p1::agent_tool_note_for_mode(state, "planner", false),
             planner_experts.join(", ")
@@ -1874,24 +1896,51 @@ pub fn select_agent_for_intent(
         "web_operator",
         "verifier",
     ];
-    let mut best: Option<(&'static str, i32, &'static str)> = None;
+    let mut best: Option<(String, i32, String)> = None;
     for key in priority {
         if let Some((sc, reason)) = scores.get(key).copied() {
             if sc <= 0 {
                 continue;
             }
             let enabled = agent_enabled(state, key);
-            let better = match best {
+            let better = match &best {
                 None => crate::agent_contract::agent_score_better(enabled, sc, 0),
-                Some((_, bsc, _)) => crate::agent_contract::agent_score_better(enabled, sc, bsc),
+                Some((_, bsc, _)) => crate::agent_contract::agent_score_better(enabled, sc, *bsc),
             };
             if better {
-                best = Some((key, sc, reason));
+                best = Some((key.to_string(), sc, reason.to_string()));
+            }
+        }
+    }
+    // 数据库驱动专家路由扩展：启用中的专家若在 route_keywords 中配置了专属关键词，按命中强度参与路由竞争。
+    // 仅当得分严格高于现有最佳得分且专家处于启用状态时胜出（保持内置 6 专家基础路由行为兼容）。
+    if let Ok(rows) = state.db.query_json(
+        "SELECT agent_key, route_keywords FROM biz_agent WHERE enabled = 1 AND route_keywords <> '' AND route_keywords <> '[]'",
+        &[],
+    ) {
+        for r in rows {
+            let key = r["agent_key"].as_str().unwrap_or("");
+            if key.is_empty() {
+                continue;
+            }
+            let kws: Vec<String> = serde_json::from_str::<Vec<String>>(r["route_keywords"].as_str().unwrap_or("[]"))
+                .unwrap_or_default();
+            if kws.is_empty() {
+                continue;
+            }
+            let hits = kws.iter().filter(|kw| !kw.trim().is_empty() && intent_hay.contains(kw.trim().to_lowercase().as_str())).count();
+            if hits == 0 {
+                continue;
+            }
+            let sc = (hits as i32) * 12;
+            let cur_best = best.as_ref().map(|(_, s, _)| *s).unwrap_or(0);
+            if sc > cur_best && agent_enabled(state, key) {
+                best = Some((key.to_string(), sc, format!("专家 route_keywords 命中 {hits} 个专属词")));
             }
         }
     }
     if let Some((key, _, reason)) = best {
-        return (key.to_string(), reason.to_string());
+        return (key, reason);
     }
     ("worker".to_string(), "默认执行者".to_string())
 }
@@ -2352,6 +2401,34 @@ async fn execute_intent(
         .with_dynamic_tools(dynamic_tools);
     opts.transcript_path = transcript_path.clone();
     opts.cancel_rx = Some(cancel_rx.clone());
+    // Agent RSI Harness genome 应用：仅在谱系已激活非基线 genome（或任务 pin 了非基线版本）时覆盖运行参数与追加策略提示；
+    // 基线 H0 与平台原行为完全一致；bash_allowed 仍由角色白名单与 Scope/拦截硬闸强制约束（genome 只能收窄不能放宽）。
+    let (active_genome, genome_hv_id, genome_is_base) =
+        crate::rsi::genome_for_agent(state, &agent_key, task_id);
+    if !genome_is_base {
+        let lid = crate::rsi::lineage_for_agent(state, &agent_key);
+        let additions =
+            crate::rsi::runtime_prompt_additions(state, &lid, &active_genome, &agent_allowed);
+        if !additions.is_empty() {
+            opts.extra_note.push_str(&additions);
+        }
+        if active_genome.env_bootstrap {
+            opts.goal = format!(
+                "{}\n\n{}",
+                crate::rsi::env_bootstrap_snapshot(state, task_id),
+                opts.goal
+            );
+        }
+        opts = crate::rsi::apply_genome_options(opts, &active_genome, use_real, bash_allowed);
+        record_activity(
+            state,
+            task_id,
+            "harness_genome_applied",
+            &worker,
+            &format!("应用 RSI Harness 基因组版本 #{genome_hv_id} 到专家 {agent_key}"),
+            json!({ "agentKey": agent_key, "harnessVersionId": genome_hv_id, "intentId": intent.intent_id }),
+        );
+    }
     let provider: Box<dyn ModelProvider> = if use_real || !state.config.allow_mock_execution {
         Box::new(PoolProvider {
             state: state.clone(),

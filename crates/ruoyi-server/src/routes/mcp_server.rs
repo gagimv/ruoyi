@@ -106,6 +106,39 @@ pub fn tool_defs() -> Vec<Value> {
             "description": "Stop a task (status=stopped), cancel running intents and reject its pending approvals (requires business:task:edit).",
             "inputSchema": {"type": "object", "required": ["task_id"], "properties": {"task_id": {"type": "integer"}, "reason": {"type": "string"}}}
         }),
+        json!({
+            "name": "ruoyi_list_experts",
+            "description": "List enabled expert Agents with their effective tool sets, HexBrain coverage and routing keywords (requires business:agent:list).",
+            "inputSchema": {"type": "object", "properties": {}}
+        }),
+        json!({
+            "name": "ruoyi_call_expert",
+            "description": "Invoke a specific expert Agent inside a visible task context (inherits Scope/intercept/tool policy). Requires business:task:run.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["task_id", "agent_key", "instruction"],
+                "properties": {
+                    "task_id": {"type": "integer"},
+                    "agent_key": {"type": "string"},
+                    "instruction": {"type": "string"},
+                    "context": {"type": "string"},
+                    "max_turns": {"type": "integer"},
+                    "timeout_secs": {"type": "integer"}
+                }
+            }
+        }),
+        json!({
+            "name": "ruoyi_hexbrain",
+            "description": "Query HexBrain read-only intel tools (hexbrain_search_reports, hexbrain_get_report, hexbrain_find_bypasses, hexbrain_find_payloads, hexbrain_plan_tests, hexbrain_get_testing_playbook, hexbrain_get_program_history, hexbrain_find_cves, hexbrain_get_cve, hexbrain_get_attack_surface, hexbrain_list_classes). Requires business:task:query.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["tool"],
+                "properties": {
+                    "tool": {"type": "string", "description": "hexbrain_* tool name (or short name without prefix)"},
+                    "arguments": {"type": "object", "description": "Arguments object passed to the HexBrain tool"}
+                }
+            }
+        }),
     ]
 }
 
@@ -573,6 +606,63 @@ pub async fn call_tool(
                 json!({ "reason": reason, "changed": changed, "rejectedTickets": rejected_tickets }),
             );
             Ok(json!({ "taskId": task_id, "cancelled": changed > 0, "status": "stopped" }))
+        }
+        "ruoyi_list_experts" => {
+            check_perm(user, "business:agent:list")?;
+            let items = crate::expert::list_experts_overview(state, false);
+            Ok(json!({ "experts": items }))
+        }
+        "ruoyi_call_expert" => {
+            check_perm(user, "business:task:run")?;
+            let task_id = arg_i64(args, "task_id");
+            ensure_task_access(state, user, task_id)?;
+            let agent_key = arg_str(args, "agent_key");
+            let mut instruction = arg_str(args, "instruction");
+            if instruction.is_empty() {
+                instruction = arg_str(args, "content");
+            }
+            if agent_key.is_empty() || instruction.trim().is_empty() {
+                return Err("agent_key 与 instruction 均不能为空".into());
+            }
+            let mt = arg_i64(args, "max_turns");
+            let ts = arg_i64(args, "timeout_secs");
+            let r = crate::expert::invoke_expert(
+                state,
+                crate::expert::InvokeExpertParams {
+                    task_id,
+                    agent_key,
+                    instruction,
+                    context: arg_str(args, "context"),
+                    max_turns: if mt <= 0 { 4 } else { (mt as u32).clamp(1, 12) },
+                    timeout_secs: if ts <= 0 {
+                        120
+                    } else {
+                        (ts as u64).clamp(15, 300)
+                    },
+                    caller: format!("mcp:{}", user.user_name),
+                    depth: 0,
+                    chain: Vec::new(),
+                },
+            )
+            .await?;
+            Ok(r)
+        }
+        "ruoyi_hexbrain" => {
+            check_perm(user, "business:task:query")?;
+            let raw_t = arg_str(args, "tool");
+            let full_t = if raw_t.starts_with("hexbrain_") {
+                raw_t.clone()
+            } else {
+                format!("hexbrain_{raw_t}")
+            };
+            if !ruoyi_domain::hexbrain::is_hexbrain_tool(&full_t) {
+                return Err(format!(
+                    "未知 HexBrain 工具 `{raw_t}`，支持 hexbrain_* 11 个只读情报工具"
+                ));
+            }
+            let sub_args = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            ruoyi_store::hexbrain::run_tool(&state.db, &state.config.data_dir, &full_t, &sub_args)
+                .map_err(|e| format!("HexBrain 工具返回错误：{e}"))
         }
         _ => Err(format!("未知 MCP 工具：{name}")),
     }

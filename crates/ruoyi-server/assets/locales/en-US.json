@@ -299,5 +299,8 @@
   "nav.payload": "Payload Lab",
   "nav.asset-intercept": "Asset Intercept",
   "nav.workbench": "Workbench",
-  "nav.lateral": "Lateral"
+  "nav.lateral": "Lateral",
+  "nav.experts": "Expert Invocation",
+  "nav.hexbrain": "HexBrain Intel",
+  "nav.rsi": "RSI Evolution"
 }

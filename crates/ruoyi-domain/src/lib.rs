@@ -7,6 +7,7 @@
 //! - 中文交付：报告撰写与漏洞详情使用中文自然语言（BabelTele 通道豁免）；支持轻量 OOXML（.docx）导出
 
 pub mod ad_offline;
+pub mod archive;
 pub mod binary_offline;
 pub mod builtin;
 pub mod cloud_offline;
@@ -15,11 +16,13 @@ pub mod cvss;
 pub mod docx;
 pub mod ext;
 pub mod finding_quality;
+pub mod hexbrain;
 pub mod intercept;
 pub mod models;
 pub mod models_ext;
 pub mod plan_dag;
 pub mod report;
+pub mod rsi;
 pub mod scope;
 pub mod skill_audit;
 pub mod triage;

@@ -25,6 +25,9 @@ metadata:
   - `ruoyi_send_message`：需 `business:task:edit`（`kind` 支持 `hint`/`steer`，可带 `target_intent_id`）。
   - `ruoyi_intercept_decide`：需 `business:intercept:edit`，直接复用 `apply_intercept_decision`（CAS + 跨任务校验 + 自动投递续跑 hint/steer/意图 + 唤醒引擎）。
   - `ruoyi_cancel_task`：需 `business:task:edit`，置 `status=stopped`、取消在跑意图并拒绝未决审批票据。
+  - `ruoyi_list_experts`：需 `business:agent:list`，返回启用专家列表（含有效工具集、HexBrain 情报工具覆盖、`routeKeywords` 等可见性信息）。
+  - `ruoyi_call_expert`：需 `business:task:run` 且通过 `ensure_task_access` 任务数据权限校验；参数 `task_id` / `agent_key` / `instruction`（必填），`context` / `max_turns` / `timeout_secs`（可选），点对点同步调用专家并复用平台 Scope/审批/工具白名单。
+  - `ruoyi_hexbrain`：需 `business:task:query`；参数 `tool`（11 个 `hexbrain_*` 工具名或不带前缀的短名）与 `arguments` 对象，直达 HexBrain 公开报告/全文 write-up/绕过库/PATT/CVE+KEV+EPSS/子域只读情报库。
 
 ## 安全约定
 - 所有实际执行仍受 ruoyi 的 Scope / Program Profile / RoE / 审批链约束，MCP 不能绕过。

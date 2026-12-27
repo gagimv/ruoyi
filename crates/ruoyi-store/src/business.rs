@@ -276,6 +276,7 @@ impl Db {
             "biz_transcript_blob",
             "biz_coverage_cell",
             "biz_plan_fact",
+            "biz_expert_invocation",
         ];
         let owned_ids = ids.to_vec();
         self.run_in_tx(move |c| {

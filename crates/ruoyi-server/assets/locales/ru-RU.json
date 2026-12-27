@@ -299,5 +299,8 @@
   "nav.payload": "Лаборатория нагрузок",
   "nav.asset-intercept": "Перехват активов",
   "nav.workbench": "Рабочий стол",
-  "nav.lateral": "Латеральное перемещение"
+  "nav.lateral": "Латеральное перемещение",
+  "nav.experts": "Вызов экспертов",
+  "nav.hexbrain": "Данные HexBrain",
+  "nav.rsi": "RSI-эволюция"
 }

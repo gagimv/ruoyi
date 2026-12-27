@@ -1249,6 +1249,19 @@ pub const FORCED_READONLY_TOOLS: &[&str] = &[
     "get_vuln",
     "search_recent_critical",
     "get_poc",
+    // HexBrain 11 个纯本地只读情报工具与专家列表查询：全平台专家默认可用可见（仍可被全局工具覆写停用）
+    "hexbrain_list_classes",
+    "hexbrain_search_reports",
+    "hexbrain_get_report",
+    "hexbrain_get_testing_playbook",
+    "hexbrain_get_program_history",
+    "hexbrain_find_bypasses",
+    "hexbrain_find_payloads",
+    "hexbrain_plan_tests",
+    "hexbrain_find_cves",
+    "hexbrain_get_attack_surface",
+    "hexbrain_get_cve",
+    "list_experts",
 ];
 
 /// 按 Agent 配置装配领域工具集（与运行期 `agent_policy_allows` 共用同一允许集合来源 `agent_base_allowed_names`）：

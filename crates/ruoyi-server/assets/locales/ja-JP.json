@@ -299,5 +299,8 @@
   "nav.payload": "ペイロードラボ",
   "nav.asset-intercept": "資産傍受",
   "nav.workbench": "ワークベンチ",
-  "nav.lateral": "リソース調整"
+  "nav.lateral": "リソース調整",
+  "nav.experts": "専門家呼出",
+  "nav.hexbrain": "HexBrain 情報",
+  "nav.rsi": "RSI 自進化"
 }

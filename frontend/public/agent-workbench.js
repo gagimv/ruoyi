@@ -327,6 +327,7 @@ export function registerAgentViews(ctx) {
         "</div>" +
         '<div style="display:flex;gap:6px;margin-top:10px">' +
         '<button class="btn btn-sm btn-primary" style="flex:1" data-edit="' + esc(a.agentKey) + '">配置</button>' +
+        '<button class="btn btn-sm" data-quick-invoke="' + esc(a.agentKey) + '">调用</button>' +
         (!a.builtin ? '<button class="btn btn-sm btn-danger" data-del="' + esc(a.agentKey) + '">删除</button>' : "") +
         "</div>",
         { attr: 'data-key="' + esc(a.agentKey) + '"' },
@@ -343,6 +344,7 @@ export function registerAgentViews(ctx) {
         const a = list.find((x) => x.agentKey === b.dataset.edit);
         if (a) openEditor(a, refresh);
       });
+      el.querySelectorAll("[data-quick-invoke]").forEach((b) => b.onclick = () => { location.hash = "#/experts?key=" + encodeURIComponent(b.dataset.quickInvoke); });
       el.querySelectorAll("[data-del]").forEach((b) => b.onclick = async () => {
         if (!confirm("确认删除该 Agent？")) return;
         try { await api("/business/agent/" + encodeURIComponent(b.dataset.del), { method: "DELETE" }); toast("已删除"); refresh(); }

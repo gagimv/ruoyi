@@ -25,11 +25,14 @@ import { registerIntelViews } from "./views-intel.js";
 import { registerFindingsViews } from "./views-findings.js";
 import { registerRuoyiViews } from "./views-ruoyi.js";
 import { registerGatewayViews } from "./views-gateway.js";
+import { registerHexBrainViews } from "./views-hexbrain.js";
+import { registerExpertCenterViews } from "./views-experts.js";
+import { registerRsiViews } from "./views-rsi.js";
 import { registerAdminViews } from "./views-admin.js";
 import { CHAT_SEND_MODE_OPTIONS, chatSendModeHint, getChatSendMode, setChatSendMode, shouldSubmitOnKey, subscribeChatSendMode } from "./chat-prefs.js";
 
 // API 基址：默认同源 /api（dev-server 反代到后端）；/runtime-config.js 可注入
-// window.RUOYI_API_BASE（如 https://api.monoi.us.ci）让前端直连独立 API 子域。
+// window.RUOYI_API_BASE（如 https://api.example.com）让前端直连独立 API 子域。
 const API_BASE = (window.RUOYI_API_BASE && String(window.RUOYI_API_BASE).trim().replace(/\/+$/, "")) || "/api";
 window.RUOYI_API_BASE = API_BASE;
 
@@ -556,6 +559,8 @@ const NAV = [
       { key: "llm", title: "LLM", icon: "⚡", perm: "business:task:query" },
       { key: "gateway", title: "模型网关", icon: "⚡", perm: "business:task:query" },
       { key: "agents", title: "Agent", icon: "✦", perm: "business:agent:list" },
+      { key: "experts", title: "专家调用", icon: "✧", perm: "business:agent:list" },
+      { key: "hexbrain", title: "HexBrain 情报", icon: "◉", perm: "business:task:query" },
       { key: "mcp", title: "MCP", icon: "◈", perm: "business:agent:list" },
       { key: "skills", title: "Skill", icon: "✦", perm: "business:agent:list" },
       { key: "toolmgr", title: "工具", icon: "⚙", perm: "business:task:query" },
@@ -584,6 +589,7 @@ const NAV = [
       { key: "scopes", title: "范围管理", icon: "◎", perm: "business:scope:list" },
       { key: "reports", title: "报告管理", icon: "▦", perm: "business:report:list" },
       { key: "harness", title: "Harness 图谱", icon: "⌘", perm: "business:harness:query" },
+      { key: "rsi", title: "RSI 自进化", icon: "↻", perm: "business:harness:query" },
       { key: "babel", title: "BabelTele 通信", icon: "⇄", perm: "business:babel:list" },
       { key: "engine", title: "引擎与活动", icon: "◐", perm: "business:task:query" },
       { key: "credentials", title: "凭据与约束", icon: "⚿", perm: "business:task:query" },
@@ -3898,6 +3904,9 @@ registerAdminViews({ views, api, esc, dataTable, badge, toast, openModal, closeM
   enhanceManage(ctx); // 技能/MCP/凭据/模板页预设引导 + 抽屉（对齐原版）
   registerAgentsViews(ctx); // Harness 图谱 / BabelTele 通信（views.agents 已由 agent-workbench 提供）
   registerAgentViews(ctx); // views.agents：卡片网格 + 多 Tab 抽屉（对齐原版）
+  registerHexBrainViews(ctx); // HexBrain 情报库工作台
+  registerExpertCenterViews(ctx); // 专家 Agent 可见与点对点调用中心
+  registerRsiViews(ctx); // Agent RSI Harness 自进化工作台
   registerIntelViews(ctx);
   enhanceIntel(ctx); // 知识库编辑改抽屉（对齐原版）
   registerLlmViews(ctx); // views.llm：卡片网格 + 三步向导（对齐原版）

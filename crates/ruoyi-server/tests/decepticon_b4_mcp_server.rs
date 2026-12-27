@@ -193,6 +193,9 @@ async fn b4_mcp_http_endpoint_auth_and_tools_roundtrip() {
         "ruoyi_intercept_pending",
         "ruoyi_intercept_decide",
         "ruoyi_cancel_task",
+        "ruoyi_list_experts",
+        "ruoyi_call_expert",
+        "ruoyi_hexbrain",
     ] {
         assert!(
             names.contains(&n.to_string()),

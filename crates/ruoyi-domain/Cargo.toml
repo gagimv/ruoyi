@@ -6,6 +6,7 @@ license.workspace = true
 description = "ruoyi 领域模型：任务/目标/意图/资产/漏洞/证据/范围控制/拦截规则/证据分级/中文报告"
 
 [dependencies]
+flate2 = "1"
 ruoyi-core = { path = "../ruoyi-core" }
 serde.workspace = true
 serde_json.workspace = true

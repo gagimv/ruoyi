@@ -299,5 +299,8 @@
   "nav.payload": "페이로드 랩",
   "nav.asset-intercept": "자산 차단",
   "nav.workbench": "워크벤치",
-  "nav.lateral": "리소스 조정"
+  "nav.lateral": "리소스 조정",
+  "nav.experts": "전문가 호출",
+  "nav.hexbrain": "HexBrain 정보",
+  "nav.rsi": "RSI 자가진화"
 }

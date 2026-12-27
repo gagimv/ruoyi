@@ -472,7 +472,38 @@ pub fn domain_tool_specs() -> Vec<Value> {
     specs.extend(agent_tools_audit::audit_tool_specs());
     specs.extend(agent_tools_verify::verify_tool_specs());
     specs.extend(agent_tools_plan::plan_tool_specs());
+    // HexBrain 11 个只读情报检索工具（报告全文/测试手册/绕过库/PATT/CVE 检测/KEV/EPSS/子域）
+    specs.extend(ruoyi_domain::hexbrain::tool_specs());
+    specs.push(list_experts_spec());
+    specs.push(call_expert_spec());
     specs
+}
+
+/// 查看当前平台可调用专家 Agent 列表及其能力/路由关键词（只读）。
+pub fn list_experts_spec() -> Value {
+    tool(
+        "list_experts",
+        "List expert Agents visible to this platform (agent_key, name, capabilities, effective tools, HexBrain coverage, routing keywords). Use before delegating via call_expert or @agent_key.",
+        json!({
+            "include_disabled": {"type": "boolean", "description": "是否包含已停用专家（默认 false）"}
+        }),
+        &[],
+    )
+}
+
+/// 点对点调用指定专家 Agent（受 Contract-1 工具白名单、任务 Scope 与审批约束；深度最多 2 层且防环）。
+pub fn call_expert_spec() -> Value {
+    tool(
+        "call_expert",
+        "Invoke a specific expert Agent synchronously within the current task context (inherits task Scope, intercept approval and tool policy). Pass a clear sub-question/instruction; returns the expert's conclusion. Do not call yourself; nesting depth is capped.",
+        json!({
+            "agent_key": {"type": "string", "description": "目标专家 agent_key（如 hexbrain_bypass、hexbrain_cve、hexbrain_analyst、recon、web_operator 等，先用 list_experts 查看）"},
+            "instruction": {"type": "string", "description": "交给专家的明确子任务或咨询问题（中文）"},
+            "context": {"type": "string", "description": "相关背景上下文（已发现线索、被拦截的请求/响应片段等）"},
+            "max_turns": {"type": "integer", "minimum": 1, "maximum": 12, "default": 6, "description": "专家子循环最大回合预算（默认 6，上限 12）"}
+        }),
+        &["agent_key", "instruction"],
+    )
 }
 
 #[path = "agent_tools_custom.rs"]
@@ -805,6 +836,10 @@ pub struct AgentToolExecutor {
     pub policy_override: Option<std::collections::BTreeSet<String>>,
     /// 运行期动态授权（search_tools 延迟解锁 / 技能 mcps 解锁），与 Harness dynamic_tools 共享。
     pub grants: Arc<crate::agent_contract::RuntimeGrants>,
+    /// `call_expert` 专家点对点调用嵌套深度（0=主循环，上限见 `expert::MAX_EXPERT_DEPTH`）。
+    pub expert_depth: u32,
+    /// 当前专家调用链（防环校验用）。
+    pub expert_chain: Vec<String>,
 }
 
 impl AgentToolExecutor {
@@ -828,7 +863,15 @@ impl AgentToolExecutor {
             agent_key,
             policy_override: None,
             grants: Arc::new(crate::agent_contract::RuntimeGrants::new()),
+            expert_depth: 0,
+            expert_chain: Vec::new(),
         }
+    }
+
+    pub fn with_expert_context(mut self, depth: u32, chain: Vec<String>) -> Self {
+        self.expert_depth = depth;
+        self.expert_chain = chain;
+        self
     }
 
     pub fn with_agent_key(mut self, key: &str) -> Self {
@@ -2234,7 +2277,109 @@ impl AgentToolExecutor {
     }
 
     async fn dispatch(&self, tool: &str, args: &Value) -> Result<String, String> {
+        if ruoyi_domain::hexbrain::is_hexbrain_tool(tool) {
+            let out = ruoyi_store::hexbrain::run_tool(
+                &self.state.db,
+                &self.state.config.data_dir,
+                tool,
+                args,
+            )
+            .map_err(|e| e.to_string())?;
+            let text = out["text"].as_str().unwrap_or("").to_string();
+            return Ok(wrap_untrusted(tool, &text));
+        }
         match tool {
+            "list_experts" => {
+                let include_disabled = args
+                    .get("include_disabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let all = crate::expert::list_experts_overview(&self.state, include_disabled);
+                let compact: Vec<Value> = all
+                    .iter()
+                    .map(|e| {
+                        json!({
+                            "agentKey": e["agentKey"],
+                            "agentName": e["agentName"],
+                            "enabled": e["enabled"],
+                            "canInvoke": e["canInvoke"],
+                            "description": e["description"],
+                            "role": e["role"],
+                            "effectiveToolCount": e["effectiveToolCount"],
+                            "hexbrainToolsCount": e["hexbrainToolsCount"],
+                            "hasCallExpertTool": e["hasCallExpertTool"],
+                            "routeKeywords": e["routeKeywords"],
+                            "source": e["source"],
+                        })
+                    })
+                    .collect();
+                Ok(wrap_untrusted(
+                    "list_experts",
+                    &serde_json::to_string(&compact).unwrap_or_else(|_| "[]".into()),
+                ))
+            }
+            "call_expert" => {
+                if self.expert_depth >= crate::expert::MAX_EXPERT_DEPTH {
+                    return Err(format!(
+                        "[expert_depth_exceeded] 专家调用嵌套深度已达上限（{} 层），请直接基于已掌握信息给出结论",
+                        crate::expert::MAX_EXPERT_DEPTH
+                    ));
+                }
+                let target = a_str(args, "agent_key");
+                if target.trim().is_empty() {
+                    return Err("agent_key 不能为空".into());
+                }
+                if target.trim() == self.effective_agent_key()
+                    || crate::agent_contract::canonical_agent_key(target.trim())
+                        == self.effective_agent_key()
+                {
+                    return Err("[self_call_blocked] 不能通过 call_expert 调用自身，请直接执行或使用普通工具".into());
+                }
+                let mut instruction = a_str(args, "instruction");
+                if instruction.trim().is_empty() {
+                    instruction = a_str(args, "task");
+                }
+                if instruction.trim().is_empty() {
+                    instruction = a_str(args, "question");
+                }
+                let context = a_str(args, "context");
+                let mt_raw = a_i64(args, "max_turns");
+                let max_turns = if mt_raw <= 0 {
+                    6
+                } else {
+                    (mt_raw as u32).clamp(1, 12)
+                };
+                let timeout_raw = a_i64(args, "timeout_secs");
+                let timeout_secs = if timeout_raw <= 0 {
+                    180u64
+                } else {
+                    (timeout_raw as u64).clamp(15, 300)
+                };
+                let r = crate::expert::invoke_expert(
+                    &self.state,
+                    crate::expert::InvokeExpertParams {
+                        task_id: self.task_id,
+                        agent_key: target.clone(),
+                        instruction,
+                        context,
+                        max_turns,
+                        timeout_secs,
+                        caller: format!("agent:{}", self.effective_agent_key()),
+                        depth: self.expert_depth + 1,
+                        chain: self.expert_chain.clone(),
+                    },
+                )
+                .await?;
+                let payload = format!(
+                    "专家 {} 的结论（invocationId={}，状态={}，工具调用 {} 次）：\n{}",
+                    r["agentKey"].as_str().unwrap_or(&target),
+                    r["invocationId"],
+                    r["status"].as_str().unwrap_or(""),
+                    r["toolCalls"],
+                    r["answer"].as_str().unwrap_or("")
+                );
+                Ok(wrap_untrusted("call_expert", &payload))
+            }
             "http_request" => self.tool_http_request(args).await,
             "session_login" => self.tool_session_login(args).await,
             "insert_assets" => self.tool_insert_assets(args),
