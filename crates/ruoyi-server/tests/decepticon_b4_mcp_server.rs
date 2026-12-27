@@ -617,6 +617,26 @@ async fn b4_mcp_http_endpoint_auth_and_tools_roundtrip() {
         .unwrap();
     assert_eq!(trow["status"], "stopped");
     assert_eq!(trow["sr"], "operator stop");
+
+    // 关键隔离收尾：ruoyi_start_task 真实拉起了后台引擎循环，仅改 DB status 不足以阻止
+    // 正在收尾的 Mock worker 继续执行 ensure_findings（会占用新 sequence 的 finding_id=1）。
+    // 必须显式 stop 并轮询等待 registry 中全部引擎句柄退出后，才允许释放 TEST_LOCK 进入下一用例的 reset_schema。
+    for rid in state.engine.running_ids() {
+        state.engine.stop(rid);
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while state.engine.running_count() > 0 && std::time::Instant::now() < deadline {
+        for rid in state.engine.running_ids() {
+            state.engine.stop(rid);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    assert_eq!(
+        state.engine.running_count(),
+        0,
+        "引擎后台循环未在超时内退出，禁止进入下一测试用例"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
