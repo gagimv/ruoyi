@@ -4873,6 +4873,25 @@ impl AgentToolExecutor {
                     }
                 }
             }
+            // 未显式携带 approval_id 但已有未消费的 approved 票据（如 30s 超时默认批准）时，
+            // 对完全相同命令原子核销一次，避免同一命令反复重新排队。
+            if approval_id.is_none() {
+                if let Ok(Some(row)) = self.state.db.query_one(
+                    "SELECT pending_id AS id FROM biz_intercept_pending WHERE task_id = ? AND payload_hash = ? AND state = 'approved' ORDER BY pending_id ASC LIMIT 1",
+                    &[json!(self.task_id), json!(payload_hash)],
+                ) {
+                    let aid = row["id"].as_i64().unwrap_or(0);
+                    if aid > 0 {
+                        let n = self.state.db.execute(
+                            "UPDATE biz_intercept_pending SET state = 'consumed', decided_at = ? WHERE pending_id = ? AND state = 'approved' AND payload_hash = ? AND task_id = ?",
+                            &[json!(now_string()), json!(aid), json!(payload_hash), json!(self.task_id)],
+                        ).unwrap_or(0);
+                        if n == 1 {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
             let existing = self
                 .state
                 .db

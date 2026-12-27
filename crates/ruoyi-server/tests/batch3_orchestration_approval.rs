@@ -807,6 +807,277 @@ async fn b3_approval_decide_autoresume_and_ticket_cas_once() {
 }
 
 // ============================================================================
+// 5b. 拦截审批 30 秒未人工处理默认批准（后台清扫 / CAS 防重 / 续跑 / 票据核销）
+// ============================================================================
+#[tokio::test]
+async fn b3_approval_auto_approve_after_30s_default_timeout() {
+    use ruoyi_core::time::{format_ts, now_millis};
+
+    let _g = lock_tests();
+    let (state, _dir) = test_state("autoapprove30");
+    let tid = make_task(&state, "http://127.0.0.1:8080", "30秒默认批准测试");
+    assert_eq!(
+        tools::intercept_auto_approve_secs(&state),
+        30,
+        "默认自动批准时限必须为 30 秒"
+    );
+
+    state
+        .db
+        .insert(
+            "biz_intercept_rule",
+            &[
+                ("task_id", json!(tid)),
+                ("rule_name", json!("B3 30s自动批准测试规则")),
+                ("rule_kind", json!("command")),
+                ("pattern", json!("*b3autoapprove30tok*")),
+                ("action", json!("ask")),
+                ("enabled", json!(1)),
+                ("builtin", json!(0)),
+                ("match_type", json!("glob")),
+                ("priority", json!(999)),
+                ("create_time", json!(now_string())),
+                ("update_time", json!(now_string())),
+            ],
+        )
+        .unwrap();
+
+    // 1) 未满 30s 的新单据：后台清扫不得自动批准
+    let cmd_fresh = "exec b3autoapprove30tok --fresh-check";
+    let ev_fresh =
+        evaluate_action(&state, tid, "command", cmd_fresh, "worker-1", false, None).unwrap();
+    assert_eq!(ev_fresh.action, "ask");
+    let pid_fresh = ev_fresh.pending_id.unwrap();
+    assert_eq!(tools::auto_approve_expired_intercepts(&state), 0);
+    let st_fresh: String = state
+        .db
+        .query_one(
+            "SELECT state FROM biz_intercept_pending WHERE pending_id = ?",
+            &[json!(pid_fresh)],
+        )
+        .unwrap()
+        .unwrap()["state"]
+        .as_str()
+        .unwrap()
+        .into();
+    assert_eq!(st_fresh, "pending", "未满 30s 的审批单不能被提前批准");
+
+    // 2) 超过 30s（回填 60s 前 create_time）且绑定活跃意图：自动批准 + steer + 唤醒，且幂等
+    let cmd_exp = "exec b3autoapprove30tok --expired-payload";
+    let ev_exp = evaluate_action(&state, tid, "command", cmd_exp, "worker-1", false, None).unwrap();
+    let pid_exp = ev_exp.pending_id.unwrap();
+    let active_iid = state
+        .db
+        .create_intent(&Intent {
+            task_id: tid,
+            summary: "执行超时默认批准动作".into(),
+            state: "claimed".into(),
+            worker: "worker-1".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    state
+        .db
+        .execute(
+            "UPDATE biz_intercept_pending SET intent_id = ?, create_time = ? WHERE pending_id = ?",
+            &[
+                json!(active_iid),
+                json!(format_ts(now_millis() - 60_000)),
+                json!(pid_exp),
+            ],
+        )
+        .unwrap();
+    while tokio::time::timeout(
+        Duration::from_millis(20),
+        state.task_notifier(tid).notified(),
+    )
+    .await
+    .is_ok()
+    {}
+
+    assert_eq!(
+        tools::auto_approve_expired_intercepts(&state),
+        1,
+        "只有到期单据被自动批准"
+    );
+    assert_eq!(
+        tools::auto_approve_expired_intercepts(&state),
+        0,
+        "重复清扫不得重复处理"
+    );
+
+    let row = state
+        .db
+        .query_one("SELECT state, decided_by AS db, decide_remark AS rm, decided_at AS da FROM biz_intercept_pending WHERE pending_id = ?", &[json!(pid_exp)])
+        .unwrap().unwrap();
+    assert_eq!(row["state"].as_str(), Some("approved"));
+    assert_eq!(row["db"].as_str(), Some("auto-approve-30s"));
+    assert_eq!(
+        row["rm"].as_str(),
+        Some("超过 30 秒未人工审批，按默认策略自动批准")
+    );
+    assert!(!row["da"].as_str().unwrap_or("").is_empty());
+
+    let steer_cnt = state.db.query_i64(
+        "SELECT COUNT(*) FROM biz_task_hint WHERE task_id = ? AND kind = 'steer' AND target_intent_id = ? AND consumed = 0 AND content LIKE ?",
+        &[json!(tid), json!(active_iid), json!(format!("%approval_id={pid_exp}%"))],
+    ).unwrap_or(0);
+    assert_eq!(steer_cnt, 1, "自动批准应向活跃意图投递一次精准 steer");
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            state.task_notifier(tid).notified()
+        )
+        .await
+        .is_ok(),
+        "自动批准后必须唤醒任务引擎"
+    );
+
+    // 人工再次点击拒绝：CAS 已非 pending，返回 warn 且不改变状态、不产生额外 hint
+    let decide_again = tools::intercept_decide(
+        State(state.clone()),
+        Extension(admin_user()),
+        Path(pid_exp),
+        Json(json!({ "approve": false, "remark": "迟到的拒绝" })),
+    )
+    .await;
+    assert!(decide_again.is_err(), "已被自动批准的单据不能再次人工拒绝");
+    let steer_after = state.db.query_i64(
+        "SELECT COUNT(*) FROM biz_task_hint WHERE task_id = ? AND kind = 'steer' AND target_intent_id = ?",
+        &[json!(tid), json!(active_iid)],
+    ).unwrap_or(0);
+    assert_eq!(steer_after, 1, "并发/重复决策不得产生额外 steer");
+
+    // 未显式传 approval_id 仅重试相同命令也应消费已批准票据放行一次；再次执行则重新进入 ask
+    let t_no_aid =
+        evaluate_action(&state, tid, "command", cmd_exp, "worker-1", false, None).unwrap();
+    assert_eq!(t_no_aid.action, "allow");
+    assert_eq!(t_no_aid.layer, "approval");
+    let st_consumed: String = state
+        .db
+        .query_one(
+            "SELECT state FROM biz_intercept_pending WHERE pending_id = ?",
+            &[json!(pid_exp)],
+        )
+        .unwrap()
+        .unwrap()["state"]
+        .as_str()
+        .unwrap()
+        .into();
+    assert_eq!(st_consumed, "consumed");
+    let t_again =
+        evaluate_action(&state, tid, "command", cmd_exp, "worker-1", false, None).unwrap();
+    assert_eq!(
+        t_again.action, "ask",
+        "一次性票据消费后再次执行同一命令仍需重新审批"
+    );
+
+    // 3) 未经过后台清扫时，模型重试一条已过期的 pending 动作（不带 approval_id）→ 当场自动批准并放行
+    let cmd_inline = "exec b3autoapprove30tok --inline-expire";
+    let ev_inline =
+        evaluate_action(&state, tid, "command", cmd_inline, "worker-1", false, None).unwrap();
+    let pid_inline = ev_inline.pending_id.unwrap();
+    state
+        .db
+        .execute(
+            "UPDATE biz_intercept_pending SET create_time = ? WHERE pending_id = ?",
+            &[json!(format_ts(now_millis() - 45_000)), json!(pid_inline)],
+        )
+        .unwrap();
+    let t_inline =
+        evaluate_action(&state, tid, "command", cmd_inline, "worker-1", false, None).unwrap();
+    assert_eq!(
+        t_inline.action, "allow",
+        "重试已超 30s 的 pending 动作应当场自动批准放行"
+    );
+    assert_eq!(t_inline.layer, "approval");
+    assert_eq!(t_inline.pending_id, Some(pid_inline));
+
+    // 4) 已被人工拒绝的单据即使 create_time 很老也保持 rejected，不被自动批准翻转
+    let cmd_rej = "exec b3autoapprove30tok --manual-reject";
+    let ev_rej = evaluate_action(&state, tid, "command", cmd_rej, "worker-1", false, None).unwrap();
+    let pid_rej = ev_rej.pending_id.unwrap();
+    let _ = tools::intercept_decide(
+        State(state.clone()),
+        Extension(admin_user()),
+        Path(pid_rej),
+        Json(json!({ "approve": false, "remark": "人工明确拒绝" })),
+    )
+    .await
+    .unwrap();
+    state
+        .db
+        .execute(
+            "UPDATE biz_intercept_pending SET create_time = ? WHERE pending_id = ?",
+            &[json!(format_ts(now_millis() - 120_000)), json!(pid_rej)],
+        )
+        .unwrap();
+    tools::auto_approve_expired_intercepts(&state);
+    let st_rej: String = state
+        .db
+        .query_one(
+            "SELECT state FROM biz_intercept_pending WHERE pending_id = ?",
+            &[json!(pid_rej)],
+        )
+        .unwrap()
+        .unwrap()["state"]
+        .as_str()
+        .unwrap()
+        .into();
+    assert_eq!(st_rej, "rejected");
+
+    // 5) 后台 1 秒循环真实端到端：spawn_intercept_auto_approve 启动后自动清理过期 pending
+    let cmd_loop = "exec b3autoapprove30tok --bg-loop-expire";
+    let ev_loop =
+        evaluate_action(&state, tid, "command", cmd_loop, "worker-1", false, None).unwrap();
+    let pid_loop = ev_loop.pending_id.unwrap();
+    state
+        .db
+        .execute(
+            "UPDATE biz_intercept_pending SET create_time = ? WHERE pending_id = ?",
+            &[json!(format_ts(now_millis() - 60_000)), json!(pid_loop)],
+        )
+        .unwrap();
+    ruoyi_server::scheduler::spawn_intercept_auto_approve(state.clone());
+    let mut loop_state = String::new();
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        loop_state = state
+            .db
+            .query_one(
+                "SELECT state FROM biz_intercept_pending WHERE pending_id = ?",
+                &[json!(pid_loop)],
+            )
+            .unwrap()
+            .unwrap()["state"]
+            .as_str()
+            .unwrap()
+            .into();
+        if loop_state == "approved" {
+            break;
+        }
+    }
+    assert_eq!(
+        loop_state, "approved",
+        "后台自动批准循环应在超时后把 pending 置为 approved"
+    );
+
+    // 满 30s 内的 pending（pid_fresh）仍然保持 pending
+    let st_fresh_end: String = state
+        .db
+        .query_one(
+            "SELECT state FROM biz_intercept_pending WHERE pending_id = ?",
+            &[json!(pid_fresh)],
+        )
+        .unwrap()
+        .unwrap()["state"]
+        .as_str()
+        .unwrap()
+        .into();
+    assert_eq!(st_fresh_end, "pending");
+}
+
+// ============================================================================
 // 6. LLM 兜底裁判：严格 JSON、最小输入（无历史泄露）、token/成本/配额记账、失败兜底 ask/deny
 // ============================================================================
 struct MockJudgeState {

@@ -12,7 +12,7 @@ use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use ruoyi_core::crypto::sha256_hex;
 use ruoyi_core::response::{ApiError, RuoYi};
-use ruoyi_core::time::now_string;
+use ruoyi_core::time::{format_ts, now_millis, now_string};
 use ruoyi_domain::{
     check_asset, check_command, check_http, judge_heuristic, scope_allows_host, validate_finding,
     validate_scope_entry,
@@ -593,16 +593,67 @@ fn apply_decision(
                 });
             }
         }
-        // 复用同一动作的待审批记录
+        // 模型重试同一动作但未显式携带 approval_id 时：若已有未消费的 approved 票据（人工或 30s 自动批准），
+        // 按精确 (task_id, payload_hash) 原子消费放行，避免已批准的同一动作再次落入 pending 重新等待 30s。
+        if approval_id.is_none() {
+            if let Some(approved) = state
+                .db
+                .query_one(
+                    "SELECT pending_id AS id, decided_by AS decidedBy FROM biz_intercept_pending WHERE task_id = ? AND payload_hash = ? AND state = 'approved' ORDER BY pending_id ASC LIMIT 1",
+                    &[json!(task_id), json!(payload_hash)],
+                )
+                .map_err(db_err)?
+            {
+                let aid = approved["id"].as_i64().unwrap_or(0);
+                if aid > 0 {
+                    let affected = state
+                        .db
+                        .execute("UPDATE biz_intercept_pending SET state = 'consumed', decided_at = ? WHERE pending_id = ? AND state = 'approved' AND payload_hash = ? AND task_id = ?", &[json!(now_string()), json!(aid), json!(payload_hash), json!(task_id)])
+                        .unwrap_or(0);
+                    if affected == 1 {
+                        return Ok(EvalOutcome {
+                            action: "allow".into(),
+                            layer: "approval".into(),
+                            rule_id,
+                            rule_name,
+                            reason: format!("审批已通过（pendingId={aid}），相同动作自动核销审批票据放行一次"),
+                            pending_id: Some(aid),
+                        });
+                    }
+                }
+            }
+        }
+        // 复用同一动作的待审批记录；若该 pending 已超过自动批准时限，立即自动批准并当场核销放行
         if let Some(existing) = state
             .db
             .query_one(
-                "SELECT pending_id AS id FROM biz_intercept_pending WHERE task_id = ? AND payload_hash = ? AND state = 'pending' ORDER BY pending_id DESC LIMIT 1",
+                "SELECT pending_id AS id, create_time AS createTime FROM biz_intercept_pending WHERE task_id = ? AND payload_hash = ? AND state = 'pending' ORDER BY pending_id DESC LIMIT 1",
                 &[json!(task_id), json!(payload_hash)],
             )
             .map_err(db_err)?
         {
             let pid = existing["id"].as_i64().unwrap_or(0);
+            let ct = existing["createTime"].as_str().unwrap_or("");
+            if is_intercept_expired(state, ct) && pid > 0 {
+                if let Ok(InterceptDecideResult::Applied { .. }) =
+                    apply_intercept_decision(state, pid, true, "auto-approve-30s", &auto_approve_remark(state))
+                {
+                    let affected = state
+                        .db
+                        .execute("UPDATE biz_intercept_pending SET state = 'consumed', decided_at = ? WHERE pending_id = ? AND state = 'approved' AND payload_hash = ? AND task_id = ?", &[json!(now_string()), json!(pid), json!(payload_hash), json!(task_id)])
+                        .unwrap_or(0);
+                    if affected == 1 {
+                        return Ok(EvalOutcome {
+                            action: "allow".into(),
+                            layer: "approval".into(),
+                            rule_id,
+                            rule_name,
+                            reason: format!("超过 {} 秒未人工审批已默认批准（pendingId={pid}），本次直接放行并消费票据", intercept_auto_approve_secs(state)),
+                            pending_id: Some(pid),
+                        });
+                    }
+                }
+            }
             return Ok(EvalOutcome { action: "ask".into(), layer, rule_id, rule_name, reason, pending_id: Some(pid) });
         }
         let pid = state
@@ -2744,6 +2795,10 @@ pub async fn intercept_pending_list(
 ) -> ApiResp {
     require(&user, "business:intercept:list")?;
     let state_filter = q.get("state").cloned().unwrap_or_else(|| "pending".into());
+    if state_filter == "pending" {
+        // 查询待审批前先同步清扫一次超 30s 的记录，保证前端列表与历史看到的状态一致
+        auto_approve_expired_intercepts(&state);
+    }
     let mut where_sql = String::from("state = ?");
     let mut params = vec![json!(state_filter)];
     if let Some(t) = q.get("taskId").and_then(|v| v.parse::<i64>().ok()) {
@@ -2757,14 +2812,65 @@ pub async fn intercept_pending_list(
     json_ok(RuoYi::ok_data(Value::Array(rows)))
 }
 
-/// POST /business/intercept/pending/{pending_id}/decide — {approve: bool, remark?}
-pub async fn intercept_decide(
-    State(state): State<AppState>,
-    Extension(user): Extension<CurrentUser>,
-    Path(pending_id): Path<i64>,
-    Json(body): Json<Value>,
-) -> ApiResp {
-    require(&user, "business:intercept:edit")?;
+/// 默认拦截审批自动批准时限（秒）：超过该时间未人工审批则默认批准。
+pub const INTERCEPT_AUTO_APPROVE_DEFAULT_SECS: i64 = 30;
+
+/// 自动批准超时时长（秒）：默认 30 秒；可用环境变量 `RUOYI_INTERCEPT_AUTO_APPROVE_SECS`
+/// 或系统设置 `biz.intercept.auto_approve_secs` 覆盖，`<=0` 表示关闭自动批准。
+pub fn intercept_auto_approve_secs(state: &AppState) -> i64 {
+    let raw = std::env::var("RUOYI_INTERCEPT_AUTO_APPROVE_SECS")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            state
+                .settings
+                .lock()
+                .get("biz.intercept.auto_approve_secs")
+                .cloned()
+                .filter(|s| !s.trim().is_empty())
+        });
+    raw.and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(INTERCEPT_AUTO_APPROVE_DEFAULT_SECS)
+}
+
+fn auto_approve_remark(state: &AppState) -> String {
+    format!(
+        "超过 {} 秒未人工审批，按默认策略自动批准",
+        intercept_auto_approve_secs(state)
+    )
+}
+
+fn is_intercept_expired(state: &AppState, create_time: &str) -> bool {
+    let secs = intercept_auto_approve_secs(state);
+    if secs <= 0 || create_time.trim().is_empty() {
+        return false;
+    }
+    // create_time 与 format_ts 均为本地时间 "YYYY-MM-DD HH:MM:SS"，字典序即时间序
+    let cutoff = format_ts(now_millis() - secs * 1000);
+    create_time <= cutoff.as_str()
+}
+
+/// 拦截审批决策结果：区分本次原子决策成功、已被并发处理、记录不存在三种情况。
+pub enum InterceptDecideResult {
+    Applied {
+        new_state: &'static str,
+        resumed_intent_id: Option<i64>,
+        steered_intent_id: Option<i64>,
+    },
+    AlreadyDecided(String),
+    NotFound,
+}
+
+/// 原子 CAS 审批决策核心（人工点击与 30s 超时自动批准共用）：
+/// `UPDATE ... WHERE pending_id = ? AND state = 'pending'` 保证并发下只有一个决策生效，
+/// 只有生效的那一方才会写 hint/steer/续跑意图并唤醒引擎，杜绝重复触发执行。
+pub fn apply_intercept_decision(
+    state: &AppState,
+    pending_id: i64,
+    approve: bool,
+    actor: &str,
+    remark: &str,
+) -> Result<InterceptDecideResult, ApiError> {
     let Some(row) = state
         .db
         .query_one(
@@ -2773,33 +2879,40 @@ pub async fn intercept_decide(
         )
         .map_err(db_err)?
     else {
-        return Err(ApiError::not_found("审批记录不存在"));
+        return Ok(InterceptDecideResult::NotFound);
     };
     if row["state"].as_str() != Some("pending") {
-        return Err(ApiError::warn(format!(
-            "该审批已处理（当前状态：{}），不能重复决策",
-            row["state"].as_str().unwrap_or("")
-        )));
+        return Ok(InterceptDecideResult::AlreadyDecided(
+            row["state"].as_str().unwrap_or("").to_string(),
+        ));
     }
-    let approve = body
-        .get("approve")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let new_state = if approve { "approved" } else { "rejected" };
-    state
+    let new_state: &'static str = if approve { "approved" } else { "rejected" };
+    let affected = state
         .db
-        .update(
-            "biz_intercept_pending",
-            "pending_id",
-            pending_id,
+        .execute(
+            "UPDATE biz_intercept_pending SET state = ?, decided_by = ?, decide_remark = ?, decided_at = ? WHERE pending_id = ? AND state = 'pending'",
             &[
-                ("state", json!(new_state)),
-                ("decided_by", json!(user.user_name)),
-                ("decide_remark", json!(body_str(&body, "remark"))),
-                ("decided_at", json!(now_string())),
+                json!(new_state),
+                json!(actor),
+                json!(remark),
+                json!(now_string()),
+                json!(pending_id),
             ],
         )
         .map_err(db_err)?;
+    if affected != 1 {
+        let cur = state
+            .db
+            .query_one(
+                "SELECT state FROM biz_intercept_pending WHERE pending_id = ?",
+                &[json!(pending_id)],
+            )
+            .ok()
+            .flatten()
+            .and_then(|r| r["state"].as_str().map(|s| s.to_string()))
+            .unwrap_or_else(|| "unknown".into());
+        return Ok(InterceptDecideResult::AlreadyDecided(cur));
+    }
     let tid = row["tid"].as_i64().unwrap_or(0);
 
     // 审批通过自动续跑：票据消费仍走原子 CAS + payload_hash 完全一致校验。
@@ -2845,7 +2958,7 @@ pub async fn intercept_decide(
                 ("task_id", json!(tid)),
                 ("kind", json!("hint")),
                 ("content", json!(instruction)),
-                ("actor", json!(user.user_name)),
+                ("actor", json!(actor)),
                 ("consumed", json!(0)),
                 ("create_time", json!(now_string())),
             ],
@@ -2862,7 +2975,7 @@ pub async fn intercept_decide(
                     ("task_id", json!(tid)),
                     ("kind", json!("steer")),
                     ("content", json!(steer_text)),
-                    ("actor", json!(user.user_name)),
+                    ("actor", json!(actor)),
                     ("target_intent_id", json!(orig_iid)),
                     ("consumed", json!(0)),
                     ("create_time", json!(now_string())),
@@ -2897,7 +3010,7 @@ pub async fn intercept_decide(
             }
         }
         crate::engine::record_activity(
-            &state,
+            state,
             tid,
             "intercept_auto_resume",
             "engine",
@@ -2912,32 +3025,114 @@ pub async fn intercept_decide(
             }),
         );
     }
-    state.wake_task(tid);
+    if tid > 0 {
+        state.wake_task(tid);
+    }
 
     crate::engine::record_activity(
-        &state,
+        state,
         tid,
         "intercept_decide",
-        &user.user_name,
+        actor,
         &format!(
-            "审批 #{pending_id} → {}",
-            if approve { "批准" } else { "拒绝" }
+            "审批 #{pending_id} → {}{}",
+            if approve { "批准" } else { "拒绝" },
+            if remark.is_empty() {
+                String::new()
+            } else {
+                format!("（{remark}）")
+            }
         ),
-        json!({"pendingId": pending_id, "approve": approve}),
+        json!({"pendingId": pending_id, "approve": approve, "remark": remark}),
     );
-    json_ok(RuoYi::ok_msg_data(
-        if approve {
-            "已批准并触发续跑"
-        } else {
-            "已拒绝"
-        },
-        json!({
-            "pendingId": pending_id,
-            "state": new_state,
-            "resumedIntentId": resumed_intent_id,
-            "steeredIntentId": steered_intent_id,
-        }),
-    ))
+    Ok(InterceptDecideResult::Applied {
+        new_state,
+        resumed_intent_id,
+        steered_intent_id,
+    })
+}
+
+/// 将超过自动批准时限（默认 30 秒）仍处于 `pending` 的拦截审批单自动置为批准并触发续跑。
+/// 通过 `apply_intercept_decision` 的原子 CAS 保证多实例/并发下同一单据只生效一次。
+pub fn auto_approve_expired_intercepts(state: &AppState) -> usize {
+    let secs = intercept_auto_approve_secs(state);
+    if secs <= 0 {
+        return 0;
+    }
+    let cutoff = format_ts(now_millis() - secs * 1000);
+    let rows = state
+        .db
+        .query_json(
+            "SELECT pending_id AS id FROM biz_intercept_pending WHERE state = 'pending' AND create_time <> '' AND create_time <= ? ORDER BY pending_id ASC LIMIT 20",
+            &[json!(cutoff)],
+        )
+        .unwrap_or_default();
+    let remark = auto_approve_remark(state);
+    let mut approved = 0usize;
+    for r in rows {
+        let pid = r["id"].as_i64().unwrap_or(0);
+        if pid <= 0 {
+            continue;
+        }
+        if let Ok(InterceptDecideResult::Applied { .. }) =
+            apply_intercept_decision(state, pid, true, "auto-approve-30s", &remark)
+        {
+            approved += 1;
+        }
+    }
+    if approved > 0 {
+        state.logs.push(
+            "info",
+            "intercept",
+            &format!("{approved} 条拦截审批超过 {secs} 秒未人工处理，已默认批准并触发续跑"),
+        );
+    }
+    approved
+}
+
+/// POST /business/intercept/pending/{pending_id}/decide — {approve: bool, remark?}
+pub async fn intercept_decide(
+    State(state): State<AppState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(pending_id): Path<i64>,
+    Json(body): Json<Value>,
+) -> ApiResp {
+    require(&user, "business:intercept:edit")?;
+    // 人工点击前先做一次超时清扫：若本条已超 30 秒被默认批准，提示前端刷新而不是报错误导
+    auto_approve_expired_intercepts(&state);
+    let approve = body
+        .get("approve")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    match apply_intercept_decision(
+        &state,
+        pending_id,
+        approve,
+        &user.user_name,
+        &body_str(&body, "remark"),
+    )? {
+        InterceptDecideResult::NotFound => Err(ApiError::not_found("审批记录不存在")),
+        InterceptDecideResult::AlreadyDecided(cur) => Err(ApiError::warn(format!(
+            "该审批已处理（当前状态：{cur}），不能重复决策"
+        ))),
+        InterceptDecideResult::Applied {
+            new_state,
+            resumed_intent_id,
+            steered_intent_id,
+        } => json_ok(RuoYi::ok_msg_data(
+            if approve {
+                "已批准并触发续跑"
+            } else {
+                "已拒绝"
+            },
+            json!({
+                "pendingId": pending_id,
+                "state": new_state,
+                "resumedIntentId": resumed_intent_id,
+                "steeredIntentId": steered_intent_id,
+            }),
+        )),
+    }
 }
 
 /// GET /business/intercept/history?taskId=

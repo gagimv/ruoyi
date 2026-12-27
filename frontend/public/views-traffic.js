@@ -207,69 +207,104 @@ views.traffic = async (el, params = {}) => {
 };
 
 views.approvals = async (el) => {
-  const taskId = state.approvalTask || "";
-  const q = taskId ? "&taskId=" + encodeURIComponent(taskId) : "";
-  const [pend, hist] = await Promise.all([
-    api("/business/intercept/pending?state=pending" + q),
-    api("/business/intercept/history" + (taskId ? "?taskId=" + encodeURIComponent(taskId) : "")),
-  ]);
-  const prow = pend.data || [];
-  const hrow = hist.data || [];
-  el.innerHTML =
-    '<div class="card"><div class="card-head"><b>拦截审批队列（规则 + 启发式安全裁判 → ask 待审批 → 批准后一次性放行）</b><div class="filters"><input id="ap-task" value="' + esc(taskId) + '" style="width:80px" placeholder="任务ID"/><button class="btn btn-sm" id="ap-load">筛选</button></div></div><div class="card-body">' +
-    dataTable(["ID", "任务", "类型", "层", "动作内容", "规则/原因", "申请时间", "操作"], prow, (p) =>
-      "<tr><td>" + p.pendingId + "</td><td>" + p.taskId + "</td><td>" + esc(p.kind) + "</td><td>" + badge(p.layer, "tier") + '</td><td class="mono" style="max-width:360px;white-space:pre-wrap">' + esc(p.payload) + "</td><td>" + esc(p.ruleName || "安全裁判") + '</td><td class="mono">' + esc(p.createTime) + '</td><td class="ops"><button class="btn btn-sm btn-primary" data-approve="' + p.pendingId + '">批准</button><button class="btn btn-sm btn-danger" data-reject="' + p.pendingId + '">拒绝</button></td></tr>',
-      "暂无待审批项",
-    ) +
-    '</div></div>' +
-    '<div class="card"><div class="card-head"><b>审批历史</b></div><div class="card-body">' +
-    dataTable(["ID", "任务", "层", "动作内容", "状态", "审批人", "备注", "决策时间"], hrow, (h) =>
-      "<tr><td>" + h.pendingId + "</td><td>" + h.taskId + "</td><td>" + badge(h.layer, "tier") + '</td><td class="mono">' + esc(String(h.payload || "").slice(0, 120)) + "</td><td>" + badge(h.state, h.state === "approved" ? "st-completed" : h.state === "consumed" ? "st-running" : "st-failed") + "</td><td>" + esc(h.decidedBy) + "</td><td>" + esc(h.decideRemark) + '</td><td class="mono">' + esc(h.decidedAt) + "</td></tr>",
-    ) +
-    "</div></div>" +
-    '<div class="card"><div class="card-head"><b>拦截求值测试</b></div><div class="card-body form-grid">' +
-    '<input id="ap-eval-task" value="1" placeholder="任务 ID" style="width:90px"/>' +
-    '<select id="ap-kind"><option value="command">command</option><option value="http">http</option><option value="asset">asset</option></select>' +
-    '<input id="ap-text" placeholder="命令文本 / HTTP 请求行 / 主机"/>' +
-    '<button class="btn" id="ap-eval">求值</button></div><div id="ap-eval-result" style="margin-top:10px"></div></div>';
-  $("#ap-load").onclick = () => {
-    state.approvalTask = $("#ap-task").value.trim();
-    navigate("approvals");
+  const deadlineOf = (p) => {
+    const ms = new Date(String(p.createTime || "").replace(" ", "T")).getTime();
+    return Number.isFinite(ms) ? ms + 30000 : Date.now() + 30000;
   };
-  $("#ap-eval").onclick = async () => {
-    const kind = $("#ap-kind").value;
-    const text = $("#ap-text").value;
-    const body = { taskId: Number($("#ap-eval-task").value || 1), kind };
-    if (kind === "http") {
-      const parts = text.split(/\s+/);
-      body.method = parts[0] || "GET";
-      body.url = parts.slice(1).join(" ") || text;
-    } else if (kind === "asset") body.value = text;
-    else body.command = text;
-    try {
-      const r = await api("/business/intercept/evaluate", { method: "POST", body });
-      $("#ap-eval-result").innerHTML = '<pre class="code">' + esc(JSON.stringify(r.data, null, 2)) + "</pre>";
-    } catch (e) {
-      toast(e.message, "err");
-    }
+  const tickCountdown = () => {
+    const now = Date.now();
+    el.querySelectorAll("[data-ap-deadline]").forEach((node) => {
+      const left = Math.ceil((Number(node.dataset.apDeadline) - now) / 1000);
+      node.textContent = left > 0 ? left + "s 后自动批准" : "正在自动批准…";
+    });
   };
+  const renderData = async () => {
+    const taskId = state.approvalTask || "";
+    const q = taskId ? "&taskId=" + encodeURIComponent(taskId) : "";
+    const [pend, hist] = await Promise.all([
+      api("/business/intercept/pending?state=pending" + q),
+      api("/business/intercept/history" + (taskId ? "?taskId=" + encodeURIComponent(taskId) : "")),
+    ]);
+    const prow = pend.data || [];
+    const hrow = hist.data || [];
+    const evalTaskVal = (el.querySelector("#ap-eval-task") || {}).value || "1";
+    const evalKindVal = (el.querySelector("#ap-kind") || {}).value || "command";
+    const evalTextVal = (el.querySelector("#ap-text") || {}).value || "";
+    const evalResultHtml = (el.querySelector("#ap-eval-result") || {}).innerHTML || "";
+    el.innerHTML =
+      '<div class="card"><div class="card-head"><b>拦截审批队列（规则 + 安全裁判 → ask 待审批 → 30 秒未审批默认批准 → 批准后一次性放行）</b><div class="filters"><input id="ap-task" value="' + esc(taskId) + '" style="width:80px" placeholder="任务ID"/><button class="btn btn-sm" id="ap-load">筛选</button></div></div><div class="card-body">' +
+      dataTable(["ID", "任务", "类型", "层", "动作内容", "规则/原因", "申请时间", "操作"], prow, (p) => {
+        const dl = deadlineOf(p);
+        return "<tr><td>" + p.pendingId + "</td><td>" + p.taskId + "</td><td>" + esc(p.kind) + "</td><td>" + badge(p.layer, "tier") + '</td><td class="mono" style="max-width:360px;white-space:pre-wrap">' + esc(p.payload) + "</td><td>" + esc(p.ruleName || "安全裁判") + '</td><td class="mono">' + esc(p.createTime) + '</td><td class="ops"><button class="btn btn-sm btn-primary" data-approve="' + p.pendingId + '">批准</button><button class="btn btn-sm btn-danger" data-reject="' + p.pendingId + '">拒绝</button><div class="muted" style="font-size:12px;margin-top:4px" data-ap-deadline="' + dl + '"></div></td></tr>';
+      },
+        "暂无待审批项",
+      ) +
+      '</div></div>' +
+      '<div class="card"><div class="card-head"><b>审批历史（超时未处理的记录由 auto-approve-30s 自动批准）</b></div><div class="card-body">' +
+      dataTable(["ID", "任务", "层", "动作内容", "状态", "审批人", "备注", "决策时间"], hrow, (h) =>
+        "<tr><td>" + h.pendingId + "</td><td>" + h.taskId + "</td><td>" + badge(h.layer, "tier") + '</td><td class="mono">' + esc(String(h.payload || "").slice(0, 120)) + "</td><td>" + badge(h.state, h.state === "approved" ? "st-completed" : h.state === "consumed" ? "st-running" : "st-failed") + "</td><td>" + esc(h.decidedBy) + "</td><td>" + esc(h.decideRemark) + '</td><td class="mono">' + esc(h.decidedAt) + "</td></tr>",
+      ) +
+      "</div></div>" +
+      '<div class="card"><div class="card-head"><b>拦截求值测试</b></div><div class="card-body form-grid">' +
+      '<input id="ap-eval-task" value="' + esc(evalTaskVal) + '" placeholder="任务 ID" style="width:90px"/>' +
+      '<select id="ap-kind"><option value="command"' + (evalKindVal === "command" ? " selected" : "") + '>command</option><option value="http"' + (evalKindVal === "http" ? " selected" : "") + '>http</option><option value="asset"' + (evalKindVal === "asset" ? " selected" : "") + '>asset</option></select>' +
+      '<input id="ap-text" value="' + esc(evalTextVal) + '" placeholder="命令文本 / HTTP 请求行 / 主机"/>' +
+      '<button class="btn" id="ap-eval">求值</button></div><div id="ap-eval-result" style="margin-top:10px">' + evalResultHtml + '</div></div>';
+    tickCountdown();
+  };
+  await renderData();
   el.onclick = async (ev) => {
     const btn = ev.target.closest("button");
     if (!btn) return;
     try {
+      if (btn.id === "ap-load") {
+        state.approvalTask = $("#ap-task").value.trim();
+        await renderData();
+        return;
+      }
+      if (btn.id === "ap-eval") {
+        const kind = $("#ap-kind").value;
+        const text = $("#ap-text").value;
+        const body = { taskId: Number($("#ap-eval-task").value || 1), kind };
+        if (kind === "http") {
+          const parts = text.split(/\s+/);
+          body.method = parts[0] || "GET";
+          body.url = parts.slice(1).join(" ") || text;
+        } else if (kind === "asset") body.value = text;
+        else body.command = text;
+        const r = await api("/business/intercept/evaluate", { method: "POST", body });
+        $("#ap-eval-result").innerHTML = '<pre class="code">' + esc(JSON.stringify(r.data, null, 2)) + "</pre>";
+        return;
+      }
       if (btn.dataset.approve) {
         await api("/business/intercept/pending/" + btn.dataset.approve + "/decide", { method: "POST", body: { approve: true, remark: "运营者批准" } });
         toast("已批准");
-        navigate("approvals");
+        await renderData();
       } else if (btn.dataset.reject) {
         await api("/business/intercept/pending/" + btn.dataset.reject + "/decide", { method: "POST", body: { approve: false, remark: "运营者拒绝" } });
         toast("已拒绝");
-        navigate("approvals");
+        await renderData();
       }
     } catch (e) {
       toast(e.message, "err");
+      if (btn.dataset.approve || btn.dataset.reject) {
+        try { await renderData(); } catch {}
+      }
     }
   };
+  // 1s 刷新倒计时文案，每 2s 拉取一次队列（有记录到期或存在待审批项时自动刷新，不覆盖正在输入的筛选/测试框）
+  let tickN = 0;
+  let refreshing = false;
+  state.pageTimer = setInterval(async () => {
+    if (state.page !== "approvals" || !el.isConnected) return;
+    tickN += 1;
+    tickCountdown();
+    if (tickN % 2 !== 0 || refreshing) return;
+    const active = document.activeElement;
+    if (active && el.contains(active) && ["INPUT", "TEXTAREA", "SELECT"].includes(active.tagName)) return;
+    refreshing = true;
+    try { await renderData(); } catch {} finally { refreshing = false; }
+  }, 1000);
 };
 
 views.credentials = async (el) => {

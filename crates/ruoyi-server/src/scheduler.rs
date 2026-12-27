@@ -136,12 +136,32 @@ pub fn spawn_log_flusher(state: AppState) {
     });
 }
 
+/// 拦截审批超时自动批准循环（每 1 秒一次）：
+/// 默认 30 秒未人工审批的 `biz_intercept_pending` 单据会被自动批准并触发续跑。
+/// 不依赖调度主节点租约（底层状态迁移为原子 CAS，多实例并发安全）。
+pub fn spawn_intercept_auto_approve(state: AppState) {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let _ = tokio::task::spawn_blocking({
+                let st = state.clone();
+                move || crate::routes::tools::auto_approve_expired_intercepts(&st)
+            })
+            .await;
+        }
+    });
+}
+
 /// 执行一次调度 tick（供后台循环与测试直接调用）。
 /// 队列 drain / 租约续期 / 日志落库在每个实例执行（均为幂等）；周期任务仅由调度主节点执行。
 pub async fn tick(state: &AppState) {
     drain_queue(state.clone()).await;
     lease_renew_once(state);
     flush_logs(state);
+    crate::routes::tools::auto_approve_expired_intercepts(state);
     if !try_acquire_leader(state) {
         return;
     }

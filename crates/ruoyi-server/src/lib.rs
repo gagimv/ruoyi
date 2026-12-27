@@ -2205,6 +2205,7 @@ pub fn build_router(state: AppState) -> Router {
     );
     routes::ops::spawn_mcp_health_loop(health_state.clone());
     scheduler::spawn_log_flusher(health_state.clone());
+    scheduler::spawn_intercept_auto_approve(health_state.clone());
     engine::spawn_recovery(health_state.clone());
     datakey::spawn_startup_migration(health_state.clone());
     scheduler::spawn_scheduler(health_state);
