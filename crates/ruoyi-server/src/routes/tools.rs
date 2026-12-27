@@ -2874,7 +2874,7 @@ pub fn apply_intercept_decision(
     let Some(row) = state
         .db
         .query_one(
-            "SELECT state, task_id AS tid, kind, payload, payload_hash AS phash, intent_id AS iid FROM biz_intercept_pending WHERE pending_id = ?",
+            "SELECT state, task_id AS tid, kind, payload, payload_hash AS phash, intent_id AS iid, create_time AS ctime FROM biz_intercept_pending WHERE pending_id = ?",
             &[json!(pending_id)],
         )
         .map_err(db_err)?
@@ -2915,11 +2915,34 @@ pub fn apply_intercept_decision(
     }
     let tid = row["tid"].as_i64().unwrap_or(0);
 
+    // 跨任务隔离门控（参照 Pojun HandleAsk 绑定调用 worker 的 taskID 语义）：
+    // 只有任务当前确实存在、状态为 running、且审批单创建时间不早于该任务的创建时间（排除 task_id 复用遗留的孤儿单据），
+    // 才允许向引擎投递 hint/steer、新建续跑意图或唤醒任务。绝不向已停止/已删除/无关任务注入新工作。
+    let can_resume = if approve && tid > 0 {
+        state
+            .db
+            .query_one(
+                "SELECT status, create_time AS createTime FROM biz_task WHERE task_id = ?",
+                &[json!(tid)],
+            )
+            .ok()
+            .flatten()
+            .map(|t| {
+                let st = t["status"].as_str().unwrap_or("");
+                let t_ct = t["createTime"].as_str().unwrap_or("");
+                let p_ct = row["ctime"].as_str().unwrap_or("");
+                st == "running" && (p_ct.is_empty() || t_ct.is_empty() || p_ct >= t_ct)
+            })
+            .unwrap_or(false)
+    } else {
+        false
+    };
+
     // 审批通过自动续跑：票据消费仍走原子 CAS + payload_hash 完全一致校验。
     // 原意图活跃 → 定向 steer + 全局 hint + 唤醒引擎；原意图终态/未知 → 新建 frontier open 意图自动执行。
     let mut resumed_intent_id: Option<i64> = None;
     let mut steered_intent_id: Option<i64> = None;
-    if approve && tid > 0 {
+    if can_resume {
         let kind = row["kind"].as_str().unwrap_or("command");
         let payload = row["payload"].as_str().unwrap_or("");
         let phash = row["phash"].as_str().unwrap_or("");
@@ -3025,7 +3048,7 @@ pub fn apply_intercept_decision(
             }),
         );
     }
-    if tid > 0 {
+    if can_resume {
         state.wake_task(tid);
     }
 
@@ -3052,9 +3075,29 @@ pub fn apply_intercept_decision(
     })
 }
 
+/// 任务停止/取消/完成时，将其名下仍待审批的单据原子收口为 rejected（对齐 Pojun HandleAsk `<-ctx.Done()` 分支）。
+/// 防止旧运行遗留的 pending 在超时自动批准或后续重跑中被错误执行。
+pub fn cancel_pending_intercepts_for_task(state: &AppState, task_id: i64, reason: &str) -> u64 {
+    if task_id <= 0 {
+        return 0;
+    }
+    state
+        .db
+        .execute(
+            "UPDATE biz_intercept_pending SET state = 'rejected', decided_by = 'system-cancel', decide_remark = ?, decided_at = ? WHERE task_id = ? AND state = 'pending'",
+            &[json!(reason), json!(now_string()), json!(task_id)],
+        )
+        .unwrap_or(0)
+}
+
 /// 将超过自动批准时限（默认 30 秒）仍处于 `pending` 的拦截审批单自动置为批准并触发续跑。
-/// 通过 `apply_intercept_decision` 的原子 CAS 保证多实例/并发下同一单据只生效一次。
+/// 通过 `apply_intercept_decision` 的原子 CAS 保证多实例/并发下同一单据只生效一次；
+/// 孤儿单据（所属 task_id 不存在或早于当前任务创建时间）直接清理，绝不批准或续跑进新任务。
 pub fn auto_approve_expired_intercepts(state: &AppState) -> usize {
+    let _ = state.db.execute(
+        "DELETE FROM biz_intercept_pending p WHERE p.task_id > 0 AND NOT EXISTS (SELECT 1 FROM biz_task t WHERE t.task_id = p.task_id AND t.create_time <= p.create_time)",
+        &[],
+    );
     let secs = intercept_auto_approve_secs(state);
     if secs <= 0 {
         return 0;

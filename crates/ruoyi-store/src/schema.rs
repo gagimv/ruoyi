@@ -1540,4 +1540,22 @@ CREATE INDEX IF NOT EXISTS idx_biz_intercept_pending_intent ON biz_intercept_pen
 ALTER TABLE biz_llm_call ADD COLUMN IF NOT EXISTS lane VARCHAR(32) NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_biz_llm_call_lane ON biz_llm_call(lane, create_time);
 
+-- 跨任务隔离自愈：清理历史遗留的无主孤儿记录（父任务不存在，或早于当前 task_id 对应任务的创建时间）。
+-- 幂等：每次 init_schema/migrate 执行，保证 ID 复用场景下旧任务残留不串入新任务。
+DELETE FROM biz_intercept_pending p WHERE NOT EXISTS (
+  SELECT 1 FROM biz_task t WHERE t.task_id = p.task_id AND t.create_time <= p.create_time
+);
+DELETE FROM biz_task_hint h WHERE NOT EXISTS (
+  SELECT 1 FROM biz_task t WHERE t.task_id = h.task_id AND t.create_time <= h.create_time
+);
+DELETE FROM biz_intercept_rule r WHERE r.task_id IS NOT NULL AND NOT EXISTS (
+  SELECT 1 FROM biz_task t WHERE t.task_id = r.task_id
+);
+DELETE FROM biz_intent_checkpoint ic WHERE NOT EXISTS (
+  SELECT 1 FROM biz_task t WHERE t.task_id = ic.task_id
+);
+DELETE FROM biz_transcript_blob tb WHERE NOT EXISTS (
+  SELECT 1 FROM biz_task t WHERE t.task_id = tb.task_id
+);
+
 "#;

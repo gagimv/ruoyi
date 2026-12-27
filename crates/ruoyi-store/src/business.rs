@@ -225,37 +225,83 @@ impl Db {
     }
 
     pub fn delete_tasks(&self, ids: &[i64]) -> Result<(), StoreError> {
-        for id in ids {
-            for table in [
-                "biz_goal",
-                "biz_intent",
-                "biz_asset",
-                "biz_finding",
-                "biz_finding_traffic",
-                "biz_finding_retest",
-                "biz_traffic",
-                "biz_evidence",
-                "biz_scope",
-                "biz_scope_violation",
-                "biz_harness_run",
-                "biz_report",
-                "biz_babel_message",
-                "biz_token_usage",
-                "biz_activity",
-                "biz_graph_edge",
-                "biz_graph_node",
-            ] {
-                self.delete_where(table, "task_id = ?", &[json!(id)])?;
-            }
-            // 清理任务关联关系（作为任务自身或作为其他任务的来源任务）
-            self.delete_where(
-                "biz_task_relation",
-                "task_id = ? OR related_task_id = ?",
-                &[json!(id), json!(id)],
-            )?;
+        if ids.is_empty() {
+            return Ok(());
         }
-        self.delete_ids("biz_task", "task_id", ids)?;
-        Ok(())
+        // 对齐 Pojun DeleteTaskCascade：在单事务内删除任务及其全部从属子表数据。
+        // 旧实现漏删 biz_intercept_pending / biz_task_hint / biz_program_profile 等子表，
+        // 一旦旧任务删除后 task_id 被新任务复用，旧审批单/提示 steer/约束/凭据会串入新任务。
+        // 注：biz_knowledge 可跨任务共享，不随单个任务删除。
+        const TASK_CHILD_TABLES: &[&str] = &[
+            "biz_goal",
+            "biz_intent",
+            "biz_asset",
+            "biz_finding",
+            "biz_finding_traffic",
+            "biz_finding_retest",
+            "biz_traffic",
+            "biz_evidence",
+            "biz_scope",
+            "biz_scope_violation",
+            "biz_harness_run",
+            "biz_report",
+            "biz_babel_message",
+            "biz_token_usage",
+            "biz_activity",
+            "biz_graph_edge",
+            "biz_graph_node",
+            "biz_intercept_pending",
+            "biz_intercept_rule",
+            "biz_task_hint",
+            "biz_http_session",
+            "biz_credential",
+            "biz_constraint",
+            "biz_program_profile",
+            "biz_artifact",
+            "biz_conversation",
+            "biz_llm_call",
+            "biz_notify_delivery",
+            "biz_task_egress",
+            "biz_c2_task",
+            "biz_oast_token",
+            "biz_tool_audit",
+            "biz_lateral_event",
+            "biz_task_job",
+            "biz_asset_quarantine",
+            "biz_report_version",
+            "biz_webshell",
+            "biz_side_question",
+            "biz_skill_usage",
+            "biz_intent_checkpoint",
+            "biz_transcript_blob",
+        ];
+        let owned_ids = ids.to_vec();
+        self.run_in_tx(move |c| {
+            use postgres::types::ToSql;
+            for id in &owned_ids {
+                let id_v: i64 = *id;
+                for table in TASK_CHILD_TABLES {
+                    let sql = crate::db::pg_sql(&format!("DELETE FROM {table} WHERE task_id = ?"));
+                    let params: [&(dyn ToSql + Sync); 1] = [&id_v];
+                    c.execute(sql.as_str(), &params)?;
+                }
+                let rel_sql = crate::db::pg_sql(
+                    "DELETE FROM biz_task_relation WHERE task_id = ? OR related_task_id = ?",
+                );
+                let rel_params: [&(dyn ToSql + Sync); 2] = [&id_v, &id_v];
+                c.execute(rel_sql.as_str(), &rel_params)?;
+            }
+            let placeholders: Vec<String> =
+                (1..=owned_ids.len()).map(|i| format!("${i}")).collect();
+            let main_sql = format!(
+                "DELETE FROM biz_task WHERE task_id IN ({})",
+                placeholders.join(", ")
+            );
+            let main_params: Vec<&(dyn ToSql + Sync)> =
+                owned_ids.iter().map(|x| x as &(dyn ToSql + Sync)).collect();
+            c.execute(main_sql.as_str(), &main_params)?;
+            Ok(())
+        })
     }
 
     pub fn set_task_status(

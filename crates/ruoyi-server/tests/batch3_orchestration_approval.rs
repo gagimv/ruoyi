@@ -816,6 +816,14 @@ async fn b3_approval_auto_approve_after_30s_default_timeout() {
     let _g = lock_tests();
     let (state, _dir) = test_state("autoapprove30");
     let tid = make_task(&state, "http://127.0.0.1:8080", "30秒默认批准测试");
+    // 将任务创建时间提前 5 分钟，使后续回填到 30~120 秒前的审批单仍满足“晚于任务创建时间”的真实不变量
+    state
+        .db
+        .execute(
+            "UPDATE biz_task SET create_time = ? WHERE task_id = ?",
+            &[json!(format_ts(now_millis() - 300_000)), json!(tid)],
+        )
+        .unwrap();
     assert_eq!(
         tools::intercept_auto_approve_secs(&state),
         30,
@@ -1075,6 +1083,281 @@ async fn b3_approval_auto_approve_after_30s_default_timeout() {
         .unwrap()
         .into();
     assert_eq!(st_fresh_end, "pending");
+}
+
+// ============================================================================
+// 5c. 多任务隔离：任务删除事务级联清理 / ID 复用孤儿不串入新任务 / 停止自动收口 / 停止任务不注入续跑
+// ============================================================================
+#[tokio::test]
+async fn b3_cross_task_isolation_cascade_orphan_and_stop_cancel() {
+    use ruoyi_core::time::{format_ts, now_millis};
+
+    let _g = lock_tests();
+    let (state, _dir) = test_state("crossisolation");
+
+    // 1) 旧任务 A 有审批单、steer hint、任务级规则、意图
+    let tid_a = make_task(&state, "http://old-target-1.example:8080", "旧任务A");
+    let one_h_ago = format_ts(now_millis() - 3_600_000);
+    let two_h_ago = format_ts(now_millis() - 7_200_000);
+    state
+        .db
+        .execute(
+            "UPDATE biz_task SET create_time = ? WHERE task_id = ?",
+            &[json!(two_h_ago), json!(tid_a)],
+        )
+        .unwrap();
+    state
+        .db
+        .insert(
+            "biz_intercept_pending",
+            &[
+                ("task_id", json!(tid_a)),
+                ("kind", json!("command")),
+                ("payload", json!("old-a-cmd")),
+                ("payload_hash", json!("oldhasha1234567")),
+                ("state", json!("pending")),
+                ("create_time", json!(one_h_ago)),
+            ],
+        )
+        .unwrap();
+    state
+        .db
+        .insert(
+            "biz_task_hint",
+            &[
+                ("task_id", json!(tid_a)),
+                ("kind", json!("steer")),
+                ("content", json!("[intent #1] 旧任务指令")),
+                ("actor", json!("old-a")),
+                ("target_intent_id", json!(1)),
+                ("consumed", json!(0)),
+                ("create_time", json!(one_h_ago)),
+            ],
+        )
+        .unwrap();
+    state
+        .db
+        .insert(
+            "biz_intercept_rule",
+            &[
+                ("task_id", json!(tid_a)),
+                ("rule_name", json!("旧A专属规则")),
+                ("rule_kind", json!("command")),
+                ("pattern", json!("*old-a*")),
+                ("action", json!("ask")),
+                ("enabled", json!(1)),
+                ("match_type", json!("glob")),
+                ("priority", json!(99)),
+                ("create_time", json!(one_h_ago)),
+                ("update_time", json!(one_h_ago)),
+            ],
+        )
+        .unwrap();
+    state
+        .db
+        .create_intent(&Intent {
+            task_id: tid_a,
+            summary: "旧A的意图".into(),
+            state: "done".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // 删除旧任务 A：审批单 / hint / 任务级规则 / 意图必须全部级联清除（旧实现只删意图漏删前四者之外的审批与 hint）
+    state.db.delete_tasks(&[tid_a]).unwrap();
+    for (tbl, extra) in [
+        ("biz_intercept_pending", ""),
+        ("biz_task_hint", ""),
+        ("biz_intent", ""),
+        ("biz_intercept_rule", ""),
+    ] {
+        let sql = format!("SELECT COUNT(*) FROM {tbl} WHERE task_id = ? {extra}");
+        assert_eq!(
+            state.db.query_i64(&sql, &[json!(tid_a)]).unwrap_or(-1),
+            0,
+            "删除任务后 {tbl} 不应残留 task_id={tid_a} 的行"
+        );
+    }
+
+    // 2) 模拟 task_id 被新任务复用（新任务名为目标不同的另一任务，状态 stopped，刚创建）
+    let tid_b_other = make_task(
+        &state,
+        "https://new-target-48.example",
+        "新任务（复用旧ID）",
+    );
+    state
+        .db
+        .execute(
+            "UPDATE biz_task SET task_id = ?, status = 'stopped', create_time = ? WHERE task_id = ?",
+            &[json!(tid_a), json!(now_string()), json!(tid_b_other)],
+        )
+        .unwrap();
+    let orphan_pid = state
+        .db
+        .insert(
+            "biz_intercept_pending",
+            &[
+                ("task_id", json!(tid_a)),
+                ("kind", json!("command")),
+                (
+                    "payload",
+                    json!("PUT http://139.9.227.212:8080/actuator/env {}"),
+                ),
+                ("payload_hash", json!("orphanhash000001")),
+                ("state", json!("pending")),
+                ("create_time", json!(one_h_ago)),
+            ],
+        )
+        .unwrap();
+    state
+        .db
+        .insert(
+            "biz_task_hint",
+            &[
+                ("task_id", json!(tid_a)),
+                ("kind", json!("hint")),
+                ("content", json!("旧任务的全局提示不应注入新任务")),
+                ("actor", json!("auto-approve-30s")),
+                ("consumed", json!(0)),
+                ("create_time", json!(one_h_ago)),
+            ],
+        )
+        .unwrap();
+
+    tools::auto_approve_expired_intercepts(&state);
+    // 孤儿审批单被清理而不是被批准续跑；新任务下没有凭空生成的意图
+    assert!(
+        state
+            .db
+            .query_one(
+                "SELECT pending_id FROM biz_intercept_pending WHERE pending_id = ?",
+                &[json!(orphan_pid)]
+            )
+            .unwrap()
+            .is_none(),
+        "早于新任务创建时间的孤儿审批单必须被清理"
+    );
+    assert_eq!(
+        state
+            .db
+            .query_i64(
+                "SELECT COUNT(*) FROM biz_intent WHERE task_id = ?",
+                &[json!(tid_a)]
+            )
+            .unwrap_or(-1),
+        0,
+        "孤儿单据不得向复用 ID 的新任务注入续跑意图"
+    );
+    // 孤儿 hint 也不会被 planner consume_hints 消费注入
+    let consumed_hints = engine::consume_hints(&state, tid_a);
+    assert!(
+        consumed_hints.is_empty(),
+        "早于当前任务创建时间的孤儿 hint 不得注入 planner: {consumed_hints:?}"
+    );
+
+    // 3) 已停止任务上的有效 pending 即使被批准也不向引擎塞新意图/hint/唤醒（Pojun 不向非活跃 worker 投递）
+    let valid_pid = state
+        .db
+        .insert(
+            "biz_intercept_pending",
+            &[
+                ("task_id", json!(tid_a)),
+                ("kind", json!("command")),
+                ("payload", json!("echo valid-new-task-cmd")),
+                ("payload_hash", json!("validhash0000001")),
+                ("state", json!("pending")),
+                ("create_time", json!(now_string())),
+            ],
+        )
+        .unwrap();
+    let r = tools::apply_intercept_decision(
+        &state,
+        valid_pid,
+        true,
+        "admin",
+        "人工批准停止任务的旧申请",
+    )
+    .unwrap();
+    match r {
+        tools::InterceptDecideResult::Applied {
+            resumed_intent_id,
+            steered_intent_id,
+            new_state,
+        } => {
+            assert_eq!(new_state, "approved");
+            assert!(resumed_intent_id.is_none() && steered_intent_id.is_none());
+        }
+        _ => panic!("预期 CAS 批准成功"),
+    }
+    assert_eq!(
+        state
+            .db
+            .query_i64(
+                "SELECT COUNT(*) FROM biz_intent WHERE task_id = ?",
+                &[json!(tid_a)]
+            )
+            .unwrap_or(-1),
+        0
+    );
+    assert_eq!(state.db.query_i64("SELECT COUNT(*) FROM biz_task_hint WHERE task_id = ? AND content LIKE '审批已通过%'", &[json!(tid_a)]).unwrap_or(-1), 0, "停止任务不得收到续跑 hint");
+
+    // 4) 运行中任务停止/取消时 pending 审批自动收口为 rejected（Pojun ctx.Done），不再被 30s 自动批准翻转
+    let tid_c = make_task(&state, "http://running-c.example", "运行中任务C");
+    state
+        .db
+        .insert(
+            "biz_intercept_rule",
+            &[
+                ("task_id", json!(tid_c)),
+                ("rule_name", json!("B3 任务C专属ask规则")),
+                ("rule_kind", json!("command")),
+                ("pattern", json!("*btaskc-unqiue-ask*")),
+                ("action", json!("ask")),
+                ("enabled", json!(1)),
+                ("builtin", json!(0)),
+                ("match_type", json!("glob")),
+                ("priority", json!(999)),
+                ("create_time", json!(now_string())),
+                ("update_time", json!(now_string())),
+            ],
+        )
+        .unwrap();
+    let ev = evaluate_action(
+        &state,
+        tid_c,
+        "command",
+        "exec btaskc-unqiue-ask --do",
+        "worker-c",
+        false,
+        None,
+    )
+    .unwrap();
+    assert_eq!(ev.action, "ask");
+    let pid_c = ev.pending_id.unwrap();
+    engine::cancel_task_running_intents(&state, tid_c);
+    let row_c = state
+        .db
+        .query_one(
+            "SELECT state, decided_by AS db FROM biz_intercept_pending WHERE pending_id = ?",
+            &[json!(pid_c)],
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(row_c["state"].as_str(), Some("rejected"));
+    assert_eq!(row_c["db"].as_str(), Some("system-cancel"));
+    tools::auto_approve_expired_intercepts(&state);
+    let st_c: String = state
+        .db
+        .query_one(
+            "SELECT state FROM biz_intercept_pending WHERE pending_id = ?",
+            &[json!(pid_c)],
+        )
+        .unwrap()
+        .unwrap()["state"]
+        .as_str()
+        .unwrap()
+        .into();
+    assert_eq!(st_c, "rejected");
 }
 
 // ============================================================================

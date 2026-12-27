@@ -463,7 +463,7 @@ pub fn consume_hints(state: &AppState, task_id: i64) -> Vec<Value> {
     // planner 只消费人工全局提示/广播等，绝不吞掉 steer。
     let rows = state
         .db
-        .query_json("SELECT hint_id AS hintId, kind, content, actor FROM biz_task_hint WHERE task_id = ? AND consumed = 0 AND kind <> 'steer' ORDER BY hint_id", &[json!(task_id)])
+        .query_json("SELECT hint_id AS hintId, kind, content, actor FROM biz_task_hint WHERE task_id = ? AND consumed = 0 AND kind <> 'steer' AND create_time >= COALESCE((SELECT create_time FROM biz_task WHERE task_id = ?), '') ORDER BY hint_id", &[json!(task_id), json!(task_id)])
         .unwrap_or_default();
     for r in &rows {
         if let Some(hid) = r["hintId"].as_i64() {
@@ -1811,6 +1811,13 @@ pub fn intent_stopped_in_db(state: &AppState, intent_id: i64) -> bool {
 
 /// 取消任务下所有正在执行（claimed/running）的子意图（任务停止 / 引擎停止时调用）。
 pub fn cancel_task_running_intents(state: &AppState, task_id: i64) -> usize {
+    // 对齐 Pojun HandleAsk 取消语义：任务停止/暂停/完成时同步把未处理的审批请求收口为拒绝，
+    // 避免停止后残留 pending 被超时自动批准或后续重跑消费。
+    crate::routes::tools::cancel_pending_intercepts_for_task(
+        state,
+        task_id,
+        "任务已停止/取消，待审批自动收口",
+    );
     let ids: Vec<i64> = state
         .db
         .query_json(
