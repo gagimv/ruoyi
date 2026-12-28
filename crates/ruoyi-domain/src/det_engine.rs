@@ -3,7 +3,7 @@
 //! 上游来源：ThreatDefence/agentic-attack-detections（MIT License, Copyright (c) 2026 ThreatDefence Pty Ltd and contributors）。
 
 use crate::{det_nuclei_fp, det_sigma, det_suricata, det_yara};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 pub const UPSTREAM_LICENSE_TEXT: &str = include_str!("../assets/aad_upstream_license.txt");

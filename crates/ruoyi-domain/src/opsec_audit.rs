@@ -5,7 +5,7 @@
 //! Python/OpenSSL、Go crypto/tls、Node/OpenSSL 或 curl/OpenSSL 时，会被判为“脚本冒充浏览器”。
 //! 因此伪造 UA 必须与底层传输栈一致；需要真浏览器身份时优先走平台沙箱 Chromium `browser_render`。
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::sync::OnceLock;
 
 const STACKS_JSON: &str = include_str!("../assets/tls_client_stacks.json");
@@ -452,15 +452,19 @@ mod tests {
             None,
         );
         assert_eq!(r["consistent"], json!(false));
-        assert!(r["issues"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|i| i["code"] == "ua_browser_but_script_tls_stack"));
-        assert!(r["transportTypicalJa4"]
-            .as_array()
-            .map(|a| !a.is_empty())
-            .unwrap_or(false));
+        assert!(
+            r["issues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["code"] == "ua_browser_but_script_tls_stack")
+        );
+        assert!(
+            r["transportTypicalJa4"]
+                .as_array()
+                .map(|a| !a.is_empty())
+                .unwrap_or(false)
+        );
     }
 
     #[test]
@@ -473,10 +477,12 @@ mod tests {
         assert_eq!(r["consistent"], json!(true));
 
         let r2 = opsec_consistency_report("Mozilla/5.0 (Windows NT 10.0;", "curl", None);
-        assert!(r2["issues"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|i| i["code"] == "ua_truncated_before_khtml"));
+        assert!(
+            r2["issues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["code"] == "ua_truncated_before_khtml")
+        );
     }
 }

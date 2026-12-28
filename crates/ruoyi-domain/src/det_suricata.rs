@@ -12,7 +12,7 @@
 //! `noalert` 置位辅助规则标为 `metadata_only`。
 
 use regex::{Regex, RegexBuilder};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TargetBuf {
@@ -442,20 +442,12 @@ impl CompiledSuricata {
                     neg,
                 } => {
                     let hit = match_buf_bytes(&buf, pat, *nocase, *pos);
-                    if *neg {
-                        !hit
-                    } else {
-                        hit
-                    }
+                    if *neg { !hit } else { hit }
                 }
                 Check::Re { re, neg } => {
                     let s = String::from_utf8_lossy(&buf);
                     let hit = re.is_match(&s);
-                    if *neg {
-                        !hit
-                    } else {
-                        hit
-                    }
+                    if *neg { !hit } else { hit }
                 }
             }
         })
@@ -1196,6 +1188,8 @@ mod tests {
         });
         let dns_ev = json!({"proto":"dns","dnsQuery":"evil.com","direction":"to_server"});
         assert!(CompiledSuricata::compile(&dns_rule).matches(&dns_ev));
-        assert!(!CompiledSuricata::compile(&dns_rule).matches(&mk("http://target.example:53/evil")));
+        assert!(
+            !CompiledSuricata::compile(&dns_rule).matches(&mk("http://target.example:53/evil"))
+        );
     }
 }
