@@ -13,7 +13,7 @@ pub(super) fn det_tool_specs() -> Vec<Value> {
     vec![
         tool(
             "opsec_consistency_check",
-            "Offline audit of User-Agent vs underlying HTTP/TLS stack (JA4/JA3/ALPN family reference) and header coherence. Flags script stacks pretending to be browsers; recognizes curl_cffi safari270_ios as native iOS Safari 27 TLS/HTTP2 transport.",
+            "Offline audit of User-Agent vs underlying HTTP/TLS stack (JA4/JA3/ALPN family reference) and header coherence. Flags script stacks pretending to be Chrome and recommends sandbox browser_render when real browser fingerprint is required.",
             json!({
                 "user_agent": {"type": "string", "description": "User-Agent 字符串（留空表示未发送 UA）"},
                 "transport": {"type": "string", "description": "底层客户端/传输栈：curl_cffi:safari270_ios / reqwest/rustls / curl / python / httpx / go / node / chromium / browser_render"},

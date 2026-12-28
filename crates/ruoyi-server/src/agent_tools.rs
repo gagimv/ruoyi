@@ -117,7 +117,7 @@ pub fn domain_tool_specs() -> Vec<Value> {
     let mut specs = vec![
         tool(
             "http_request",
-            "Send a native HTTP request (scope/intercept/approval enforced, traffic recorded). In default iphone_safari profile, ALL User-Agent values are forced to iPhone Safari 27 and traffic goes over curl_cffi safari270_ios (Safari 27 TLS/JA4 + HTTP/2 fingerprint); transport field in receipt shows actual stack. Supports cookie session reuse and evidence_role.",
+            "Send a native HTTP request (scope/intercept/approval enforced, traffic recorded). Supports cookie session reuse and evidence_role (baseline/proof/verification/supporting).",
             json!({
                 "method": {"type": "string", "description": "HTTP method, default GET"},
                 "url": {"type": "string"},
@@ -221,7 +221,7 @@ pub fn domain_tool_specs() -> Vec<Value> {
         ),
         tool(
             "http_probe",
-            "Batch HTTP probe (status/length/title) with scope guard; shares native send_http UA profile and iPhone Safari curl_cffi TLS/HTTP2 bridge.",
+            "Batch HTTP probe (status/length/title) with scope guard.",
             json!({"urls": {"type": "array", "items": {"type": "string"}}, "timeout_s": {"type": "integer"}}),
             &["urls"],
         ),
@@ -445,7 +445,7 @@ pub fn domain_tool_specs() -> Vec<Value> {
         ),
         tool(
             "browser_render",
-            "Render an in-scope URL with headless Chromium (JS-rendered DOM, optional screenshot) for SPA/API analysis. Under iphone_safari profile applies iPhone Safari UA, 390x844 mobile viewport, 3x DPR and touch events (TLS stack remains Chromium).",
+            "Render an in-scope URL with headless Chromium (JS-rendered DOM, optional screenshot) for SPA/API analysis.",
             json!({"url": {"type": "string"}, "wait_ms": {"type": "integer"}, "screenshot": {"type": "boolean"}}),
             &["url"],
         ),
