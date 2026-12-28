@@ -22,6 +22,27 @@ static JITTER_COUNTER: AtomicU64 = AtomicU64::new(0);
 static HOST_RATE_INIT: OnceLock<()> = OnceLock::new();
 static HOST_RATE_LAST: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
 
+/// 统一 HTTP 身份钩子：由上层（ruoyi-server）注入，在 send_http 构造请求头前统一应用档位策略，
+/// 确保 session_login / 流量重放 / 手工发包等所有原生 HTTP 出口不会绕过 UA/身份档位。
+type HttpIdentityHook = fn(&mut Vec<(String, String)>);
+static HTTP_IDENTITY_HOOK: OnceLock<std::sync::RwLock<Option<HttpIdentityHook>>> = OnceLock::new();
+
+pub fn set_http_identity_hook(hook: Option<HttpIdentityHook>) {
+    let lock = HTTP_IDENTITY_HOOK.get_or_init(|| std::sync::RwLock::new(None));
+    if let Ok(mut g) = lock.write() {
+        *g = hook;
+    }
+}
+
+pub fn apply_http_identity_hook(headers: &mut Vec<(String, String)>) {
+    let f = HTTP_IDENTITY_HOOK
+        .get()
+        .and_then(|l| l.read().ok().and_then(|g| *g));
+    if let Some(hook) = f {
+        hook(headers);
+    }
+}
+
 fn host_rate_map() -> &'static Mutex<HashMap<String, Instant>> {
     HOST_RATE_LAST.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -211,8 +232,10 @@ pub async fn send_http(
     let client = builder
         .build()
         .map_err(|e| format!("构造 HTTP 客户端失败: {e}"))?;
+    let mut identity_headers = spec.headers.clone();
+    apply_http_identity_hook(&mut identity_headers);
     let mut headers = HeaderMap::new();
-    for (k, v) in &spec.headers {
+    for (k, v) in &identity_headers {
         if let (Ok(name), Ok(val)) = (
             HeaderName::from_bytes(k.as_bytes()),
             HeaderValue::from_str(v),

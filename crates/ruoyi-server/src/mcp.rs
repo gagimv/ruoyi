@@ -235,7 +235,7 @@ impl McpStdioSession {
                 json!({
                     "protocolVersion": "2024-11-05",
                     "capabilities": {},
-                    "clientInfo": {"name": "ruoyi", "version": "1.0"}
+                    "clientInfo": {"name": "mcp-client", "version": "1.0"}
                 }),
                 mcp_timeout(),
             )

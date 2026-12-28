@@ -3,7 +3,7 @@
 //! 上游来源：ThreatDefence/agentic-attack-detections（MIT License, Copyright (c) 2026 ThreatDefence Pty Ltd and contributors）。
 
 use crate::{det_nuclei_fp, det_sigma, det_suricata, det_yara};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 pub const UPSTREAM_LICENSE_TEXT: &str = include_str!("../assets/aad_upstream_license.txt");
@@ -115,7 +115,7 @@ pub fn http_request_to_sigma_event(method: &str, url: &str, headers: &Value, bod
     };
     let cookie = header_lookup(headers, "Cookie");
     let referer = header_lookup(headers, "Referer");
-    json!({
+    let mut ev = json!({
         "cs-uri": path_q,
         "c-uri": path_q,
         "RequestUri": path_q,
@@ -154,7 +154,20 @@ pub fn http_request_to_sigma_event(method: &str, url: &str, headers: &Value, bod
         "cs(Cookie)": cookie,
         "Referer": referer,
         "cs(Referer)": referer,
-    })
+    });
+    if let Some(obj) = ev.as_object_mut() {
+        let query = path_q.split_once('?').map(|x| x.1).unwrap_or("");
+        for (k, v) in [
+            ("c-useragent", json!(ua)),
+            ("http_user_agent", json!(ua)),
+            ("cs-uri-query", json!(query)),
+            ("cs-host", json!(host)),
+            ("cs-referer", json!(referer)),
+        ] {
+            obj.insert(k.to_string(), v);
+        }
+    }
+    ev
 }
 
 fn today_date_str() -> String {
@@ -681,6 +694,53 @@ mod tests {
             false,
         );
         assert_eq!(out2["ruleHitsCount"], json!(1));
+    }
+
+    #[test]
+    fn preview_maps_proxy_aliases_and_evaluates_suricata_user_agent() {
+        let ev = http_request_to_sigma_event(
+            "GET",
+            "https://deutz-diagnose.de/zz9911b/c.php?h=abc&t=v1",
+            &json!({"User-Agent": "ARTEX-worker/0.9"}),
+            "",
+        );
+        assert_eq!(ev["c-useragent"], json!("ARTEX-worker/0.9"));
+        assert_eq!(ev["cs-host"], json!("deutz-diagnose.de"));
+        assert_eq!(ev["cs-uri-query"], json!("h=abc&t=v1"));
+
+        // 使用 cs-host / c-useragent 的 Sigma 代理规则可通过预览命中
+        let rules = vec![
+            json!({
+                "ruleUid": "sigma:host", "format": "sigma", "title": "Host match", "level": "high", "enabled": 1, "executionSupport": "full",
+                "definition": {"detection": {"selection": {"cs-host": "deutz-diagnose.de"}, "condition": "selection"}}
+            }),
+            json!({
+                "ruleUid": "suricata:ua", "format": "suricata", "title": "UA suricata", "level": "high", "enabled": 1, "executionSupport": "full",
+                "definition": {
+                    "header": ["alert", "http", "any", "any", "->", "any", "any"],
+                    "options": [["msg", "UA suricata"], ["http.user_agent", null], ["content", "ARTEX-worker/"], ["sid", "999001"]]
+                }
+            }),
+            json!({
+                "ruleUid": "suricata:ip", "format": "suricata", "title": "IP intel", "level": "medium", "enabled": 1, "executionSupport": "full",
+                "definition": {
+                    "header": ["alert", "ip", "$HOME_NET", "any", "->", "[149.102.251.167]", "any"],
+                    "options": [["msg", "IP intel"], ["sid", "999002"]]
+                }
+            }),
+        ];
+        let out = preview_http_request(
+            "GET",
+            "https://deutz-diagnose.de/zz9911b/c.php?h=abc&t=v1",
+            &json!({"User-Agent": "ARTEX-worker/0.9"}),
+            "",
+            &rules,
+            &[],
+            false,
+        );
+        // Sigma host + Suricata UA 命中，纯 IP 情报规则不因空 IP 误命中
+        assert_eq!(out["ruleHitsCount"], json!(2));
+        assert_eq!(out["highLevelRuleHitsCount"], json!(2));
     }
 
     #[test]

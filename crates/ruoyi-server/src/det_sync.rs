@@ -900,7 +900,7 @@ mod tests {
             h[124..136].copy_from_slice(sz.as_bytes());
             h
         }
-        let body = b"alert http any any -> any any (msg:\"t\"; sid:3800999; rev:1;)\n";
+        let body = b"alert http any any -> any any (msg:\"t\"; content:\"HexStrike\"; sid:3800999; rev:1;)\n";
         let mut raw = Vec::new();
         raw.extend_from_slice(&mk_hdr(
             "pkg-main/frameworks/hexstrike/suricata/t.rules",

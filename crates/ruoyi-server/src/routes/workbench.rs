@@ -68,10 +68,11 @@ pub(crate) fn set_runtime_setting(
             )
             .map_err(db_err)?;
     }
-    state
-        .settings
-        .lock()
-        .insert(key.to_string(), value.to_string());
+    {
+        let mut s = state.settings.lock();
+        s.insert(key.to_string(), value.to_string());
+        crate::opsec::sync_http_identity_from_map(&s);
+    }
     if old_value != value {
         let (ov, nv) = if sensitive {
             (
@@ -2612,7 +2613,7 @@ const EDITABLE_KEYS: &[(&str, &str)] = &[
     ),
     (
         "biz.opsec.http_profile",
-        "原生 http_request 请求头身份档位（inherit/browser_coherent/custom:<UA>，默认 inherit；显式传入的 User-Agent 永不覆盖）",
+        "原生 http_request 请求头身份档位（inherit/browser_coherent/browser_coherent_strict/custom:<UA>，默认 inherit；strict 档位会清洗工具指纹 UA）",
     ),
     (
         "biz.opsec.http_jitter_pct",
@@ -2914,6 +2915,7 @@ pub async fn settings_put(
         if key == "biz.opsec.http_profile" {
             let ok = sval == "inherit"
                 || sval == "browser_coherent"
+                || sval == "browser_coherent_strict"
                 || sval
                     .strip_prefix("custom:")
                     .map(|u| {
@@ -2925,7 +2927,7 @@ pub async fn settings_put(
                     .unwrap_or(false);
             if !ok {
                 return Err(ApiError::bad_request(
-                    "biz.opsec.http_profile 仅支持 inherit / browser_coherent / custom:<UA>",
+                    "biz.opsec.http_profile 仅支持 inherit / browser_coherent / browser_coherent_strict / custom:<UA>",
                 ));
             }
         }

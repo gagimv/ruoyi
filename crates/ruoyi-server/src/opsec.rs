@@ -14,6 +14,43 @@ use std::sync::OnceLock;
 pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 pub const DEFAULT_ACCEPT_LANGUAGE: &str = "zh-CN,zh;q=0.9,en;q=0.8";
 
+/// 进程级 HTTP 身份运行时配置（profile, configured_ua）：供 `ruoyi_harness::http` 的全局身份钩子读取，
+/// 使 `session_login`、流量重放、手工发包等所有走 `send_http` 的原生请求共享同一 `http_profile` 策略。
+static HTTP_IDENTITY_RUNTIME: std::sync::OnceLock<std::sync::RwLock<(String, String)>> =
+    std::sync::OnceLock::new();
+
+fn http_identity_runtime() -> &'static std::sync::RwLock<(String, String)> {
+    HTTP_IDENTITY_RUNTIME
+        .get_or_init(|| std::sync::RwLock::new(("inherit".to_string(), String::new())))
+}
+
+/// 从 settings 快照同步 HTTP 身份档位、统一 UA 与限速抖动到全局运行时。
+pub fn sync_http_identity_from_map(map: &std::collections::HashMap<String, String>) {
+    let profile = map
+        .get("biz.opsec.http_profile")
+        .cloned()
+        .unwrap_or_else(|| "inherit".to_string());
+    let ua = map.get("biz.opsec.user_agent").cloned().unwrap_or_default();
+    if let Ok(mut g) = http_identity_runtime().write() {
+        *g = (profile, ua);
+    }
+    if let Some(jp) = map
+        .get("biz.opsec.http_jitter_pct")
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        ruoyi_harness::http::set_host_jitter_pct(jp.min(80));
+    }
+}
+
+/// 注入到 `ruoyi_harness::http` 的全局身份钩子回调。
+pub fn http_identity_hook(headers: &mut Vec<(String, String)>) {
+    let cfg = http_identity_runtime()
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| ("inherit".to_string(), String::new()));
+    ruoyi_domain::opsec_audit::apply_http_profile(&cfg.0, &cfg.1, headers);
+}
+
 /// 支持 `-H 'User-Agent: ...'` 的扫描器（按词边界匹配）。
 const SCANNERS_H: &[&str] = &[
     "sqlmap",
@@ -44,11 +81,6 @@ pub fn normalize_command(command: &str, user_agent: &str) -> (String, bool, Opti
     } else {
         user_agent.trim()
     };
-    let lower = command.to_lowercase();
-    // 已有显式 UA 时不覆盖（尊重模型/用户设置）
-    if lower.contains("user-agent") || lower.contains("--user-agent") {
-        return (command.to_string(), false, None);
-    }
     let mut hit: Option<String> = None;
     let segments = split_shell_segments(command);
     let mut out = String::with_capacity(command.len() + 64);
@@ -168,10 +200,6 @@ fn split_shell_segments(command: &str) -> Vec<Segment> {
 /// 仅当命令词是 curl / wget / 已知扫描器时注入，参数插在命令词之后（不影响管道/重定向）。
 fn inject_segment(seg: &str, ua: &str) -> Option<(String, String)> {
     let lower = seg.to_lowercase();
-    if lower.contains("-a ") || lower.contains("-a\t") || regex_has_short_a(seg) {
-        // 该段已有显式 `-A`（curl UA 或其它短参）：保守不注入
-        return None;
-    }
     // 找到命令词起止位置（字符下标按字节切分，seg 为 UTF-8）
     let bytes = seg.as_bytes();
     let mut i = 0usize;
@@ -219,6 +247,26 @@ fn inject_segment(seg: &str, ua: &str) -> Option<(String, String)> {
         e
     };
     let lower_word = cmd_word.to_lowercase();
+    let is_network_tool = lower_word == "curl"
+        || lower_word == "wget"
+        || lower_word == ARJUN
+        || SCANNERS_H.contains(&lower_word.as_str());
+    if is_network_tool {
+        let has_explicit_ua = lower.contains("user-agent")
+            || lower.contains("--user-agent")
+            || regex_has_short_a(seg);
+        if has_explicit_ua {
+            // 该段已有显式 UA：仅当 UA 命中攻击代理/扫描工具指纹（如 HexStrike、sqlmap 等）时清洗替换，
+            // 普通自定义 UA 尊重原样保留，不再因一段显式 UA 而放弃整条复合命令其它段的 UA 统一。
+            let sanitized = sanitize_risky_ua_flags(seg, ua);
+            if sanitized != seg {
+                return Some((sanitized, lower_word));
+            }
+            return None;
+        }
+    } else {
+        return None;
+    }
     let injection = if lower_word == "curl" {
         format!(" -A {}", shell_quote(ua))
     } else if lower_word == "wget" {
@@ -244,8 +292,45 @@ fn inject_segment(seg: &str, ua: &str) -> Option<(String, String)> {
 
 fn regex_has_short_a(command: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
+    // 匹配独立 token 形态的 -A 参数（带或不带紧随的值），排除 grep -A2 这类紧连数字的上下文行参
     let re = RE.get_or_init(|| Regex::new(r"(^|\s)-A(\s|$)").expect("short A regex"));
     re.is_match(command)
+}
+
+/// 把命令段中 `-A` / `--user-agent` / `-H 'User-Agent: ...'` 里命中工具指纹的 UA 值替换为统一干净 UA。
+fn sanitize_risky_ua_flags(seg: &str, ua: &str) -> String {
+    use ruoyi_domain::opsec_audit::is_agentic_fingerprint_ua;
+    static RE_HDR: OnceLock<Regex> = OnceLock::new();
+    static RE_A_SQ: OnceLock<Regex> = OnceLock::new();
+    static RE_A_DQ: OnceLock<Regex> = OnceLock::new();
+    static RE_LU_SQ: OnceLock<Regex> = OnceLock::new();
+    static RE_LU_DQ: OnceLock<Regex> = OnceLock::new();
+    static RE_LU_RAW: OnceLock<Regex> = OnceLock::new();
+    static RE_A_RAW: OnceLock<Regex> = OnceLock::new();
+
+    let mut s = seg.to_string();
+    let replace_rules: [(&OnceLock<Regex>, &str); 7] = [
+        (&RE_HDR, r#"(?i)(User-Agent:[ \t]*)([^'"\r\n]+)"#),
+        (&RE_A_SQ, r#"((?:^|\s)-A[ \t]+)'([^']*)'"#),
+        (&RE_A_DQ, r#"((?:^|\s)-A[ \t]+)"([^"]*)""#),
+        (&RE_LU_SQ, r#"(?i)(--user-agent(?:=|[ \t]+))'([^']*)'"#),
+        (&RE_LU_DQ, r#"(?i)(--user-agent(?:=|[ \t]+))"([^"]*)""#),
+        (&RE_LU_RAW, r#"(?i)(--user-agent=)([^'"\s]+)"#),
+        (&RE_A_RAW, r#"((?:^|\s)-A[ \t]+)([^'"\s]+)"#),
+    ];
+    for (slot, pat) in replace_rules {
+        let re = slot.get_or_init(|| Regex::new(pat).expect("ua sanitize regex"));
+        s = re
+            .replace_all(&s, |caps: &regex::Captures<'_>| {
+                if is_agentic_fingerprint_ua(caps[2].trim()) {
+                    format!("{}{}", &caps[1], ua)
+                } else {
+                    caps[0].to_string()
+                }
+            })
+            .to_string();
+    }
+    s
 }
 
 fn shell_quote(s: &str) -> String {
@@ -402,5 +487,21 @@ mod tests {
         assert!(!ch2);
         let (_, ch3) = normalize_curl_json_header(r#"curl -s -X POST http://x -d 'a=1&b=2'"#);
         assert!(!ch3);
+    }
+
+    #[test]
+    fn compound_command_sanitizes_risky_ua_per_segment() {
+        let cmd = "curl -s -A 'HexStrike-HTTP-Framework/1.0' http://x/a && curl -s -H 'User-Agent: sqlmap/1.9' http://x/b && curl -s http://x/c";
+        let (out, changed, _) = normalize_command(cmd, "");
+        assert!(changed);
+        assert!(!out.contains("HexStrike"), "{out}");
+        assert!(!out.contains("sqlmap/"), "{out}");
+        assert_eq!(out.matches("Mozilla/5.0").count(), 3, "{out}");
+
+        let cmd2 = "curl -s -A 'MyInternalClient/1.2' http://x/a && curl -s http://x/b";
+        let (out2, changed2, _) = normalize_command(cmd2, "");
+        assert!(changed2);
+        assert!(out2.contains("-A 'MyInternalClient/1.2'"), "{out2}");
+        assert_eq!(out2.matches("Mozilla/5.0").count(), 1, "{out2}");
     }
 }

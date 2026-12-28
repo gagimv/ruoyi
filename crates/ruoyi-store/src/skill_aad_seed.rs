@@ -185,8 +185,9 @@ fn aad_skill_specs() -> Vec<AadSkillSpec> {
 - **原生 `http_request`**：读取 `biz.opsec.http_profile`：
   - `inherit`（默认）：仅当 `biz.opsec.user_agent` 非空时补 UA；
   - `browser_coherent`：自动补齐 UA + 缺失的 `Accept` / `Accept-Language`（不加 `Sec-Fetch-*` 防身份矛盾）；
+  - `browser_coherent_strict`：在 `browser_coherent` 基础上，若模型显式传入的 UA 命中已知攻击工具/代理框架指纹（HexStrike、sqlmap、python-requests、curl 等），强制替换为干净 UA（作用于全部原生 `send_http` 出口）；
   - `custom:<UA>`：使用指定 UA。
-  - **模型显式传入的 `User-Agent` 任何档位都绝不覆盖**。
+  - **除 `browser_coherent_strict` 清洗工具指纹 UA 外，模型显式传入的 `User-Agent` 均不覆盖**。
 - **原生 HTTP 限速抖动**：`host_wait_url` 在最小间隔之上加正向随机抖动（`biz.opsec.http_jitter_pct`，默认 35%，范围 0–80），保证任意相邻请求间隔 **≥ 最小间隔**（平均速率只慢不快），且间隔序列不恒等。
 - **需要真实浏览器 TLS 指纹（BoringSSL）时**：使用沙箱 `browser_render`（Chromium 真实握手与头序），比在 curl/python 上改 UA 有效得多。
 

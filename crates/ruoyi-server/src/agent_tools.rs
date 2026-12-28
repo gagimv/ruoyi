@@ -3946,7 +3946,13 @@ impl AgentToolExecutor {
                 continue;
             }
             let started = Instant::now();
-            match client.get(&u).send().await {
+            let mut probe_headers = Vec::new();
+            ruoyi_harness::http::apply_http_identity_hook(&mut probe_headers);
+            let mut req_b = client.get(&u);
+            for (hk, hv) in &probe_headers {
+                req_b = req_b.header(hk, hv);
+            }
+            match req_b.send().await {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
                     let len = resp.content_length().unwrap_or(0);

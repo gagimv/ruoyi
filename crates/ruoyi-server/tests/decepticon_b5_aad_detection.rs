@@ -651,6 +651,10 @@ async fn batch_e_and_rest_endpoints_and_opsec_rsi_suite_work() {
         ok_set["code"], 200,
         "valid OPSEC settings must be accepted: {ok_set}"
     );
+    let (_, ok_strict) = http_req(&app, Method::PUT, "/business/settings", Some(&token), Some(json!({"biz.opsec.http_profile": "browser_coherent_strict"}))).await;
+    assert_eq!(ok_strict["code"], 200, "browser_coherent_strict must be accepted: {ok_strict}");
+    let (_, bad_prof) = http_req(&app, Method::PUT, "/business/settings", Some(&token), Some(json!({"biz.opsec.http_profile": "browser_coherent_loose"}))).await;
+    assert!(bad_prof["code"] != 200, "invalid http_profile must be rejected: {bad_prof}");
     let _ = http_req(&app, Method::PUT, "/business/settings", Some(&token), Some(json!({"biz.honeyguard.provenance_mode": "audit", "biz.opsec.http_profile": "inherit", "biz.opsec.http_jitter_pct": "35"}))).await;
 
     // RSI opsec 套件可通过现有 evaluate 接口直接运行

@@ -5,7 +5,7 @@
 //! Python/OpenSSL、Go crypto/tls、Node/OpenSSL 或 curl/OpenSSL 时，会被判为“脚本冒充浏览器”。
 //! 因此伪造 UA 必须与底层传输栈一致；需要真浏览器身份时优先走平台沙箱 Chromium `browser_render`。
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::sync::OnceLock;
 
 const STACKS_JSON: &str = include_str!("../assets/tls_client_stacks.json");
@@ -19,12 +19,76 @@ fn has_header(headers: &[(String, String)], name: &str) -> bool {
     headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
 }
 
+/// AAD 规则库中出现工具指纹命中的攻击代理/扫描器/脚本客户端 UA 标识片段（小写子串匹配）。
+/// 刻意排除普通 Chrome/Firefox/Safari 片段，避免误伤正常浏览器 UA。
+const AGENTIC_UA_MARKERS: &[&str] = &[
+    "hexstrike",
+    "artex",
+    "cybermes",
+    "clearwing",
+    "blitzstrike",
+    "nyxstrike",
+    "neurosploit",
+    "cyberstrikeai",
+    "pentagi",
+    "pensar-apex",
+    "pentest-ai",
+    "pentestai.xyz",
+    "pentesterflow",
+    "pentestcopilot",
+    "pentestswarm",
+    "pentest-harness",
+    "decepticon",
+    "lazyown",
+    "redamon",
+    "agent-zero/",
+    "agentic-bug-hunter",
+    "autopt/",
+    "aria-x/",
+    "luan1aoagent/",
+    "0security",
+    "security-http-framework/",
+    "security-browseragent/",
+    "compatible exploit",
+    "recon-agent",
+    "bug-bounty-research",
+    "numasec",
+    "xalgorix",
+    "scopeweaver",
+    "spa-api-recon",
+    "openhack",
+    "pentestcode",
+    "ruoyi",
+    "sqlmap",
+    "nuclei",
+    "nikto",
+    "gobuster",
+    "feroxbuster",
+    "dirsearch",
+    "wpscan",
+    "ffuf",
+    "curl/",
+    "wget/",
+    "python-requests",
+    "python-urllib",
+    "go-http-client",
+];
+
+/// 判断给定 User-Agent 是否带 AAD 规则库收录的工具/攻击代理/脚本客户端指纹。
+pub fn is_agentic_fingerprint_ua(ua: &str) -> bool {
+    let low = ua.trim().to_ascii_lowercase();
+    !low.is_empty() && AGENTIC_UA_MARKERS.iter().any(|m| low.contains(m))
+}
+
 /// 应用原生 HTTP 身份档位到 headers：
 /// - `inherit`：仅当 `configured_ua`（`biz.opsec.user_agent`）非空时补单一 UA；为空则不改动（兼容默认）；
 /// - `browser_coherent`：补 UA（优先 `configured_ua`，空则用内置 Chrome UA）以及缺失的 `Accept` / `Accept-Language`；
 ///   不补 `Sec-Fetch-*`（非浏览器 TLS 栈带浏览器 Sec-Fetch 反而构成新的身份矛盾）；
+/// - `browser_coherent_strict`：在 `browser_coherent` 基础上，若显式传入的 `User-Agent` 命中已知攻击代理/扫描工具指纹，
+///   强制替换为干净 UA（去重保留单个 UA），避免模型把 HexStrike/sqlmap 等工具 UA 带上网络；
 /// - `custom:<UA>`：补指定自定义 UA。
-///   任何档位下，用户显式传入的 `User-Agent` 都绝不覆盖。返回最终生效的 UA（未设置则 None）。
+///   除 `browser_coherent_strict` 清洗工具指纹 UA 外，显式传入的 `User-Agent` 绝不覆盖。
+///   返回最终生效的 UA（未设置则 None）。
 pub fn apply_http_profile(
     profile: &str,
     configured_ua: &str,
@@ -32,13 +96,26 @@ pub fn apply_http_profile(
 ) -> Option<String> {
     let builtin_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
     let profile = profile.trim();
+    let strict = profile.eq_ignore_ascii_case("browser_coherent_strict");
+    let browser_mode = strict || profile.eq_ignore_ascii_case("browser_coherent");
 
     if has_header(headers, "User-Agent") {
-        return headers
+        let existing = headers
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("User-Agent"))
-            .map(|(_, v)| v.clone());
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        if !(strict && is_agentic_fingerprint_ua(&existing)) {
+            return Some(existing);
+        }
+        headers.retain(|(k, _)| !k.eq_ignore_ascii_case("User-Agent"));
     }
+
+    let clean_cfg_ua = if strict && is_agentic_fingerprint_ua(configured_ua) {
+        ""
+    } else {
+        configured_ua.trim()
+    };
 
     let ua_to_set: Option<String> = if let Some(custom) = profile.strip_prefix("custom:") {
         let c = custom.trim();
@@ -47,25 +124,25 @@ pub fn apply_http_profile(
         } else {
             Some(c.to_string())
         }
-    } else if profile.eq_ignore_ascii_case("browser_coherent") {
-        let u = if configured_ua.trim().is_empty() {
+    } else if browser_mode {
+        let u = if clean_cfg_ua.is_empty() {
             builtin_ua.to_string()
         } else {
-            configured_ua.trim().to_string()
+            clean_cfg_ua.to_string()
         };
         Some(u)
     } else {
         // inherit / 未知值：仅使用显式配置的 UA（空则不注入）
-        if configured_ua.trim().is_empty() {
+        if clean_cfg_ua.is_empty() {
             None
         } else {
-            Some(configured_ua.trim().to_string())
+            Some(clean_cfg_ua.to_string())
         }
     };
 
     if let Some(u) = ua_to_set {
         headers.push(("User-Agent".to_string(), u.clone()));
-        if profile.eq_ignore_ascii_case("browser_coherent") {
+        if browser_mode {
             if !has_header(headers, "Accept") {
                 headers.push((
                     "Accept".to_string(),
@@ -302,6 +379,9 @@ mod tests {
         let mut h = vec![("user-agent".to_string(), "CustomUA/1.0".to_string())];
         let out = apply_http_profile("browser_coherent", "OtherUA", &mut h);
         assert_eq!(out.as_deref(), Some("CustomUA/1.0"));
+        // strict 档位同样保留非工具指纹的自定义 UA
+        let out2 = apply_http_profile("browser_coherent_strict", "OtherUA", &mut h);
+        assert_eq!(out2.as_deref(), Some("CustomUA/1.0"));
         assert_eq!(
             h.iter()
                 .filter(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
@@ -331,6 +411,40 @@ mod tests {
     }
 
     #[test]
+    fn strict_profile_neutralizes_agentic_uas() {
+        for bad in [
+            "HexStrike-HTTP-Framework/1.0",
+            "sqlmap/1.9.2#stable",
+            "python-requests/2.32.3",
+            "curl/8.10.1",
+            "ARTEX-worker/0.9",
+        ] {
+            assert!(is_agentic_fingerprint_ua(bad), "{bad} should be flagged");
+            let mut h = vec![("user-agent".to_string(), bad.to_string())];
+            let ua = apply_http_profile("browser_coherent_strict", "", &mut h);
+            assert!(ua.as_deref().unwrap_or("").contains("Chrome/126"));
+            assert_eq!(
+                h.iter()
+                    .filter(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+                    .count(),
+                1
+            );
+            assert!(has_header(&h, "Accept") && has_header(&h, "Accept-Language"));
+        }
+        assert!(!is_agentic_fingerprint_ua(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        ));
+        // 配置的默认 UA 本身是工具指纹时也回退内置干净 UA
+        let mut h2 = Vec::new();
+        let ua2 = apply_http_profile(
+            "browser_coherent_strict",
+            "HexStrike-HTTP-Framework/1.0",
+            &mut h2,
+        );
+        assert!(ua2.as_deref().unwrap_or("").contains("Chrome/126"));
+    }
+
+    #[test]
     fn chrome_ua_on_python_stack_flagged_with_reference_ja4() {
         let r = opsec_consistency_report(
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
@@ -338,19 +452,15 @@ mod tests {
             None,
         );
         assert_eq!(r["consistent"], json!(false));
-        assert!(
-            r["issues"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|i| i["code"] == "ua_browser_but_script_tls_stack")
-        );
-        assert!(
-            r["transportTypicalJa4"]
-                .as_array()
-                .map(|a| !a.is_empty())
-                .unwrap_or(false)
-        );
+        assert!(r["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["code"] == "ua_browser_but_script_tls_stack"));
+        assert!(r["transportTypicalJa4"]
+            .as_array()
+            .map(|a| !a.is_empty())
+            .unwrap_or(false));
     }
 
     #[test]
@@ -363,12 +473,10 @@ mod tests {
         assert_eq!(r["consistent"], json!(true));
 
         let r2 = opsec_consistency_report("Mozilla/5.0 (Windows NT 10.0;", "curl", None);
-        assert!(
-            r2["issues"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|i| i["code"] == "ua_truncated_before_khtml")
-        );
+        assert!(r2["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["code"] == "ua_truncated_before_khtml"));
     }
 }

@@ -70,6 +70,12 @@ pub use state::AppState as ServerState;
 
 /// 构建完整路由。
 pub fn build_router(state: AppState) -> Router {
+    // 注册全局原生 HTTP 身份钩子，确保所有 send_http 出口（含重放、登录、手工发包）受 http_profile 档位约束。
+    {
+        let s = state.settings.lock();
+        opsec::sync_http_identity_from_map(&s);
+    }
+    ruoyi_harness::http::set_http_identity_hook(Some(opsec::http_identity_hook));
     let public = Router::new()
         .route("/captchaImage", get(routes::auth::captcha_image))
         .route("/login", post(routes::auth::login))
