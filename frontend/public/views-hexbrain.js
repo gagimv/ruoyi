@@ -3,7 +3,7 @@
 // nuclei CVE 检测项（KEV/EPSS）、Chaos 子域清单与项目 logo；11 个只读工具交互调用 + 在线同步与数据导入。
 
 export function registerHexBrainViews(ctx) {
-  const { views, api, esc, badge, toast } = ctx;
+  const { views, api, esc, badge, toast, state } = ctx;
 
   const TOOL_DEFS = [
     { name: "hexbrain_list_classes", label: "漏洞类别总览", group: "报告与规划", fields: [] },
@@ -45,7 +45,10 @@ export function registerHexBrainViews(ctx) {
   };
 
   const fmtNum = (n) => Number(n || 0).toLocaleString("en-US");
-  const apiBase = () => (window.RUOYI_API_BASE && String(window.RUOYI_API_BASE).trim()) || "/api";
+  const apiBase = () => {
+    const w = /** @type {any} */ (window);
+    return (w.RUOYI_API_BASE && String(w.RUOYI_API_BASE).trim()) || "/api";
+  };
 
   views.hexbrain = async (el, params = {}) => {
     const ui = {
@@ -105,7 +108,7 @@ export function registerHexBrainViews(ctx) {
         '<b>在线数据同步</b>' +
         badge(st.detailsAutoEnabled ? "自动补齐全文已开启" : "自动补齐全文未开启", st.detailsAutoEnabled ? "st-running" : "st-paused") +
         (running.length ? badge("运行中: " + running.join(","), "tier") : "") +
-        '<span class="sub" style="margin-left:auto">全文进度：' + fmtNum(st.with_writeup) + " / " + fmtNum(st.reports) + "（" + (st.writeup_pct || 0) + "%）</span>" +
+        '<span class="sub" id="hb-sync-progress" style="margin-left:auto">全文进度：' + fmtNum(st.with_writeup) + " / " + fmtNum(st.reports) + "（" + (st.writeup_pct || 0) + "%）</span>" +
         "</div>" +
         '<div style="display:flex;flex-wrap:wrap;gap:6px">' +
         '<button class="btn btn-sm btn-primary" id="hb-auto-start">' + (st.detailsAutoEnabled ? "继续/重启后台全文同步" : "开启后台全文同步（自动补齐全部全文+logo）") + "</button>" +
@@ -287,36 +290,37 @@ export function registerHexBrainViews(ctx) {
         const r = await api("/business/hexbrain/status");
         st = r.data || st;
         renderShell();
+        startPageTimer(el);
       } catch (e) { /* ignore transient errors on timer */ }
     }
 
     renderShell();
-    state_page_timer(state, st);
+    startPageTimer(el);
   };
 
-  function state_page_timer(state, st) {
+  // 轮询生命周期跟随当前页面：进入 HexBrain 页即挂接，切走或容器卸载时自动清理。
+  // 只做静默数字更新（不调用 renderShell 重绘表单），避免打断用户正在输入的检索词与参数。
+  function startPageTimer(el) {
+    if (!state || typeof setInterval !== "function") return;
     if (state.pageTimer) clearInterval(state.pageTimer);
-    const running = Array.isArray(st.runningTasks) ? st.runningTasks : [];
-    if (running.length > 0 || st.detailsAutoEnabled) {
-      state.pageTimer = setInterval(() => {
-        if (state.page !== "hexbrain") {
-          clearInterval(state.pageTimer);
-          state.pageTimer = null;
-          return;
+    state.pageTimer = setInterval(() => {
+      if (state.page !== "hexbrain" || !el.isConnected) {
+        clearInterval(state.pageTimer);
+        state.pageTimer = null;
+        return;
+      }
+      api("/business/hexbrain/status").then((r) => {
+        if (state.page !== "hexbrain" || !el.isConnected) return;
+        const d = r.data || {};
+        const nums = el.querySelectorAll(".stat-num");
+        if (nums.length >= 2) {
+          nums[1].textContent = fmtNum(d.with_writeup);
         }
-        api("/business/hexbrain/status").then((r) => {
-          const d = r.data || {};
-          const runningNow = (d.runningTasks || []).length;
-          const elProg = document.querySelector("#content");
-          if (runningNow > 0 && elProg) {
-            // 静默更新顶部进度数字，不闪烁表单输入
-            const nums = elProg.querySelectorAll(".stat-num");
-            if (nums.length >= 2) {
-              nums[1].textContent = Number(d.with_writeup || 0).toLocaleString("en-US");
-            }
-          }
-        }).catch(() => {});
-      }, 5000);
-    }
+        const prog = el.querySelector("#hb-sync-progress");
+        if (prog) {
+          prog.textContent = "全文进度：" + fmtNum(d.with_writeup) + " / " + fmtNum(d.reports) + "（" + (d.writeup_pct || 0) + "%）";
+        }
+      }).catch(() => {});
+    }, 5000);
   }
 }

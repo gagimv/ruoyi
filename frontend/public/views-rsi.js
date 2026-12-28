@@ -346,7 +346,8 @@ export function registerRsiViews(ctx) {
       };
 
       const evalActive = async (split) => {
-        const av = d.lineage ? d.lineage.active_version_id : 0;
+        const det = ui.detail || {};
+        const av = det.lineage ? det.lineage.active_version_id : 0;
         if (!av) { toast("无 active 版本"); return; }
         const box = el.querySelector("#ev-out");
         box.textContent = "评估中…";
