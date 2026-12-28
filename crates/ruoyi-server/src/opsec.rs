@@ -11,8 +11,9 @@
 use regex::Regex;
 use std::sync::OnceLock;
 
-pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
-pub const DEFAULT_ACCEPT_LANGUAGE: &str = "zh-CN,zh;q=0.9,en;q=0.8";
+pub const DEFAULT_USER_AGENT: &str = ruoyi_domain::opsec_audit::IPHONE_SAFARI_UA;
+pub const DEFAULT_ACCEPT_LANGUAGE: &str = ruoyi_domain::opsec_audit::IPHONE_SAFARI_ACCEPT_LANGUAGE;
+pub const DEFAULT_ACCEPT: &str = ruoyi_domain::opsec_audit::IPHONE_SAFARI_ACCEPT;
 
 /// 进程级 HTTP 身份运行时配置（profile, configured_ua）：供 `ruoyi_harness::http` 的全局身份钩子读取，
 /// 使 `session_login`、流量重放、手工发包等所有走 `send_http` 的原生请求共享同一 `http_profile` 策略。
@@ -20,8 +21,16 @@ static HTTP_IDENTITY_RUNTIME: std::sync::OnceLock<std::sync::RwLock<(String, Str
     std::sync::OnceLock::new();
 
 fn http_identity_runtime() -> &'static std::sync::RwLock<(String, String)> {
-    HTTP_IDENTITY_RUNTIME
-        .get_or_init(|| std::sync::RwLock::new(("inherit".to_string(), String::new())))
+    HTTP_IDENTITY_RUNTIME.get_or_init(|| {
+        std::sync::RwLock::new(("iphone_safari".to_string(), DEFAULT_USER_AGENT.to_string()))
+    })
+}
+
+/// 在正式服务端启动时后台预热 curl_cffi `safari270_ios` Python venv（避免首个请求承担 pip 安装耗时）。
+pub fn spawn_safari_runtime_warmup() {
+    tokio::spawn(async move {
+        let _ = ruoyi_harness::http::ensure_safari_runtime().await;
+    });
 }
 
 /// 从 settings 快照同步 HTTP 身份档位、统一 UA 与限速抖动到全局运行时。
@@ -29,7 +38,9 @@ pub fn sync_http_identity_from_map(map: &std::collections::HashMap<String, Strin
     let profile = map
         .get("biz.opsec.http_profile")
         .cloned()
-        .unwrap_or_else(|| "inherit".to_string());
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "iphone_safari".to_string());
+    ruoyi_harness::http::set_safari_tls_enabled(profile.eq_ignore_ascii_case("iphone_safari"));
     let ua = map.get("biz.opsec.user_agent").cloned().unwrap_or_default();
     if let Ok(mut g) = http_identity_runtime().write() {
         *g = (profile, ua);
@@ -256,9 +267,8 @@ fn inject_segment(seg: &str, ua: &str) -> Option<(String, String)> {
             || lower.contains("--user-agent")
             || regex_has_short_a(seg);
         if has_explicit_ua {
-            // 该段已有显式 UA：仅当 UA 命中攻击代理/扫描工具指纹（如 HexStrike、sqlmap 等）时清洗替换，
-            // 普通自定义 UA 尊重原样保留，不再因一段显式 UA 而放弃整条复合命令其它段的 UA 统一。
-            let sanitized = sanitize_risky_ua_flags(seg, ua);
+            // 全量统一策略：所有显式 UA（不只是已知工具指纹）一律改写为平台 iPhone Safari UA。
+            let sanitized = rewrite_ua_flags(seg, ua);
             if sanitized != seg {
                 return Some((sanitized, lower_word));
             }
@@ -283,10 +293,24 @@ fn inject_segment(seg: &str, ua: &str) -> Option<(String, String)> {
     } else {
         return None;
     };
-    let mut new_seg = String::with_capacity(seg.len() + injection.len());
+    let mut new_seg = String::with_capacity(seg.len() + injection.len() + 120);
     new_seg.push_str(&seg[..token_end]);
     new_seg.push_str(&injection);
     new_seg.push_str(&seg[token_end..]);
+    if lower_word == "curl" {
+        if !lower.contains("accept:") && !lower.contains("--header") {
+            new_seg.push_str(&format!(
+                " -H {}",
+                shell_quote(&format!("Accept: {DEFAULT_ACCEPT}"))
+            ));
+        }
+        if !lower.contains("accept-language:") {
+            new_seg.push_str(&format!(
+                " -H {}",
+                shell_quote(&format!("Accept-Language: {DEFAULT_ACCEPT_LANGUAGE}"))
+            ));
+        }
+    }
     Some((new_seg, lower_word))
 }
 
@@ -297,9 +321,8 @@ fn regex_has_short_a(command: &str) -> bool {
     re.is_match(command)
 }
 
-/// 把命令段中 `-A` / `--user-agent` / `-H 'User-Agent: ...'` 里命中工具指纹的 UA 值替换为统一干净 UA。
-fn sanitize_risky_ua_flags(seg: &str, ua: &str) -> String {
-    use ruoyi_domain::opsec_audit::is_agentic_fingerprint_ua;
+/// 把命令段中所有 `-A` / `--user-agent` / `-H 'User-Agent: ...'` 的 UA 值统一替换为平台 UA。
+fn rewrite_ua_flags(seg: &str, ua: &str) -> String {
     static RE_HDR: OnceLock<Regex> = OnceLock::new();
     static RE_A_SQ: OnceLock<Regex> = OnceLock::new();
     static RE_A_DQ: OnceLock<Regex> = OnceLock::new();
@@ -322,11 +345,7 @@ fn sanitize_risky_ua_flags(seg: &str, ua: &str) -> String {
         let re = slot.get_or_init(|| Regex::new(pat).expect("ua sanitize regex"));
         s = re
             .replace_all(&s, |caps: &regex::Captures<'_>| {
-                if is_agentic_fingerprint_ua(caps[2].trim()) {
-                    format!("{}{}", &caps[1], ua)
-                } else {
-                    caps[0].to_string()
-                }
+                format!("{}{}", &caps[1], ua)
             })
             .to_string();
     }
@@ -401,9 +420,11 @@ mod tests {
         assert!(changed2);
         assert!(cmd2.contains("User-Agent: CustomUA/1.0"));
 
-        // 已有 UA 不重复注入
-        let (_, changed3, _) = normalize_command("ffuf -u http://x -H 'User-Agent: mine'", "");
-        assert!(!changed3);
+        // 显式 UA 同样统一改写为平台 iPhone Safari UA
+        let (c3, changed3, _) = normalize_command("ffuf -u http://x -H 'User-Agent: mine'", "");
+        assert!(changed3);
+        assert!(c3.contains("User-Agent: Mozilla/5.0 (iPhone;"), "{c3}");
+        assert!(!c3.contains("mine"), "{c3}");
 
         // curl / wget 注入统一 UA，插在命令词之后而不是整条命令末尾
         let (c4, changed4, w4) = normalize_command("curl -sS http://127.0.0.1/api", "");
@@ -437,7 +458,7 @@ mod tests {
         assert!(cmd.starts_with("curl -A 'Mozilla/5.0"));
         assert!(cmd.contains("| head -40; echo ===="));
         assert!(!cmd.contains("head -40 -A"));
-        assert!(!cmd.ends_with("-A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'"));
+        assert!(!cmd.ends_with(DEFAULT_USER_AGENT));
 
         // 多段 &&：只给 curl 段注入，ls/grep 不受影响
         let (cmd2, changed2, _) = normalize_command(
@@ -501,7 +522,7 @@ mod tests {
         let cmd2 = "curl -s -A 'MyInternalClient/1.2' http://x/a && curl -s http://x/b";
         let (out2, changed2, _) = normalize_command(cmd2, "");
         assert!(changed2);
-        assert!(out2.contains("-A 'MyInternalClient/1.2'"), "{out2}");
-        assert_eq!(out2.matches("Mozilla/5.0").count(), 1, "{out2}");
+        assert!(!out2.contains("MyInternalClient"), "{out2}");
+        assert_eq!(out2.matches("Mozilla/5.0").count(), 2, "{out2}");
     }
 }

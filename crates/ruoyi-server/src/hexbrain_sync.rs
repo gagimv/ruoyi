@@ -156,7 +156,7 @@ pub fn make_safe_client(extra_logo_hosts: bool) -> Result<reqwest::Client, Strin
         FETCH_ALLOWED_HOSTS.iter().map(|s| s.to_string()).collect()
     };
     reqwest::Client::builder()
-        .user_agent("hexbrain-ingest/0.1")
+        .user_agent(ruoyi_domain::opsec_audit::IPHONE_SAFARI_UA)
         .timeout(Duration::from_secs(60))
         .connect_timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::custom(move |attempt| {

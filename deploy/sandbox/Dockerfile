@@ -33,6 +33,10 @@ RUN pip3 install --no-cache-dir --break-system-packages \
         impacket certipy-ad bloodhound || \
     pip3 install --no-cache-dir impacket certipy-ad bloodhound
 
+# iOS Safari 27 TLS/HTTP2 仿真客户端（供 bash Python 脚本调用 curl_cffi impersonate="safari270_ios"）
+RUN pip3 install --no-cache-dir --break-system-packages curl_cffi==0.17.1 || \
+    pip3 install --no-cache-dir curl_cffi==0.17.1
+
 # 扩展扫描/审计工具（Kali 源可能调整包名，失败不阻塞构建；缺失时对应工具返回 rc=127）
 RUN apt-get update && \
     (apt-get install -y --no-install-recommends \

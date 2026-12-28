@@ -688,7 +688,7 @@ async fn github_install(
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(60))
         .redirect(reqwest::redirect::Policy::limited(10))
-        .user_agent("ruoyi-hostenv-installer")
+        .user_agent(ruoyi_domain::opsec_audit::IPHONE_SAFARI_UA)
         .build()
         .map_err(|e| format!("构造 HTTP 客户端失败: {e}"))?;
     let api = format!("https://api.github.com/repos/{repo}/releases/latest");

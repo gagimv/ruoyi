@@ -1621,7 +1621,7 @@ fn builtin_intel_values() -> Vec<Value> {
 async fn fetch_external_intel(url: &str, source: &str) -> Result<Vec<Value>, ApiError> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
-        .user_agent("ruoyi/1.0 (+vulnintel sync)")
+        .user_agent(ruoyi_domain::opsec_audit::IPHONE_SAFARI_UA)
         .build()
         .map_err(|e| ApiError::error(e.to_string()))?;
     let resp = client
@@ -2449,7 +2449,7 @@ fn ranges_first_product(ranges: &[Value]) -> Option<String> {
 fn build_intel_client(proxy: &str) -> Result<reqwest::Client, String> {
     let mut b = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(120))
-        .user_agent("ruoyi-intel-sync/1.0");
+        .user_agent(ruoyi_domain::opsec_audit::IPHONE_SAFARI_UA);
     if !proxy.trim().is_empty() {
         if let Ok(p) = reqwest::Proxy::all(proxy.trim()) {
             b = b.proxy(p);

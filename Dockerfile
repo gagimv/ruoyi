@@ -12,6 +12,8 @@ RUN cargo build --release -p ruoyi-cli --locked
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates libssl3 curl bash openssl nmap dnsutils netcat-openbsd \
+      python3 python3-pip python3-venv \
+    && pip3 install --no-cache-dir --break-system-packages curl_cffi==0.17.1 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd -m -u 10001 ruoyi \
     && mkdir -p /data && chown -R ruoyi:ruoyi /data

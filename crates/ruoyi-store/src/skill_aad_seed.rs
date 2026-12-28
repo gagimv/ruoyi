@@ -181,15 +181,15 @@ fn aad_skill_specs() -> Vec<AadSkillSpec> {
 
 ## 2. 平台现有执行层机制（批次 B 起）
 
-- **bash/扫描器 UA**：`biz.opsec.identity_enabled`（默认 true）时，`opsec.rs` 给 curl/sqlmap/nuclei 等命令补齐统一 UA；`biz.opsec.user_agent` 可自定义。
-- **原生 `http_request`**：读取 `biz.opsec.http_profile`：
-  - `inherit`（默认）：仅当 `biz.opsec.user_agent` 非空时补 UA；
-  - `browser_coherent`：自动补齐 UA + 缺失的 `Accept` / `Accept-Language`（不加 `Sec-Fetch-*` 防身份矛盾）；
-  - `browser_coherent_strict`：在 `browser_coherent` 基础上，若模型显式传入的 UA 命中已知攻击工具/代理框架指纹（HexStrike、sqlmap、python-requests、curl 等），强制替换为干净 UA（作用于全部原生 `send_http` 出口）；
-  - `custom:<UA>`：使用指定 UA。
-  - **除 `browser_coherent_strict` 清洗工具指纹 UA 外，模型显式传入的 `User-Agent` 均不覆盖**。
+- **bash/扫描器 UA**：`biz.opsec.identity_enabled`（默认 true）时，`opsec.rs` 给 curl/sqlmap/nuclei 等命令补齐统一 iPhone Safari UA，且所有显式 `-A` / `--user-agent` / `User-Agent` 一律改写为该 UA，curl 额外补 Safari `Accept` / `Accept-Language`。
+- **原生 `http_request` / `http_probe`**：读取 `biz.opsec.http_profile`：
+  - `iphone_safari`（默认）：**强制把所有 `User-Agent` 覆盖为 `Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0 Mobile/15E148 Safari/604.1`**，清除 `sec-ch-ua*` Chromium Client Hints，补 Safari 导航 `Accept` / `Accept-Language`；传输层优先通过本地 `curl_cffi` 的 `impersonate="safari270_ios"` 出网（iOS Safari 27 ClientHello、JA4 `t13d2013h2_a09f3c656075_7f0f34a4126d`、HTTP/2 SETTINGS/优先级与 `Sec-Fetch-*`/`priority` 头序），仅当运行时缺失时回退 `reqwest` 但保留同一 Safari UA 与请求头。回执 `transport` 字段标明实际栈（`curl_cffi:safari270_ios` 或 `reqwest/rustls`）；
+  - `inherit`：仅当 `biz.opsec.user_agent` 非空时补 UA；
+  - `browser_coherent`：自动补齐 UA（空则内置 iPhone Safari UA）+ 缺失的 `Accept` / `Accept-Language`；
+  - `browser_coherent_strict`：在 `browser_coherent` 基础上清洗已知攻击工具/代理框架 UA，普通自定义 UA 保留；
+  - `custom:<UA>`：使用指定 UA（仅非 `iphone_safari` 档位生效）。
 - **原生 HTTP 限速抖动**：`host_wait_url` 在最小间隔之上加正向随机抖动（`biz.opsec.http_jitter_pct`，默认 35%，范围 0–80），保证任意相邻请求间隔 **≥ 最小间隔**（平均速率只慢不快），且间隔序列不恒等。
-- **需要真实浏览器 TLS 指纹（BoringSSL）时**：使用沙箱 `browser_render`（Chromium 真实握手与头序），比在 curl/python 上改 UA 有效得多。
+- **浏览器交互层**：`browser_render` 在 `iphone_safari` 档位下使用同一 UA、`390x844` 视口、3x DPR、触摸事件与关闭 Chromium Client Hints；注意其 JS 执行引擎与网络栈仍是 Chromium，纯接口请求优先用 `http_request` 的 `safari270_ios` 栈。
 
 ## 3. 操作步骤
 

@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 const SHERLOCK_SITES_JSON: &str = include_str!("../assets/sherlock_sites.json");
-const SHERLOCK_UA: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:129.0) Gecko/20100101 Firefox/129.0";
+const SHERLOCK_UA: &str = ruoyi_domain::opsec_audit::IPHONE_SAFARI_UA;
 
 static SHERLOCK_SITES: Lazy<Vec<(String, SherlockSite)>> = Lazy::new(|| {
     let root: Value = serde_json::from_str(SHERLOCK_SITES_JSON).unwrap_or_else(|_| json!({}));

@@ -9,8 +9,9 @@ RUN sed -i 's/^Components:.*/Components: main contrib non-free non-free-firmware
       ca-certificates curl wget openssl bash coreutils procps perl \
       nmap masscan sqlmap nikto gobuster chromium ffuf \
       openssh-client sshpass \
-      python3 python3-requests python3-bs4 \
+      python3 python3-pip python3-requests python3-bs4 \
       dnsutils whois netcat-openbsd socat iproute2 iputils-ping git jq \
+    && pip3 install --no-cache-dir --break-system-packages curl_cffi==0.17.1 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd -m -u 10001 -s /bin/bash sbx
 

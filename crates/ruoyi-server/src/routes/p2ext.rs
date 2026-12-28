@@ -298,7 +298,7 @@ async fn probe_one(state: &AppState, row: &Value, actor: &str) -> Value {
     let (ok, status_code, detail, preview) = match client {
         Ok(c) => match c
             .get(&url)
-            .header("User-Agent", "ruoyi-webshell-probe/1.0")
+            .header("User-Agent", ruoyi_domain::opsec_audit::IPHONE_SAFARI_UA)
             .send()
             .await
         {

@@ -8,6 +8,20 @@
 use serde_json::{Value, json};
 use std::sync::OnceLock;
 
+/// 全平台统一的 iPhone Safari 27 User-Agent（与 curl_cffi `safari270_ios` 默认 UA 逐字一致）。
+pub const IPHONE_SAFARI_UA: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0 Mobile/15E148 Safari/604.1";
+pub const IPHONE_SAFARI_ACCEPT: &str =
+    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
+pub const IPHONE_SAFARI_ACCEPT_LANGUAGE: &str = "en-US,en;q=0.9";
+/// curl_cffi / curl-impersonate 的 iOS Safari 27 TLS + HTTP/2 仿真目标。
+pub const SAFARI_TLS_IMPERSONATE: &str = "safari270_ios";
+/// 实测 `safari270_ios` 的 JA4 指纹（tls.peet.ws 验证）。
+pub const SAFARI_270_IOS_JA4: &str = "t13d2013h2_a09f3c656075_7f0f34a4126d";
+
+fn is_chromium_client_hint(name: &str) -> bool {
+    name.to_ascii_lowercase().starts_with("sec-ch-ua")
+}
+
 const STACKS_JSON: &str = include_str!("../assets/tls_client_stacks.json");
 
 pub fn tls_stack_reference() -> &'static Value {
@@ -81,21 +95,43 @@ pub fn is_agentic_fingerprint_ua(ua: &str) -> bool {
 }
 
 /// 应用原生 HTTP 身份档位到 headers：
-/// - `inherit`：仅当 `configured_ua`（`biz.opsec.user_agent`）非空时补单一 UA；为空则不改动（兼容默认）；
-/// - `browser_coherent`：补 UA（优先 `configured_ua`，空则用内置 Chrome UA）以及缺失的 `Accept` / `Accept-Language`；
-///   不补 `Sec-Fetch-*`（非浏览器 TLS 栈带浏览器 Sec-Fetch 反而构成新的身份矛盾）；
+/// - `iphone_safari`：强制把所有 User-Agent 覆盖为 `IPHONE_SAFARI_UA`（忽略显式/配置 UA），
+///   清除 `sec-ch-ua*` Chromium Client Hints，补 Safari 导航 `Accept` / `Accept-Language`；
+///   配合进程内 `curl_cffi` `safari270_ios` 桥接获得同代 Safari TLS/JA4 与 HTTP/2 指纹；
+/// - `inherit`：仅当 `configured_ua`（`biz.opsec.user_agent`）非空时补单一 UA；为空则不改动；
+/// - `browser_coherent`：补 UA（优先 `configured_ua`，空则用内置 iPhone Safari UA）以及缺失的 `Accept` / `Accept-Language`；
+///   不补 `Sec-Fetch-*`；
 /// - `browser_coherent_strict`：在 `browser_coherent` 基础上，若显式传入的 `User-Agent` 命中已知攻击代理/扫描工具指纹，
-///   强制替换为干净 UA（去重保留单个 UA），避免模型把 HexStrike/sqlmap 等工具 UA 带上网络；
+///   强制替换为干净 UA（去重保留单个 UA），普通自定义 UA 保留；
 /// - `custom:<UA>`：补指定自定义 UA。
-///   除 `browser_coherent_strict` 清洗工具指纹 UA 外，显式传入的 `User-Agent` 绝不覆盖。
-///   返回最终生效的 UA（未设置则 None）。
 pub fn apply_http_profile(
     profile: &str,
     configured_ua: &str,
     headers: &mut Vec<(String, String)>,
 ) -> Option<String> {
-    let builtin_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+    let builtin_ua = IPHONE_SAFARI_UA;
     let profile = profile.trim();
+    if profile.eq_ignore_ascii_case("iphone_safari") {
+        headers
+            .retain(|(k, _)| !k.eq_ignore_ascii_case("User-Agent") && !is_chromium_client_hint(k));
+        headers.push(("User-Agent".to_string(), IPHONE_SAFARI_UA.to_string()));
+        let generic_accept = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("Accept"))
+            .map(|(_, v)| v.trim() == "*/*")
+            .unwrap_or(true);
+        if generic_accept {
+            headers.retain(|(k, _)| !k.eq_ignore_ascii_case("Accept"));
+            headers.push(("Accept".to_string(), IPHONE_SAFARI_ACCEPT.to_string()));
+        }
+        if !has_header(headers, "Accept-Language") {
+            headers.push((
+                "Accept-Language".to_string(),
+                IPHONE_SAFARI_ACCEPT_LANGUAGE.to_string(),
+            ));
+        }
+        return Some(IPHONE_SAFARI_UA.to_string());
+    }
     let strict = profile.eq_ignore_ascii_case("browser_coherent_strict");
     let browser_mode = strict || profile.eq_ignore_ascii_case("browser_coherent");
 
@@ -215,6 +251,16 @@ fn classify_transport(transport: &str) -> (&'static str, Vec<String>, String) {
     } else if t.contains("node") || t.contains("axios") || t.contains("undici") {
         let ja4 = find_family(&|f| f["stack"].as_str().unwrap_or("").contains("Node.js"));
         ("node", ja4, "OpenSSL (Node.js undici/axios)".to_string())
+    } else if t.contains("curl_cffi")
+        || t.contains("safari270_ios")
+        || t.contains("safari_ios")
+        || t == "safari_tls"
+    {
+        (
+            "safari_tls",
+            vec![SAFARI_270_IOS_JA4.to_string()],
+            "curl_cffi safari270_ios（iOS Safari 27 ClientHello + HTTP/2）".to_string(),
+        )
     } else if t.contains("curl") {
         let ja4 = find_family(&|f| f["family"].as_str().unwrap_or("") == "OpenSSL default (curl)");
         ("curl", ja4, "OpenSSL default (curl)".to_string())
@@ -283,6 +329,7 @@ pub fn opsec_consistency_report(
 
     let ua_is_browser = matches!(ufam, "chrome" | "firefox" | "safari");
     let transport_is_browser = tfam == "chromium";
+    let transport_is_safari = tfam == "safari_tls";
     let transport_is_script = matches!(tfam, "python" | "go" | "node" | "curl");
 
     if ua_is_browser && transport_is_script {
@@ -334,6 +381,7 @@ pub fn opsec_consistency_report(
             }));
         }
         if !transport_is_browser
+            && !transport_is_safari
             && hnames
                 .iter()
                 .any(|h| h.to_ascii_lowercase().starts_with("sec-fetch-"))
@@ -352,7 +400,7 @@ pub fn opsec_consistency_report(
         recommendations.push(format!("若继续使用当前脚本栈（{tlabel}）：把 UA 改成与该栈一致的真实客户端标识（或符合目标的合法 API 客户端标识），避免 Chrome UA 与 {tfam} JA4 自相矛盾。"));
     }
     if ua_is_browser && tfam == "rustls" {
-        recommendations.push("原生 http_request 使用 Rust reqwest/rustls（非 BoringSSL）：若遇到强 JA4 校验 WAF，优先使用 browser_render；普通 API 测试使用与场景相符的 UA 即可。".to_string());
+        recommendations.push("原生 reqwest/rustls 与浏览器 UA 的 JA4 不同：开启 iphone_safari 档位后原生 http_request 会走 curl_cffi safari270_ios（iOS Safari 27 ClientHello + HTTP/2 指纹），浏览器交互再用 browser_render。".to_string());
     }
     if issues.is_empty() {
         recommendations.push("UA 与声明的传输栈未发现明显矛盾。".to_string());
@@ -398,7 +446,7 @@ mod tests {
 
         let mut h2 = Vec::new();
         let ua = apply_http_profile("browser_coherent", "", &mut h2);
-        assert!(ua.as_deref().unwrap_or("").contains("Chrome/"));
+        assert_eq!(ua.as_deref(), Some(IPHONE_SAFARI_UA));
         assert!(has_header(&h2, "Accept"));
         assert!(has_header(&h2, "Accept-Language"));
         assert!(!has_header(&h2, "Sec-Fetch-Site"));
@@ -422,7 +470,7 @@ mod tests {
             assert!(is_agentic_fingerprint_ua(bad), "{bad} should be flagged");
             let mut h = vec![("user-agent".to_string(), bad.to_string())];
             let ua = apply_http_profile("browser_coherent_strict", "", &mut h);
-            assert!(ua.as_deref().unwrap_or("").contains("Chrome/126"));
+            assert_eq!(ua.as_deref(), Some(IPHONE_SAFARI_UA));
             assert_eq!(
                 h.iter()
                     .filter(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
@@ -441,7 +489,47 @@ mod tests {
             "HexStrike-HTTP-Framework/1.0",
             &mut h2,
         );
-        assert!(ua2.as_deref().unwrap_or("").contains("Chrome/126"));
+        assert_eq!(ua2.as_deref(), Some(IPHONE_SAFARI_UA));
+    }
+
+    #[test]
+    fn iphone_safari_profile_forces_all_uas_and_safari_headers() {
+        let mut h = vec![
+            ("User-Agent".to_string(), "CustomBenign/9.9".to_string()),
+            (
+                "sec-ch-ua".to_string(),
+                "\"Chromium\";v=\"126\"".to_string(),
+            ),
+            ("SEC-CH-UA-Mobile".to_string(), "?1".to_string()),
+            ("Accept".to_string(), "*/*".to_string()),
+        ];
+        let out = apply_http_profile("iphone_safari", "OtherUA/1.0", &mut h);
+        assert_eq!(out.as_deref(), Some(IPHONE_SAFARI_UA));
+        assert_eq!(
+            h.iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+                .count(),
+            1
+        );
+        assert!(!h.iter().any(|(k, _)| is_chromium_client_hint(k)));
+        assert!(
+            h.iter()
+                .any(|(k, v)| k == "Accept" && v == IPHONE_SAFARI_ACCEPT)
+        );
+
+        let r = opsec_consistency_report(
+            IPHONE_SAFARI_UA,
+            "curl_cffi:safari270_ios",
+            Some(
+                &[
+                    "Accept".into(),
+                    "Accept-Language".into(),
+                    "Sec-Fetch-Dest".into(),
+                ][..],
+            ),
+        );
+        assert_eq!(r["consistent"], json!(true), "{r}");
+        assert_eq!(r["transportTypicalJa4"][0], json!(SAFARI_270_IOS_JA4));
     }
 
     #[test]

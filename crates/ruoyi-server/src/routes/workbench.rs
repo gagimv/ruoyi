@@ -2613,7 +2613,7 @@ const EDITABLE_KEYS: &[(&str, &str)] = &[
     ),
     (
         "biz.opsec.http_profile",
-        "原生 http_request 请求头身份档位（inherit/browser_coherent/browser_coherent_strict/custom:<UA>，默认 inherit；strict 档位会清洗工具指纹 UA）",
+        "原生 HTTP 身份档位（默认 iphone_safari：全部 UA 强制为 iPhone Safari 27 并走 curl_cffi Safari TLS/JA4+HTTP2 栈；另支持 inherit/browser_coherent/browser_coherent_strict/custom:<UA>）",
     ),
     (
         "biz.opsec.http_jitter_pct",
@@ -2625,7 +2625,7 @@ const EDITABLE_KEYS: &[(&str, &str)] = &[
     ),
     (
         "biz.opsec.user_agent",
-        "OPSEC 统一浏览器 UA（留空用内置默认）",
+        "OPSEC 统一浏览器 UA（留空用内置 iPhone Safari 27 UA；iphone_safari 档位强制覆盖全部 UA）",
     ),
     ("biz.llmguard.enabled", "LLM 拒答守卫开关（true/false）"),
     ("biz.auto_gc.enabled", "自动 GC 开关（true/false）"),
@@ -2730,6 +2730,8 @@ pub async fn settings_full(
     for (key, label) in EDITABLE_KEYS {
         let default_val = if *key == "biz.backup.plaintext" {
             "true"
+        } else if *key == "biz.opsec.http_profile" {
+            "iphone_safari"
         } else {
             ""
         };
@@ -2914,6 +2916,7 @@ pub async fn settings_put(
         }
         if key == "biz.opsec.http_profile" {
             let ok = sval == "inherit"
+                || sval == "iphone_safari"
                 || sval == "browser_coherent"
                 || sval == "browser_coherent_strict"
                 || sval
@@ -2927,7 +2930,7 @@ pub async fn settings_put(
                     .unwrap_or(false);
             if !ok {
                 return Err(ApiError::bad_request(
-                    "biz.opsec.http_profile 仅支持 inherit / browser_coherent / browser_coherent_strict / custom:<UA>",
+                    "biz.opsec.http_profile 仅支持 iphone_safari / inherit / browser_coherent / browser_coherent_strict / custom:<UA>",
                 ));
             }
         }

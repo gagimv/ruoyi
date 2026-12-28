@@ -160,7 +160,7 @@ async fn download_tarball(branch: &str, stop: &AtomicBool) -> Result<Vec<u8>, St
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(120))
         .redirect(redirect_policy())
-        .user_agent("ruoyi-aad-sync/1.0")
+        .user_agent(ruoyi_domain::opsec_audit::IPHONE_SAFARI_UA)
         .build()
         .map_err(|e| format!("http client build: {e}"))?;
     let mut resp = client

@@ -663,6 +663,18 @@ async fn batch_e_and_rest_endpoints_and_opsec_rsi_suite_work() {
         ok_strict["code"], 200,
         "browser_coherent_strict must be accepted: {ok_strict}"
     );
+    let (_, ok_safari) = http_req(
+        &app,
+        Method::PUT,
+        "/business/settings",
+        Some(&token),
+        Some(json!({"biz.opsec.http_profile": "iphone_safari"})),
+    )
+    .await;
+    assert_eq!(
+        ok_safari["code"], 200,
+        "iphone_safari must be accepted: {ok_safari}"
+    );
     let (_, bad_prof) = http_req(
         &app,
         Method::PUT,

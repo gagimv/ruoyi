@@ -280,6 +280,8 @@ async fn serve(
     let dsn_display = mask_dsn(&cfg.pg_dsn);
     let data_dir = cfg.data_dir.display().to_string();
     let state = AppState::new(db, cfg);
+    // 后台预热 iPhone Safari TLS 桥（curl_cffi safari270_ios 独立 venv），避免首次请求现场安装。
+    ruoyi_server::opsec::spawn_safari_runtime_warmup();
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(&addr)
         .await

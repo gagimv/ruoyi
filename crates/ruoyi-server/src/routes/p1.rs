@@ -2593,7 +2593,7 @@ pub async fn vulnintel_probe(
     let started = std::time::Instant::now();
     match client
         .get(&url)
-        .header("User-Agent", "ruoyi-intel-probe/1.0")
+        .header("User-Agent", ruoyi_domain::opsec_audit::IPHONE_SAFARI_UA)
         .send()
         .await
     {

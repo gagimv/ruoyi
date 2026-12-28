@@ -73,6 +73,7 @@ fn parse_args(args: &str) -> Vec<String> {
 async fn http_rpc(row: &McpServerRow, method: &str, params: Value) -> Result<Value, String> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
+        .user_agent(ruoyi_domain::opsec_audit::IPHONE_SAFARI_UA)
         .build()
         .map_err(|e| e.to_string())?;
     let mut req = client
@@ -427,6 +428,7 @@ async fn sse_rpc(row: &McpServerRow, method: &str, params: Value) -> Result<Valu
     }
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(mcp_timeout().as_secs() + 5))
+        .user_agent(ruoyi_domain::opsec_audit::IPHONE_SAFARI_UA)
         .build()
         .map_err(|e| e.to_string())?;
     let mut req = client.get(&row.url).header("Accept", "text/event-stream");
@@ -528,6 +530,7 @@ async fn streamable_rpc(row: &McpServerRow, method: &str, params: Value) -> Resu
     }
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(mcp_timeout().as_secs() + 5))
+        .user_agent(ruoyi_domain::opsec_audit::IPHONE_SAFARI_UA)
         .build()
         .map_err(|e| e.to_string())?;
     let mut req = client
