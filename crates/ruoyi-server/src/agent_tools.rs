@@ -934,6 +934,24 @@ impl AgentToolExecutor {
         let picked_proxy = crate::routes::tools::pick_proxy(&self.state);
         let mut proxy_env_obj = serde_json::Map::new();
         let mut proxy_prefix = String::new();
+        // 内置 Python 爬虫脚本（api-recon 等）读取 RECON_UA 作为 UA 覆盖；统一注入 iPhone Safari UA。
+        let recon_ua = {
+            let s = self.state.settings.lock();
+            let cfg = s
+                .get("biz.opsec.user_agent")
+                .map(|v| v.trim())
+                .unwrap_or("");
+            if cfg.is_empty() {
+                crate::opsec::DEFAULT_USER_AGENT.to_string()
+            } else {
+                cfg.to_string()
+            }
+        };
+        proxy_env_obj.insert("RECON_UA".to_string(), json!(recon_ua));
+        proxy_prefix.push_str(&format!(
+            "export RECON_UA='{}'; ",
+            recon_ua.replace('\'', "'\\''")
+        ));
         let mut proxy_block_msg: Option<String> = None;
         match &picked_proxy {
             Err(pe) => {
