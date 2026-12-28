@@ -78,6 +78,7 @@ async fn http_rpc(row: &McpServerRow, method: &str, params: Value) -> Result<Val
         .map_err(|e| e.to_string())?;
     let mut req = client
         .post(&row.url)
+        .header("Accept", "application/json, text/event-stream")
         .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }));
     for (k, v) in header_pairs(&row.headers) {
         req = req.header(k, v);

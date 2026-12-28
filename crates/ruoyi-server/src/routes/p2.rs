@@ -339,6 +339,7 @@ pub async fn proxy_check(
                         let c2 = reqwest::Client::builder()
                             .timeout(Duration::from_secs(6))
                             .proxy(proxy)
+                            .user_agent(ruoyi_domain::opsec_audit::IPHONE_SAFARI_UA)
                             .build()
                             .unwrap_or(client);
                         match c2.get(&check_url).send().await {
@@ -430,6 +431,7 @@ pub async fn proxy_subscription_fetch(
     }
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
+        .user_agent(ruoyi_domain::opsec_audit::IPHONE_SAFARI_UA)
         .build()
         .map_err(|e| ApiError::error(e.to_string()))?;
     let text = client
@@ -2917,6 +2919,7 @@ pub async fn update_check(
     }
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(8))
+        .user_agent(ruoyi_domain::opsec_audit::IPHONE_SAFARI_UA)
         .build()
         .map_err(|e| ApiError::error(e.to_string()))?;
     let resp = client
@@ -2964,6 +2967,7 @@ pub async fn update_apply(
     };
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(120))
+        .user_agent(ruoyi_domain::opsec_audit::IPHONE_SAFARI_UA)
         .build()
         .map_err(|e| ApiError::error(e.to_string()))?;
     let resp = client

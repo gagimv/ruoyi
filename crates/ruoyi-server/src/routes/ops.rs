@@ -2245,12 +2245,16 @@ pub(crate) async fn check_one_mcp(state: &AppState, row: &Value) -> Value {
     let (status, tools_count, err) = if transport == "http" && !url.is_empty() {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(8))
+            .user_agent(ruoyi_domain::opsec_audit::IPHONE_SAFARI_UA)
             .build();
         match client {
             Ok(c) => {
-                let mut req = c.post(&url).json(
-                    &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
-                );
+                let mut req = c
+                    .post(&url)
+                    .header("Accept", "application/json, text/event-stream")
+                    .json(
+                        &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+                    );
                 if let Ok(Value::Object(map)) =
                     serde_json::from_str::<Value>(row["headers"].as_str().unwrap_or("{}"))
                 {

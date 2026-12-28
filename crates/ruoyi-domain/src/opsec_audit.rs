@@ -112,17 +112,69 @@ pub fn apply_http_profile(
     let builtin_ua = IPHONE_SAFARI_UA;
     let profile = profile.trim();
     if profile.eq_ignore_ascii_case("iphone_safari") {
-        headers
-            .retain(|(k, _)| !k.eq_ignore_ascii_case("User-Agent") && !is_chromium_client_hint(k));
+        let content_type = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("Content-Type"))
+            .map(|(_, v)| {
+                v.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase()
+            })
+            .unwrap_or_default();
+        let is_xrw = has_header(headers, "X-Requested-With");
+        // 表单 POST 属浏览器导航提交；JSON/其它非表单带 Content-Type 请求或显式 AJAX 头按 fetch(XHR) 处理。
+        let is_fetch = (headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("Content-Type"))
+            && content_type != "application/x-www-form-urlencoded")
+            || is_xrw;
+
+        headers.retain(|(k, _)| {
+            let lk = k.to_ascii_lowercase();
+            lk != "user-agent"
+                && !is_chromium_client_hint(k)
+                && !lk.starts_with("sec-fetch-")
+                && lk != "sec-fetch-user"
+                && lk != "upgrade-insecure-requests"
+                && lk != "priority"
+                && lk != "connection"
+                && lk != "keep-alive"
+                && lk != "proxy-connection"
+                && lk != "upgrade"
+                && lk != "http2-settings"
+        });
         headers.push(("User-Agent".to_string(), IPHONE_SAFARI_UA.to_string()));
         let generic_accept = headers
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("Accept"))
             .map(|(_, v)| v.trim() == "*/*")
             .unwrap_or(true);
-        if generic_accept {
-            headers.retain(|(k, _)| !k.eq_ignore_ascii_case("Accept"));
-            headers.push(("Accept".to_string(), IPHONE_SAFARI_ACCEPT.to_string()));
+        if is_fetch {
+            headers.push(("Sec-Fetch-Dest".to_string(), "empty".to_string()));
+            headers.push(("Sec-Fetch-Mode".to_string(), "cors".to_string()));
+            headers.push(("Sec-Fetch-Site".to_string(), "same-origin".to_string()));
+            if generic_accept {
+                headers.retain(|(k, _)| !k.eq_ignore_ascii_case("Accept"));
+                headers.push(("Accept".to_string(), "*/*".to_string()));
+            }
+        } else {
+            headers.push(("Sec-Fetch-Dest".to_string(), "document".to_string()));
+            headers.push(("Sec-Fetch-Mode".to_string(), "navigate".to_string()));
+            headers.push((
+                "Sec-Fetch-Site".to_string(),
+                if has_header(headers, "Referer") {
+                    "same-origin".to_string()
+                } else {
+                    "none".to_string()
+                },
+            ));
+            headers.push(("Upgrade-Insecure-Requests".to_string(), "1".to_string()));
+            if generic_accept {
+                headers.retain(|(k, _)| !k.eq_ignore_ascii_case("Accept"));
+                headers.push(("Accept".to_string(), IPHONE_SAFARI_ACCEPT.to_string()));
+            }
         }
         if !has_header(headers, "Accept-Language") {
             headers.push((
@@ -530,6 +582,56 @@ mod tests {
         );
         assert_eq!(r["consistent"], json!(true), "{r}");
         assert_eq!(r["transportTypicalJa4"][0], json!(SAFARI_270_IOS_JA4));
+    }
+
+    #[test]
+    fn iphone_safari_fetch_vs_navigation_headers_are_coherent() {
+        // 无 Content-Type 的 GET：按 Safari 页面导航发头（含 Upgrade-Insecure-Requests 与 Sec-Fetch-Mode: navigate）
+        let mut nav = vec![("Accept".to_string(), "*/*".to_string())];
+        apply_http_profile("iphone_safari", "", &mut nav);
+        let nav_get = |name: &str| {
+            nav.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("")
+        };
+        assert_eq!(nav_get("Sec-Fetch-Dest"), "document");
+        assert_eq!(nav_get("Sec-Fetch-Mode"), "navigate");
+        assert_eq!(nav_get("Sec-Fetch-Site"), "none");
+        assert_eq!(nav_get("Upgrade-Insecure-Requests"), "1");
+        assert_eq!(nav_get("Accept"), IPHONE_SAFARI_ACCEPT);
+
+        // JSON POST：按 Safari fetch() 发头（不得带导航的 Upgrade-Insecure-Requests / navigate 模式）
+        let mut xhr = vec![("Content-Type".to_string(), "application/json".to_string())];
+        apply_http_profile("iphone_safari", "", &mut xhr);
+        let xhr_get = |name: &str| {
+            xhr.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("")
+        };
+        assert_eq!(xhr_get("Sec-Fetch-Dest"), "empty");
+        assert_eq!(xhr_get("Sec-Fetch-Mode"), "cors");
+        assert_eq!(xhr_get("Upgrade-Insecure-Requests"), "");
+        assert!(
+            !xhr.iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("Upgrade-Insecure-Requests"))
+        );
+
+        // 表单 POST 属于导航提交而非 XHR
+        let mut form = vec![(
+            "Content-Type".to_string(),
+            "application/x-www-form-urlencoded".to_string(),
+        )];
+        apply_http_profile("iphone_safari", "", &mut form);
+        assert!(
+            form.iter()
+                .any(|(k, v)| k == "Sec-Fetch-Mode" && v == "navigate")
+        );
+        assert!(
+            form.iter()
+                .any(|(k, v)| k == "Upgrade-Insecure-Requests" && v == "1")
+        );
     }
 
     #[test]

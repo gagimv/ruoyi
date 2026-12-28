@@ -225,6 +225,7 @@ fn object_key(cfg: &S3Config, rel: &str) -> String {
 fn client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
+        .user_agent(ruoyi_domain::opsec_audit::IPHONE_SAFARI_UA)
         .build()
         .map_err(|e| e.to_string())
 }

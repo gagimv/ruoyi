@@ -934,24 +934,36 @@ impl AgentToolExecutor {
         let picked_proxy = crate::routes::tools::pick_proxy(&self.state);
         let mut proxy_env_obj = serde_json::Map::new();
         let mut proxy_prefix = String::new();
-        // 内置 Python 爬虫脚本（api-recon 等）读取 RECON_UA 作为 UA 覆盖；统一注入 iPhone Safari UA。
-        let recon_ua = {
+        // 内置 Python 爬虫脚本（api-recon 等）读取 RECON_UA 作为 UA 覆盖；与 http_profile 对齐统一 UA。
+        let (recon_ua, profile_is_safari, identity_enabled) = {
             let s = self.state.settings.lock();
-            let cfg = s
-                .get("biz.opsec.user_agent")
+            let p = s
+                .get("biz.opsec.http_profile")
                 .map(|v| v.trim())
-                .unwrap_or("");
-            if cfg.is_empty() {
-                crate::opsec::DEFAULT_USER_AGENT.to_string()
-            } else {
-                cfg.to_string()
-            }
+                .filter(|v| !v.is_empty())
+                .unwrap_or("iphone_safari");
+            (
+                crate::opsec::unified_user_agent(&s),
+                p.eq_ignore_ascii_case("iphone_safari"),
+                s.get("biz.opsec.identity_enabled")
+                    .map(|v| v != "false")
+                    .unwrap_or(true),
+            )
         };
         proxy_env_obj.insert("RECON_UA".to_string(), json!(recon_ua));
-        proxy_prefix.push_str(&format!(
-            "export RECON_UA='{}'; ",
-            recon_ua.replace('\'', "'\\''")
-        ));
+        let container_shim_prefix = if profile_is_safari && identity_enabled {
+            crate::opsec_shim::bash_identity_prefix(&self.workdir, true, &recon_ua)
+        } else {
+            format!("export RECON_UA='{}'; ", recon_ua.replace('\'', "'\\''"))
+        };
+        #[cfg(not(windows))]
+        let local_shim_prefix = if profile_is_safari && identity_enabled {
+            crate::opsec_shim::bash_identity_prefix(&self.workdir, false, &recon_ua)
+        } else {
+            format!("export RECON_UA='{}'; ", recon_ua.replace('\'', "'\\''"))
+        };
+        #[cfg(windows)]
+        let local_shim_prefix = String::new();
         let mut proxy_block_msg: Option<String> = None;
         match &picked_proxy {
             Err(pe) => {
@@ -980,13 +992,13 @@ impl AgentToolExecutor {
                     proxy_env_obj.insert(k.to_string(), json!(p.trim()));
                     proxy_prefix.push_str(&format!(
                         "export {k}='{}'; ",
-                        for_sandbox.replace('\'', "'\''")
+                        for_sandbox.replace('\'', "'\\''")
                     ));
                 }
             }
             Ok(_) => {}
         }
-        let sandbox_command = format!("{proxy_prefix}{command}");
+        let sandbox_command = format!("{container_shim_prefix}{proxy_prefix}{command}");
         let mut receipt = if proxy_block_msg.is_some() && self.real_bash {
             let msg = proxy_block_msg.unwrap_or_default();
             let host_short: String = command.chars().take(120).collect();
@@ -1013,7 +1025,8 @@ impl AgentToolExecutor {
             )
             .await
         } else if self.real_bash {
-            let exec_args = json!({ "command": command, "timeout_s": timeout_s, "env": Value::Object(proxy_env_obj) });
+            let host_command = format!("{local_shim_prefix}{command}");
+            let exec_args = json!({ "command": host_command, "timeout_s": timeout_s, "env": Value::Object(proxy_env_obj) });
             // 底层执行器只接受工具名 `bash`（bash 工具与自定义 command/script 工具共用真实 shell），
             // 回执工具名恢复为调用方工具名（自定义工具审计/追踪保留原名）。
             BashExecutor::new(&self.workdir)
@@ -1399,13 +1412,10 @@ impl AgentToolExecutor {
         }
         // 蜜罐反制防线：外部工具命令同样要过静态高危执行形态检测
         self.honey_guard(command, None).map_err(|(_, msg)| msg)?;
-        let ua = self
-            .state
-            .settings
-            .lock()
-            .get("biz.opsec.user_agent")
-            .cloned()
-            .unwrap_or_default();
+        let ua = {
+            let s = self.state.settings.lock();
+            crate::opsec::unified_user_agent(&s)
+        };
         let (mut cmd, _, _) = crate::opsec::normalize_command(command, &ua);
         // 硬约束：curl -d JSON 缺 Content-Type 时自动补齐，避免 415 被兜底成“操作失败”。
         let (cmd_ct, ct_changed) = crate::opsec::normalize_curl_json_header(&cmd);
@@ -2089,7 +2099,7 @@ impl AgentToolExecutor {
             .unwrap_or(true);
         let mobile_flags = if iphone_mode {
             format!(
-                " --user-agent={} --force-device-scale-factor=3 --touch-events=enabled --disable-features=UserAgentClientHint",
+                " --user-agent={} --accept-lang=en-US --lang=en-US --force-device-scale-factor=3 --touch-events=enabled --disable-features=UserAgentClientHint",
                 shell_quote(ruoyi_domain::opsec_audit::IPHONE_SAFARI_UA)
             )
         } else {
@@ -4471,13 +4481,10 @@ impl AgentToolExecutor {
             ));
         }
         // 与同步 bash 保持一致：统一 UA + 横向 OPSEC 执行适配
-        let ua = self
-            .state
-            .settings
-            .lock()
-            .get("biz.opsec.user_agent")
-            .cloned()
-            .unwrap_or_default();
+        let ua = {
+            let s = self.state.settings.lock();
+            crate::opsec::unified_user_agent(&s)
+        };
         let (normalized, _, _) = crate::opsec::normalize_command(&command, &ua);
         command = normalized;
         // 硬约束：curl -d JSON 缺 Content-Type 时自动补齐（与同步 bash 一致）。
@@ -4510,8 +4517,29 @@ impl AgentToolExecutor {
             // 沙箱模式：写脚本到任务工作目录（容器内 /workspace 可见），在容器内 nohup 后台执行
             let script_name = job_name.replace(".log", ".sh");
             let script_host = jobs_dir.join(&script_name);
-            std::fs::write(&script_host, format!("#!/bin/bash\n{command}\n"))
-                .map_err(|e| format!("写入作业脚本失败: {e}"))?;
+            // 后台作业同样携带统一 RECON_UA 与 bash 身份 shim（/workspace 挂载目录在容器内可见）。
+            let job_prefix = {
+                let s = self.state.settings.lock();
+                let p = s
+                    .get("biz.opsec.http_profile")
+                    .map(|v| v.trim())
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or("iphone_safari");
+                if p.eq_ignore_ascii_case("iphone_safari")
+                    && s.get("biz.opsec.identity_enabled")
+                        .map(|v| v != "false")
+                        .unwrap_or(true)
+                {
+                    crate::opsec_shim::bash_identity_prefix(&self.workdir, true, &ua)
+                } else {
+                    format!("export RECON_UA='{}'; ", ua.replace('\'', "'\\''"))
+                }
+            };
+            std::fs::write(
+                &script_host,
+                format!("#!/bin/bash\n{job_prefix}\n{command}\n"),
+            )
+            .map_err(|e| format!("写入作业脚本失败: {e}"))?;
             let in_script = format!(
                 "{}/jobs/{}",
                 crate::sandbox::WORKDIR_IN_CONTAINER,
@@ -4914,17 +4942,28 @@ impl AgentToolExecutor {
         scope_guard_paced(&self.state, self.task_id, url)
             .await
             .map_err(|e| e.msg)?;
-        let client = reqwest::Client::builder()
+        // 直连目标拉取 JS / sourcemap 必须带统一 UA 与 Safari Accept 头（避免 0 UA 的裸 reqwest 脚本特征），
+        // 并复用任务出口代理；因 JS 审计需要 >64KB 正文（send_http 上限 64KB），这里保留 reqwest 直读但补齐档位头。
+        let mut b = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(12))
             .redirect(reqwest::redirect::Policy::limited(3))
-            .build()
-            .map_err(|e| e.to_string())?;
+            .default_headers(crate::opsec::current_profile_header_map())
+            .danger_accept_invalid_certs(true);
+        if let Ok(Some(p)) = crate::routes::tools::pick_proxy(&self.state) {
+            if !p.trim().is_empty() {
+                if let Ok(proxy) = reqwest::Proxy::all(p.trim()) {
+                    b = b.proxy(proxy);
+                }
+            }
+        }
+        let client = b.build().map_err(|e| e.to_string())?;
         let resp = client
             .get(url)
             .send()
             .await
             .map_err(|e| format!("请求失败: {e}"))?;
-        let text = resp.text().await.map_err(|e| e.to_string())?;
+        let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+        let text = String::from_utf8_lossy(&bytes).to_string();
         Ok(crate::context::truncate_bytes(&text, max_bytes))
     }
 
@@ -5655,13 +5694,10 @@ impl AgentToolExecutor {
             .map(|v| v != "false")
             .unwrap_or(true);
         if opsec_enabled {
-            let ua = self
-                .state
-                .settings
-                .lock()
-                .get("biz.opsec.user_agent")
-                .cloned()
-                .unwrap_or_default();
+            let ua = {
+                let s = self.state.settings.lock();
+                crate::opsec::unified_user_agent(&s)
+            };
             let (normalized, changed, scanner) = crate::opsec::normalize_command(&cmd_final, &ua);
             if changed {
                 let scanner_name = scanner.unwrap_or_default();

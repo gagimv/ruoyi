@@ -38,6 +38,7 @@ pub mod llmguard;
 pub mod mcp;
 pub mod mitm;
 pub mod opsec;
+pub mod opsec_shim;
 pub mod planner_todo;
 pub mod redact;
 pub mod report_docx;

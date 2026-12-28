@@ -33,6 +33,7 @@ impl Metrics {
             by_status: Mutex::new(HashMap::new()),
             client: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(3))
+                .user_agent(ruoyi_domain::opsec_audit::IPHONE_SAFARI_UA)
                 .build()
                 .unwrap_or_default(),
         }

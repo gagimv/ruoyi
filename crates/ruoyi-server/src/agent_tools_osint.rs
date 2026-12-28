@@ -494,18 +494,18 @@ async fn sherlock_check_site(
     } else {
         no_redirect_client
     };
-    let mut headers = reqwest::header::HeaderMap::new();
-    if let Ok(ua) = reqwest::header::HeaderValue::from_str(SHERLOCK_UA) {
-        headers.insert(reqwest::header::USER_AGENT, ua);
-    }
+    // 5 个内置站点（含 Wikipedia 的 Sherlock (...) 工具 UA、Windows Chrome UA 等）在 site.headers 自带 User-Agent，
+    // 必须跳过站点自带 UA 并统一走当前 HTTP 身份档位钩子补齐 Accept/Accept-Language，杜绝工具指纹 UA 外泄。
+    let mut hvec: Vec<(String, String)> = vec![("User-Agent".to_string(), SHERLOCK_UA.to_string())];
     for (k, v) in &site.headers {
-        if let (Ok(name), Ok(val)) = (
-            reqwest::header::HeaderName::from_bytes(k.as_bytes()),
-            reqwest::header::HeaderValue::from_str(v),
-        ) {
-            headers.insert(name, val);
+        let lk = k.to_ascii_lowercase();
+        if lk == "user-agent" || lk.starts_with("sec-ch-ua") {
+            continue;
         }
+        hvec.push((k.clone(), v.clone()));
     }
+    crate::opsec::http_identity_hook(&mut hvec);
+    let headers = crate::opsec::to_reqwest_header_map(&hvec);
     let req_method = match method.as_str() {
         "HEAD" => reqwest::Method::HEAD,
         "POST" => reqwest::Method::POST,
@@ -2589,7 +2589,7 @@ impl AgentToolExecutor {
                 }
                 let req = client
                     .get(&url)
-                    .header(reqwest::header::USER_AGENT, SHERLOCK_UA);
+                    .headers(crate::opsec::current_profile_header_map());
                 match req.send().await {
                     Ok(resp) => {
                         let status = resp.status().as_u16() as i64;

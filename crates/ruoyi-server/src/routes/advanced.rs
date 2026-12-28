@@ -1089,19 +1089,39 @@ pub async fn finding_retest(
         .build()
         .map_err(|e| ApiError::error(e.to_string()))?;
     let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
-    let mut req = client.request(m, url);
+    let mut replay_headers: Vec<(String, String)> = Vec::new();
     if let Some(hs) = tr["req_headers"]
         .as_str()
         .and_then(|s| serde_json::from_str::<Value>(s).ok())
     {
         if let Some(obj) = hs.as_object() {
             for (k, v) in obj {
+                // 过滤逐跳与长度/宿主头，避免重放历史 Content-Length/Host/Connection 导致协议错包；
+                // 交由统一身份钩子按当前档位规范化 UA / Accept / Sec-Fetch 等指纹头。
+                let lk = k.to_ascii_lowercase();
+                if matches!(
+                    lk.as_str(),
+                    "host"
+                        | "content-length"
+                        | "connection"
+                        | "transfer-encoding"
+                        | "keep-alive"
+                        | "proxy-connection"
+                        | "upgrade"
+                        | "http2-settings"
+                ) {
+                    continue;
+                }
                 if let Some(vs) = v.as_str() {
-                    req = req.header(k, vs);
+                    replay_headers.push((k.clone(), vs.to_string()));
                 }
             }
         }
     }
+    crate::opsec::http_identity_hook(&mut replay_headers);
+    let mut req = client
+        .request(m, url)
+        .headers(crate::opsec::to_reqwest_header_map(&replay_headers));
     let body = tr["req_body"].as_str().unwrap_or("");
     if !body.is_empty() {
         req = req.body(body.to_string());

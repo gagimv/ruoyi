@@ -2647,6 +2647,7 @@ pub async fn vulnintel_epss_import(
     } else if !url.is_empty() {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(120))
+            .user_agent(ruoyi_domain::opsec_audit::IPHONE_SAFARI_UA)
             .build()
             .map_err(|e| ApiError::error(e.to_string()))?;
         let bytes = client
@@ -2712,6 +2713,7 @@ pub async fn vulnintel_pocs_import(
     } else if !url.is_empty() {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(20))
+            .user_agent(ruoyi_domain::opsec_audit::IPHONE_SAFARI_UA)
             .build()
             .map_err(|e| ApiError::error(e.to_string()))?;
         let v: Value = client

@@ -563,10 +563,12 @@ pub async fn mcp_test(
     let (status, tools, detail) = if transport == "http" && !url.is_empty() {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(8))
+            .user_agent(ruoyi_domain::opsec_audit::IPHONE_SAFARI_UA)
             .build()
             .map_err(|e| ApiError::error(e.to_string()))?;
         let mut req = client
             .post(&url)
+            .header("Accept", "application/json, text/event-stream")
             .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }));
         if let Ok(Value::Object(map)) =
             serde_json::from_str::<Value>(row["headers"].as_str().unwrap_or("{}"))
@@ -1212,6 +1214,7 @@ pub(crate) async fn send_notify(
     };
     let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(5))
+        .user_agent(ruoyi_domain::opsec_audit::IPHONE_SAFARI_UA)
         .build()
     {
         Ok(c) => c,
@@ -3385,6 +3388,7 @@ pub async fn assetsync_test(
     }
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
+        .user_agent(ruoyi_domain::opsec_audit::IPHONE_SAFARI_UA)
         .build()
         .map_err(|e| ApiError::error(e.to_string()))?;
     let started = std::time::Instant::now();
@@ -3489,6 +3493,7 @@ pub async fn assetsync_sync(
     }
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
+        .user_agent(ruoyi_domain::opsec_audit::IPHONE_SAFARI_UA)
         .build()
         .map_err(|e| ApiError::error(e.to_string()))?;
     let now = now_string();

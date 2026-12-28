@@ -298,6 +298,7 @@ async fn oidc_discovery(state: &AppState, cfg: &OidcConfig) -> Result<Value, Api
     let url = format!("{}/.well-known/openid-configuration", cfg.issuer);
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(8))
+        .user_agent(ruoyi_domain::opsec_audit::IPHONE_SAFARI_UA)
         .build()
         .map_err(|e| ApiError::error(e.to_string()))?;
     let resp = client
@@ -382,6 +383,7 @@ pub async fn oidc_callback(
     let token_endpoint = disc["token_endpoint"].as_str().unwrap_or("");
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
+        .user_agent(ruoyi_domain::opsec_audit::IPHONE_SAFARI_UA)
         .build()
         .map_err(|e| ApiError::error(e.to_string()))?;
     let resp = client

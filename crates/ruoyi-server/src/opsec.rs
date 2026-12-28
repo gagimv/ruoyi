@@ -62,6 +62,59 @@ pub fn http_identity_hook(headers: &mut Vec<(String, String)>) {
     ruoyi_domain::opsec_audit::apply_http_profile(&cfg.0, &cfg.1, headers);
 }
 
+/// 与 `http_profile` 对齐的统一 UA：iphone_safari 档位恒用内置 Safari UA，忽略其它渠道配置的 `user_agent`。
+pub fn unified_user_agent(settings: &std::collections::HashMap<String, String>) -> String {
+    let profile = settings
+        .get("biz.opsec.http_profile")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("iphone_safari");
+    if profile.eq_ignore_ascii_case("iphone_safari") {
+        return DEFAULT_USER_AGENT.to_string();
+    }
+    let cfg = settings
+        .get("biz.opsec.user_agent")
+        .map(|s| s.trim())
+        .unwrap_or("");
+    if cfg.is_empty() {
+        DEFAULT_USER_AGENT.to_string()
+    } else {
+        cfg.to_string()
+    }
+}
+
+/// 把 `headers`（小写/原大小写键值对）转成 reqwest `HeaderMap`（忽略非法头名/头值）。
+pub fn to_reqwest_header_map(headers: &[(String, String)]) -> reqwest::header::HeaderMap {
+    let mut hm = reqwest::header::HeaderMap::new();
+    for (k, v) in headers {
+        if let (Ok(name), Ok(val)) = (
+            reqwest::header::HeaderName::from_bytes(k.as_bytes()),
+            reqwest::header::HeaderValue::from_str(v),
+        ) {
+            hm.insert(name, val);
+        }
+    }
+    hm
+}
+
+/// 供未走 `send_http` 的 reqwest 直连点使用：按当前已热同步的 HTTP 身份档位生成完整请求头，
+/// 确保任何出站请求都不会出现“0 User-Agent”或缺 `Accept`/`Accept-Language` 的脚本裸奔形态。
+pub fn current_profile_header_map() -> reqwest::header::HeaderMap {
+    let cfg = http_identity_runtime()
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| ("iphone_safari".to_string(), DEFAULT_USER_AGENT.to_string()));
+    let mut headers: Vec<(String, String)> = Vec::new();
+    ruoyi_domain::opsec_audit::apply_http_profile(&cfg.0, &cfg.1, &mut headers);
+    if !headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("User-Agent"))
+    {
+        headers.push(("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string()));
+    }
+    to_reqwest_header_map(&headers)
+}
+
 /// 支持 `-H 'User-Agent: ...'` 的扫描器（按词边界匹配）。
 const SCANNERS_H: &[&str] = &[
     "sqlmap",
@@ -262,23 +315,45 @@ fn inject_segment(seg: &str, ua: &str) -> Option<(String, String)> {
         || lower_word == "wget"
         || lower_word == ARJUN
         || SCANNERS_H.contains(&lower_word.as_str());
-    if is_network_tool {
-        let has_explicit_ua = lower.contains("user-agent")
-            || lower.contains("--user-agent")
-            || regex_has_short_a(seg);
-        if has_explicit_ua {
-            // 全量统一策略：所有显式 UA（不只是已知工具指纹）一律改写为平台 iPhone Safari UA。
-            let sanitized = rewrite_ua_flags(seg, ua);
-            if sanitized != seg {
-                return Some((sanitized, lower_word));
-            }
-            return None;
-        }
-    } else {
+    if !is_network_tool {
         return None;
     }
+
+    // curl 浏览器一致性头：未显式给出 Accept / Accept-Language 时补齐（插入命令词之后，不落在重定向外）。
+    let curl_extra_hdrs = if lower_word == "curl" {
+        let mut s = String::new();
+        if !lower.contains("accept:") {
+            s.push_str(&format!(
+                " -H {}",
+                shell_quote(&format!("Accept: {DEFAULT_ACCEPT}"))
+            ));
+        }
+        if !lower.contains("accept-language:") {
+            s.push_str(&format!(
+                " -H {}",
+                shell_quote(&format!("Accept-Language: {DEFAULT_ACCEPT_LANGUAGE}"))
+            ));
+        }
+        s
+    } else {
+        String::new()
+    };
+
+    let has_explicit_ua = lower.contains("user-agent") || regex_has_short_a(seg);
+    if has_explicit_ua {
+        // 修复显式 UA 早退漏补头：改写 UA 的同时一并补齐缺失的 Accept / Accept-Language。
+        let merged = format!(
+            "{}{}{}",
+            &seg[..token_end],
+            curl_extra_hdrs,
+            &seg[token_end..]
+        );
+        let sanitized = rewrite_ua_flags(&merged, ua);
+        return Some((sanitized, lower_word));
+    }
+
     let injection = if lower_word == "curl" {
-        format!(" -A {}", shell_quote(ua))
+        format!(" -A {}{}", shell_quote(ua), curl_extra_hdrs)
     } else if lower_word == "wget" {
         format!(" --user-agent={}", shell_quote(ua))
     } else if lower_word == ARJUN {
@@ -293,24 +368,10 @@ fn inject_segment(seg: &str, ua: &str) -> Option<(String, String)> {
     } else {
         return None;
     };
-    let mut new_seg = String::with_capacity(seg.len() + injection.len() + 120);
+    let mut new_seg = String::with_capacity(seg.len() + injection.len() + 32);
     new_seg.push_str(&seg[..token_end]);
     new_seg.push_str(&injection);
     new_seg.push_str(&seg[token_end..]);
-    if lower_word == "curl" {
-        if !lower.contains("accept:") && !lower.contains("--header") {
-            new_seg.push_str(&format!(
-                " -H {}",
-                shell_quote(&format!("Accept: {DEFAULT_ACCEPT}"))
-            ));
-        }
-        if !lower.contains("accept-language:") {
-            new_seg.push_str(&format!(
-                " -H {}",
-                shell_quote(&format!("Accept-Language: {DEFAULT_ACCEPT_LANGUAGE}"))
-            ));
-        }
-    }
     Some((new_seg, lower_word))
 }
 
@@ -321,35 +382,25 @@ fn regex_has_short_a(command: &str) -> bool {
     re.is_match(command)
 }
 
-/// 把命令段中所有 `-A` / `--user-agent` / `-H 'User-Agent: ...'` 的 UA 值统一替换为平台 UA。
+/// 把命令段中所有 `-A` / `--user-agent` / `User-Agent:` 的 UA 值统一替换为平台 UA。
+/// 单次正则替换（不把已替换进去的含空格 UA 再扫一遍），并覆盖无引号空格分隔的 `--user-agent MyUA`。
 fn rewrite_ua_flags(seg: &str, ua: &str) -> String {
-    static RE_HDR: OnceLock<Regex> = OnceLock::new();
-    static RE_A_SQ: OnceLock<Regex> = OnceLock::new();
-    static RE_A_DQ: OnceLock<Regex> = OnceLock::new();
-    static RE_LU_SQ: OnceLock<Regex> = OnceLock::new();
-    static RE_LU_DQ: OnceLock<Regex> = OnceLock::new();
-    static RE_LU_RAW: OnceLock<Regex> = OnceLock::new();
-    static RE_A_RAW: OnceLock<Regex> = OnceLock::new();
-
-    let mut s = seg.to_string();
-    let replace_rules: [(&OnceLock<Regex>, &str); 7] = [
-        (&RE_HDR, r#"(?i)(User-Agent:[ \t]*)([^'"\r\n]+)"#),
-        (&RE_A_SQ, r#"((?:^|\s)-A[ \t]+)'([^']*)'"#),
-        (&RE_A_DQ, r#"((?:^|\s)-A[ \t]+)"([^"]*)""#),
-        (&RE_LU_SQ, r#"(?i)(--user-agent(?:=|[ \t]+))'([^']*)'"#),
-        (&RE_LU_DQ, r#"(?i)(--user-agent(?:=|[ \t]+))"([^"]*)""#),
-        (&RE_LU_RAW, r#"(?i)(--user-agent=)([^'"\s]+)"#),
-        (&RE_A_RAW, r#"((?:^|\s)-A[ \t]+)([^'"\s]+)"#),
-    ];
-    for (slot, pat) in replace_rules {
-        let re = slot.get_or_init(|| Regex::new(pat).expect("ua sanitize regex"));
-        s = re
-            .replace_all(&s, |caps: &regex::Captures<'_>| {
-                format!("{}{}", &caps[1], ua)
-            })
-            .to_string();
-    }
-    s
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(User-Agent:[ \t]*)([^'"\r\n]+)|((?:^|\s)(?:-A|--user-agent)(?:[ \t]+|=))[ \t]*(?:'[^']*'|"[^"]*"|[^\s'"]+)"#,
+        )
+        .expect("ua rewrite regex")
+    });
+    re.replace_all(seg, |caps: &regex::Captures<'_>| {
+        if let Some(h) = caps.get(1) {
+            format!("{}{}", h.as_str(), ua)
+        } else {
+            let prefix = caps.get(3).map(|m| m.as_str()).unwrap_or("");
+            format!("{}{}", prefix, shell_quote(ua))
+        }
+    })
+    .to_string()
 }
 
 fn shell_quote(s: &str) -> String {
@@ -524,5 +575,58 @@ mod tests {
         assert!(changed2);
         assert!(!out2.contains("MyInternalClient"), "{out2}");
         assert_eq!(out2.matches("Mozilla/5.0").count(), 2, "{out2}");
+    }
+
+    #[test]
+    fn explicit_ua_curl_still_gets_accept_and_unquoted_long_ua_rewritten() {
+        // 显式带 UA 的 curl 不再因早退漏掉 Accept / Accept-Language
+        let (out, changed, _) = normalize_command(
+            "curl -s --user-agent MyUA http://127.0.0.1/api > body.txt",
+            "",
+        );
+        assert!(changed);
+        assert!(!out.contains("MyUA"), "{out}");
+        assert!(out.contains(DEFAULT_USER_AGENT), "{out}");
+        assert!(out.contains("Accept: text/html"), "{out}");
+        assert!(out.contains("Accept-Language:"), "{out}");
+        assert!(out.contains("> body.txt"), "{out}");
+        // UA 引号包裹，空格完整保留不被二次正则截断
+        assert_eq!(out.matches(DEFAULT_USER_AGENT).count(), 1, "{out}");
+
+        // 已手填平台 UA 的 curl 也补齐缺失 Accept / Accept-Language
+        let (out2, ch2, _) = normalize_command(
+            &format!("curl -s -A '{}' http://127.0.0.1/", DEFAULT_USER_AGENT),
+            "",
+        );
+        assert!(ch2);
+        assert!(out2.contains("Accept-Language:"), "{out2}");
+        assert!(out2.contains("Accept: text/html"), "{out2}");
+        assert_eq!(out2.matches(DEFAULT_USER_AGENT).count(), 1, "{out2}");
+
+        // 用户自带 --header 'X-Token: 1'（无 Accept）时同样补 Accept
+        let (out3, _, _) = normalize_command("curl -H 'X-Token: 1' http://127.0.0.1/a", "");
+        assert!(out3.contains("Accept: text/html"), "{out3}");
+    }
+
+    #[test]
+    fn unified_user_agent_and_current_profile_header_map_follow_profile() {
+        let mut m = std::collections::HashMap::new();
+        m.insert("biz.opsec.http_profile".into(), "iphone_safari".into());
+        m.insert("biz.opsec.user_agent".into(), "OtherAgent/9".into());
+        assert_eq!(unified_user_agent(&m), DEFAULT_USER_AGENT);
+
+        sync_http_identity_from_map(&m);
+        let hm = current_profile_header_map();
+        assert_eq!(
+            hm.get("user-agent").and_then(|v| v.to_str().ok()),
+            Some(DEFAULT_USER_AGENT)
+        );
+        assert!(hm.get("accept").is_some());
+        assert!(hm.get("accept-language").is_some());
+        assert!(hm.get("sec-ch-ua").is_none());
+        assert!(hm.get("connection").is_none());
+
+        // 还原默认运行时状态
+        sync_http_identity_from_map(&std::collections::HashMap::new());
     }
 }
