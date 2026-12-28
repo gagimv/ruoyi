@@ -1,0 +1,217 @@
+{
+ "source": "ThreatDefence/agentic-attack-detections (MIT License, (c) ThreatDefence) lab/tls-fingerprints/fingerprints.csv",
+ "note": "Reference TLS ClientHello measurements of client libraries, NOT framework-specific indicators. Rust reqwest/rustls JA4 values were not measured upstream.",
+ "families": [
+  {
+   "family": "Python default (requests, httpx, aiohttp, urllib)",
+   "stack": "Python",
+   "clients": [
+    "Anthropic SDK",
+    "OpenAI SDK",
+    "aiohttp",
+    "httpx",
+    "httpx with http2=True",
+    "requests on urllib3 2",
+    "urllib"
+   ],
+   "tlsLibraries": [
+    "OpenSSL 3.5.7",
+    "OpenSSL 3.0.11, 3.0.13, 3.0.15"
+   ],
+   "alpns": [
+    "http/1.1",
+    "http/1.1,h2"
+   ],
+   "defaultUserAgents": [
+    "Anthropic/Python <version>",
+    "OpenAI/Python <version>",
+    "Python/<version> aiohttp/<version>",
+    "python-httpx/<version>"
+   ],
+   "ja4": [
+    "t13d1712h1_ab0a1bf427ad_8e6e362c5eac",
+    "t13d1812h1_85036bcba153_d41ae481755e",
+    "t13d171100_ab0a1bf427ad_8e6e362c5eac",
+    "t13d181100_85036bcba153_d41ae481755e"
+   ],
+   "rowCount": 16,
+   "ja4Count": 8
+  },
+  {
+   "family": "OpenSSL default (curl)",
+   "stack": "Python",
+   "clients": [
+    "Anthropic SDK",
+    "OpenAI SDK",
+    "aiohttp",
+    "httpx",
+    "httpx with http2=True",
+    "requests on urllib3 2",
+    "urllib",
+    "curl"
+   ],
+   "tlsLibraries": [
+    "OpenSSL 1.1.1m",
+    "OpenSSL 3.0.13"
+   ],
+   "alpns": [
+    "http/1.1",
+    "http/1.1,h2",
+    "h2,http/1.1"
+   ],
+   "defaultUserAgents": [
+    "Anthropic/Python <version>",
+    "OpenAI/Python <version>",
+    "Python/<version> aiohttp/<version>",
+    "python-httpx/<version>"
+   ],
+   "ja4": [
+    "t13d3112h1_e8f1e7e78f70_24695f2957a7",
+    "t13d3112h1_e8f1e7e78f70_d41ae481755e",
+    "t13d311100_e8f1e7e78f70_24695f2957a7",
+    "t13d311100_e8f1e7e78f70_d41ae481755e"
+   ],
+   "rowCount": 18,
+   "ja4Count": 9
+  },
+  {
+   "family": "Python urllib3 1.x (older requests and httpx)",
+   "stack": "Python",
+   "clients": [
+    "Anthropic SDK",
+    "OpenAI SDK",
+    "httpx",
+    "httpx with http2=True",
+    "requests on urllib3 1"
+   ],
+   "tlsLibraries": [
+    "OpenSSL 3.5.7",
+    "OpenSSL 1.1.1m",
+    "OpenSSL 3.0.11, 3.0.13, 3.0.15"
+   ],
+   "alpns": [
+    "http/1.1",
+    "http/1.1,h2"
+   ],
+   "defaultUserAgents": [
+    "Anthropic/Python <version>",
+    "OpenAI/Python <version>",
+    "python-httpx/<version>",
+    "python-requests/<version>"
+   ],
+   "ja4": [
+    "t13d3613h1_bcee18a5b459_89ab6efea773",
+    "t13d4313h1_c7886603b240_550dd089df7a",
+    "t13d4313h1_c7886603b240_d339722ba4af",
+    "t13d3612h1_bcee18a5b459_882d495ac381"
+   ],
+   "rowCount": 15,
+   "ja4Count": 6
+  },
+  {
+   "family": "Go crypto/tls (net/http)",
+   "stack": "Go",
+   "clients": [
+    "net/http"
+   ],
+   "tlsLibraries": [
+    "Go crypto/tls"
+   ],
+   "alpns": [
+    "h2,http/1.1"
+   ],
+   "defaultUserAgents": [
+    "Go-http-client/<version>"
+   ],
+   "ja4": [
+    "t13d1311h2_f57a46bbacb6_e7c285222651",
+    "t13d1312h2_f57a46bbacb6_ab7e3b40a677",
+    "t13d1312h2_f57a46bbacb6_f50d94e863eb",
+    "t13d1411h2_cbb2034c60b8_e7c285222651"
+   ],
+   "rowCount": 7,
+   "ja4Count": 5
+  },
+  {
+   "family": "Node.js (https, fetch, axios)",
+   "stack": "Node.js",
+   "clients": [
+    "axios",
+    "fetch (undici)",
+    "https module"
+   ],
+   "tlsLibraries": [
+    "OpenSSL 3.5.9",
+    "OpenSSL 3.0.16, 3.0.19"
+   ],
+   "alpns": [
+    "http/1.1"
+   ],
+   "defaultUserAgents": [
+    "axios/<version>",
+    "node"
+   ],
+   "ja4": [
+    "t13d521100_b262b3658495_8e6e362c5eac",
+    "t13d5212h1_b262b3658495_8e6e362c5eac",
+    "t13d5911h1_a33745022dd6_1f22a2ca17c4",
+    "t13d591000_a33745022dd6_1f22a2ca17c4"
+   ],
+   "rowCount": 5,
+   "ja4Count": 4
+  },
+  {
+   "family": "Browser impersonation (for contrast)",
+   "stack": "Browser impersonation (for contrast)",
+   "clients": [
+    "curl_cffi copying Chrome",
+    "curl_cffi, no browser profile"
+   ],
+   "tlsLibraries": [
+    "OpenSSL 1.1.1m",
+    "OpenSSL 3.0.11, 3.0.13, 3.0.15, 3.5.7"
+   ],
+   "alpns": [
+    "h2,http/1.1"
+   ],
+   "defaultUserAgents": [
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36"
+   ],
+   "ja4": [
+    "t13d1516h2_8daaf6152771_d8a2da3f94cd",
+    "t13d1517h2_8daaf6152771_cb7bf5808d99",
+    "t13d2712h2_b4f9224df7c1_cbb9361b6bf9",
+    "t13d2812h2_257f3020b3a2_cbb9361b6bf9"
+   ],
+   "rowCount": 4,
+   "ja4Count": 4
+  },
+  {
+   "family": "Chromium (browser, for contrast)",
+   "stack": "Chromium (browser, for contrast)",
+   "clients": [
+    "headless shell",
+    "new headless mode"
+   ],
+   "tlsLibraries": [
+    "BoringSSL (Chromium 158.0.8127.36)"
+   ],
+   "alpns": [
+    "h2,http/1.1"
+   ],
+   "defaultUserAgents": [
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.8127.36 Safari/537.36",
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36",
+    "handshake not completed"
+   ],
+   "ja4": [
+    "t13d1516h2_8daaf6152771_806a8c22fdea",
+    "t13d1516h2_8daaf6152771_447d952d5833",
+    "t13d1517h2_8daaf6152771_fcc6299d5175"
+   ],
+   "rowCount": 3,
+   "ja4Count": 3
+  }
+ ]
+}

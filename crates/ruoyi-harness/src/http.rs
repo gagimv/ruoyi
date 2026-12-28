@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 // 或 set_host_min_interval_ms 调整（0 = 关闭）。
 
 static HOST_MIN_INTERVAL_MS: AtomicU64 = AtomicU64::new(300);
+static HOST_JITTER_PCT: AtomicU64 = AtomicU64::new(35);
+static JITTER_COUNTER: AtomicU64 = AtomicU64::new(0);
 static HOST_RATE_INIT: OnceLock<()> = OnceLock::new();
 static HOST_RATE_LAST: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
 
@@ -31,12 +33,54 @@ fn init_host_interval_from_env() {
                 HOST_MIN_INTERVAL_MS.store(ms, Ordering::Relaxed);
             }
         }
+        if let Ok(v) = std::env::var("RUOYI_HTTP_JITTER_PCT") {
+            if let Ok(p) = v.trim().parse::<u64>() {
+                HOST_JITTER_PCT.store(p.min(80), Ordering::Relaxed);
+            }
+        }
     });
 }
 
 /// 调整全局每 host 最小间隔（毫秒）；0 表示关闭限速。
 pub fn set_host_min_interval_ms(ms: u64) {
     HOST_MIN_INTERVAL_MS.store(ms, Ordering::Relaxed);
+}
+
+/// 调整限速间隔的正向抖动百分比（0..=80，默认 35）。抖动只会增加间隔，不突破最小间隔硬约束。
+pub fn set_host_jitter_pct(pct: u64) {
+    HOST_JITTER_PCT.store(pct.min(80), Ordering::Relaxed);
+}
+
+pub fn host_jitter_pct() -> u64 {
+    init_host_interval_from_env();
+    HOST_JITTER_PCT.load(Ordering::Relaxed)
+}
+
+/// 计算带正向随机抖动的间隔毫秒数：始终落在 `[base_ms, base_ms + base_ms*jitter_pct/100]` 区间内。
+/// 平均间隔 ≥ base_ms（平均速率 ≤ 配置上限），相邻间隔不再恒等（消除节拍式 metronomic 特征）。
+pub fn jitter_delta_ms(base_ms: u64, jitter_pct: u64, random_u64: u64) -> u64 {
+    let jp = jitter_pct.min(80);
+    let span = base_ms.saturating_mul(jp) / 100;
+    let extra = if span == 0 {
+        0
+    } else {
+        random_u64 % (span + 1)
+    };
+    base_ms.saturating_add(extra)
+}
+
+fn next_jitter_rand(host: &str) -> u64 {
+    // SplitMix64 混合单调纳秒时钟、原子序号与 host 哈希，无需引入 rand crate。
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut z = nanos
+        ^ JITTER_COUNTER.fetch_add(0x9e3779b97f4a7c15, Ordering::Relaxed)
+        ^ (host.len() as u64).wrapping_mul(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+    z ^ (z >> 31)
 }
 
 pub fn host_min_interval_ms() -> u64 {
@@ -85,8 +129,10 @@ pub async fn host_wait_url(url: &str) {
             map.retain(|_, t| *t + interval > now);
         }
         let now = Instant::now();
+        let delta_ms = jitter_delta_ms(interval_ms, host_jitter_pct(), next_jitter_rand(&host));
+        let delta = Duration::from_millis(delta_ms);
         let next = match map.get(&host) {
-            Some(last) => (*last + interval).max(now),
+            Some(last) => (*last + delta).max(now),
             None => now,
         };
         map.insert(host, next);
@@ -375,6 +421,25 @@ fn urlencode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jitter_delta_never_below_minimum_and_varies() {
+        let base = 300;
+        let jp = 35;
+        let max = base + base * jp / 100;
+        let mut seen = std::collections::HashSet::new();
+        for i in 0..500u64 {
+            let d = jitter_delta_ms(base, jp, i.wrapping_mul(0x9e3779b97f4a7c15));
+            assert!(d >= base && d <= max, "delta {d} outside [{base}, {max}]");
+            seen.insert(d);
+        }
+        assert!(
+            seen.len() > 50,
+            "jitter should produce diverse intervals, got {}",
+            seen.len()
+        );
+        assert_eq!(jitter_delta_ms(base, 0, 12345), base);
+    }
 
     #[test]
     fn proxy_failure_signatures() {

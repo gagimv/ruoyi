@@ -19,12 +19,15 @@ pub mod capabilities;
 pub mod cold_digest;
 pub mod context;
 pub mod datakey;
+pub mod det_replay;
+pub mod det_sync;
 pub mod engine;
 pub mod enterprise_auth;
 pub mod expert;
 pub mod gateway;
 pub mod hexbrain_sync;
 pub mod honeyguard;
+pub mod honeyguard_guard;
 pub mod host_install;
 pub mod hostenv;
 pub mod lateral_opsec;
@@ -2149,6 +2152,29 @@ pub fn build_router(state: AppState) -> Router {
             "/business/hexbrain/sync/details-batch",
             post(routes::hexbrain::hb_sync_details_batch),
         )
+        // ---------- AI 攻防检测（AAD）与 OPSEC 自评 ----------
+        .route("/business/det/status", get(routes::det::det_status))
+        .route("/business/det/rules", get(routes::det::det_rules))
+        .route(
+            "/business/det/rule",
+            get(routes::det::det_rule_detail_query),
+        )
+        .route(
+            "/business/det/rules/{rule_uid}",
+            get(routes::det::det_rule_by_uid),
+        )
+        .route("/business/det/iocs", get(routes::det::det_iocs))
+        .route("/business/det/preview", post(routes::det::det_preview))
+        .route("/business/det/replay", post(routes::det::det_replay_run))
+        .route("/business/det/export", post(routes::det::det_export))
+        .route("/business/det/identify", post(routes::det::det_identify))
+        .route("/business/det/import", post(routes::det::det_import_custom))
+        .route("/business/det/sync", post(routes::det::det_sync_start))
+        .route(
+            "/business/det/sync/status",
+            get(routes::det::det_sync_status),
+        )
+        .route("/business/det/sync/stop", post(routes::det::det_sync_stop))
         // ---------- 专家 Agent 可见与点对点调用适配 ----------
         .route("/business/experts", get(routes::expert::experts_list))
         .route(

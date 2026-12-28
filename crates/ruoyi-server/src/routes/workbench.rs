@@ -2607,6 +2607,18 @@ const EDITABLE_KEYS: &[(&str, &str)] = &[
         "蜜罐防线动作（audit/ask/block，默认 block）",
     ),
     (
+        "biz.honeyguard.provenance_mode",
+        "Honeyguard v2 凭据来源溯源闸动作（audit/ask/block，默认 audit 灰度观察；ask/block 对蜜饵来源或跨主机复用凭据拦截或走审批）",
+    ),
+    (
+        "biz.opsec.http_profile",
+        "原生 http_request 请求头身份档位（inherit/browser_coherent/custom:<UA>，默认 inherit；显式传入的 User-Agent 永不覆盖）",
+    ),
+    (
+        "biz.opsec.http_jitter_pct",
+        "原生 HTTP 同主机请求间隔随机抖动百分比（0-80，默认 35，消除固定节拍特征且平均速率不超限）",
+    ),
+    (
         "biz.opsec.identity_enabled",
         "OPSEC 扫描器统一 UA 开关（true/false）",
     ),
@@ -2890,6 +2902,41 @@ pub async fn settings_put(
         if key == "biz.honeyguard.mode" && !matches!(sval.as_str(), "audit" | "ask" | "block") {
             return Err(ApiError::bad_request(
                 "biz.honeyguard.mode 仅支持 audit/ask/block",
+            ));
+        }
+        if key == "biz.honeyguard.provenance_mode"
+            && !matches!(sval.as_str(), "audit" | "ask" | "block")
+        {
+            return Err(ApiError::bad_request(
+                "biz.honeyguard.provenance_mode 仅支持 audit/ask/block",
+            ));
+        }
+        if key == "biz.opsec.http_profile" {
+            let ok = sval == "inherit"
+                || sval == "browser_coherent"
+                || sval
+                    .strip_prefix("custom:")
+                    .map(|u| {
+                        !u.trim().is_empty()
+                            && u.len() <= 512
+                            && !u.contains('\n')
+                            && !u.contains('\r')
+                    })
+                    .unwrap_or(false);
+            if !ok {
+                return Err(ApiError::bad_request(
+                    "biz.opsec.http_profile 仅支持 inherit / browser_coherent / custom:<UA>",
+                ));
+            }
+        }
+        if key == "biz.opsec.http_jitter_pct"
+            && sval
+                .parse::<i64>()
+                .map(|v| !(0..=80).contains(&v))
+                .unwrap_or(true)
+        {
+            return Err(ApiError::bad_request(
+                "biz.opsec.http_jitter_pct 需为 0-80 的整数",
             ));
         }
         if key == "biz.auto_gc.days"

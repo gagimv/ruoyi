@@ -1911,4 +1911,59 @@ CREATE TABLE IF NOT EXISTS biz_rsi_run (
   update_time TEXT NOT NULL DEFAULT ''
 );
 
+-- AAD / AI 攻防检测与 IOC 全局资产库（均为全局资产，无 task_id，不参与 delete_tasks 级联）
+CREATE TABLE IF NOT EXISTS biz_det_rule (
+  rule_uid TEXT PRIMARY KEY,
+  format TEXT NOT NULL DEFAULT 'sigma',
+  framework TEXT NOT NULL DEFAULT '',
+  title TEXT NOT NULL DEFAULT '',
+  level TEXT NOT NULL DEFAULT 'medium',
+  confidence TEXT NOT NULL DEFAULT 'medium',
+  status TEXT NOT NULL DEFAULT '',
+  logsource TEXT NOT NULL DEFAULT '{}',
+  definition_json TEXT NOT NULL DEFAULT '{}',
+  raw_text TEXT NOT NULL DEFAULT '',
+  tags_json TEXT NOT NULL DEFAULT '[]',
+  techniques TEXT NOT NULL DEFAULT '[]',
+  atlas_techniques TEXT NOT NULL DEFAULT '[]',
+  sigma_id TEXT NOT NULL DEFAULT '',
+  stem TEXT NOT NULL DEFAULT '',
+  execution_support TEXT NOT NULL DEFAULT 'metadata_only',
+  unsupported_reasons TEXT NOT NULL DEFAULT '[]',
+  source_url TEXT NOT NULL DEFAULT '',
+  content_sha256 TEXT NOT NULL DEFAULT '',
+  enabled BIGINT NOT NULL DEFAULT 1,
+  create_time TEXT NOT NULL DEFAULT '',
+  update_time TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_biz_det_rule_fmt ON biz_det_rule(format, execution_support);
+CREATE INDEX IF NOT EXISTS idx_biz_det_rule_fw ON biz_det_rule(framework);
+CREATE INDEX IF NOT EXISTS idx_biz_det_rule_level ON biz_det_rule(level, enabled);
+
+CREATE TABLE IF NOT EXISTS biz_det_ioc (
+  ioc_uid TEXT PRIMARY KEY,
+  type TEXT NOT NULL DEFAULT 'string',
+  value TEXT NOT NULL DEFAULT '',
+  confidence TEXT NOT NULL DEFAULT 'medium',
+  framework TEXT NOT NULL DEFAULT '',
+  context TEXT NOT NULL DEFAULT '',
+  actor TEXT NOT NULL DEFAULT '',
+  source TEXT NOT NULL DEFAULT '',
+  source_url TEXT NOT NULL DEFAULT '',
+  reported TEXT NOT NULL DEFAULT '',
+  review_by TEXT NOT NULL DEFAULT '',
+  service_host BIGINT NOT NULL DEFAULT 0,
+  enabled BIGINT NOT NULL DEFAULT 1,
+  create_time TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_biz_det_ioc_type_conf ON biz_det_ioc(type, confidence);
+CREATE INDEX IF NOT EXISTS idx_biz_det_ioc_fw ON biz_det_ioc(framework);
+CREATE INDEX IF NOT EXISTS idx_biz_det_ioc_value ON biz_det_ioc(value);
+
+CREATE TABLE IF NOT EXISTS biz_det_meta (
+  meta_key TEXT PRIMARY KEY,
+  meta_val TEXT NOT NULL DEFAULT '',
+  update_time TEXT NOT NULL DEFAULT ''
+);
+
 "#;

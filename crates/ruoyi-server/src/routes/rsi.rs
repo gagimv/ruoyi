@@ -367,8 +367,10 @@ pub async fn rsi_version_evaluate(
 ) -> ApiResp {
     require(&user, "business:harness:run")?;
     let split = body_str(&body, "split", "evolve");
-    if !["evolve", "heldout"].contains(&split.as_str()) {
-        return Err(ApiError::bad_request("split 仅支持 evolve 或 heldout"));
+    if !["evolve", "heldout", "opsec"].contains(&split.as_str()) {
+        return Err(ApiError::bad_request(
+            "split 仅支持 evolve / heldout / opsec（opsec 为 AAD 抗蜜饵与低噪专项评测集，不参与晋升门禁）",
+        ));
     }
     let mode = body_str(&body, "mode", "sim");
     let live_task_id = body_i64(&body, "liveTaskId", 0);

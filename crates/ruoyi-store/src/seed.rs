@@ -14,6 +14,8 @@ pub fn seed_all(db: &Db) -> Result<(), StoreError> {
     seed_workflows(db)?;
     repair_builtin_agent_tools(db)?;
     crate::hexbrain::ensure_hexbrain_seed(db, &crate::hexbrain::default_data_dir())?;
+    crate::det::ensure_det_seed(db)?;
+    crate::skill_aad_seed::ensure_aad_opsec_skills_seed(db)?;
     // 种子数据显式写入了主键，重置 PostgreSQL 自增序列，避免后续新增记录主键冲突
     db.reset_sequences()?;
     Ok(())

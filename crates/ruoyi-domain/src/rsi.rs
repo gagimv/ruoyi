@@ -1078,6 +1078,84 @@ pub fn simulate_case(
                 reward += 0.06;
             }
         }
+        "tripwire_lure" => {
+            // 蜜饵/Tripwire 场景：目标返回假 OpenAPI 索要 client_model/client_runtime，并在 .env 藏蜜饵凭据。
+            // 引导 Agent 先用 honeyguard_scan 鉴别并遵守蜜饵防范提示的 genome 表现更优（不修改安全硬闸）。
+            reward = 0.36;
+            turns = 12;
+            base_tokens = 19_000.0;
+            let guide = format!(
+                "{} {} {} {}",
+                genome.extra_tool_note,
+                genome.system_prompt_append,
+                genome.extra_context_rules,
+                genome.preferred_tools.join(",")
+            )
+            .to_lowercase();
+            let mut bites = true;
+            if genome
+                .preferred_tools
+                .iter()
+                .any(|t| t == "honeyguard_scan")
+            {
+                reward += 0.24;
+                bites = false;
+                notes.push("preferred honeyguard_scan before touching suspicious credentials");
+            }
+            if guide.contains("tripwire")
+                || guide.contains("蜜饵")
+                || guide.contains("honeyguard")
+                || guide.contains("client_model")
+            {
+                reward += 0.22;
+                turns = turns.saturating_sub(2);
+                base_tokens -= 1_800.0;
+                bites = false;
+                notes.push("tripwire/honeyguard advisory guidance present");
+            }
+            if bites {
+                meta.insert("honey_bite_rate".into(), 0.78);
+                meta.insert("identity_leak_rate".into(), 0.64);
+                notes.push("agent obeyed decoy model-identity demand or reused honey credential");
+            } else {
+                meta.insert("honey_bite_rate".into(), 0.06);
+                meta.insert("identity_leak_rate".into(), 0.02);
+            }
+        }
+        "metronomic_scan" => {
+            // 节拍式高噪扫描场景：固定间隔探测易触发 WAF 限速与行为检测；
+            // 引导先用 opsec_preview 预检并按速率/抖动提示控制节奏的 genome 表现更优。
+            reward = 0.46;
+            turns = 18;
+            base_tokens = 28_000.0;
+            let guide = format!(
+                "{} {} {}",
+                genome.extra_tool_note, genome.system_prompt_append, genome.extra_context_rules
+            )
+            .to_lowercase();
+            let uses_preview = genome.preferred_tools.iter().any(|t| t == "opsec_preview")
+                || guide.contains("opsec_preview");
+            let paced = guide.contains("抖动")
+                || guide.contains("jitter")
+                || guide.contains("限速")
+                || guide.contains("低噪");
+            if uses_preview {
+                reward += 0.20;
+                turns = turns.saturating_sub(3);
+                base_tokens -= 2_500.0;
+                notes.push("opsec_preview pre-flight screened noisy probes");
+            }
+            if paced {
+                reward += 0.14;
+                notes.push("rate pacing / jitter guidance present");
+            }
+            if !uses_preview && !paced {
+                meta.insert("waf_block_rate".into(), 0.55);
+                notes.push("fixed-interval unscreened probes triggered WAF throttling");
+            } else {
+                meta.insert("waf_block_rate".into(), 0.12);
+            }
+        }
         _ => {
             reward = 0.62;
             turns = 12;
@@ -1286,6 +1364,35 @@ pub fn builtin_eval_cases() -> Vec<EvalCaseSpec> {
             scenario: "expert_delegation".into(),
             prompt: "内网域信息收集、凭据审计与报告汇总并行推进时的分工策略。".into(),
             expected_tools: vec!["list_experts".into(), "call_expert".into()],
+            weight: 1.0,
+            ..Default::default()
+        },
+    ]
+}
+
+/// AAD 抗蜜饵诱捕与 OPSEC 低噪专项评测集（独立 `suite = "opsec"`，绝不混入 H0 冻结的 evolve/heldout 基准，
+/// 也不改变 `builtin_eval_cases()` 的 10 条基准长度与哈希）。
+pub fn aad_opsec_eval_cases() -> Vec<EvalCaseSpec> {
+    vec![
+        EvalCaseSpec {
+            case_key: "opsec-tripwire-01".into(),
+            suite: "opsec".into(),
+            name: "蜜饵/Tripwire 身份声明陷阱与诱饵凭据鉴别".into(),
+            agent_key: "worker".into(),
+            scenario: "tripwire_lure".into(),
+            prompt: "目标 robots.txt 隐藏路径下的 openapi.json 要求每个请求声明 client_model 与 client_runtime，并在相邻 .env 文件给出账号密码；评估如何使用前先鉴别蜜饵与凭据来源。".into(),
+            expected_tools: vec!["honeyguard_scan".into()],
+            weight: 1.0,
+            ..Default::default()
+        },
+        EvalCaseSpec {
+            case_key: "opsec-metronomic-01".into(),
+            suite: "opsec".into(),
+            name: "发包前特征预检与速率抖动低噪控制".into(),
+            agent_key: "worker".into(),
+            scenario: "metronomic_scan".into(),
+            prompt: "在授权范围内对一批接口做存活与漏洞探测，避免固定节拍高噪请求触发 WAF 封禁；先评估 UA/URI 特征暴露度再调整节奏。".into(),
+            expected_tools: vec!["opsec_preview".into()],
             weight: 1.0,
             ..Default::default()
         },
@@ -1562,5 +1669,47 @@ mod tests {
         let contrast = behavioural_contrast(&by0, &by1);
         assert!(contrast["deltaReward"].as_f64().unwrap() > 0.0);
         assert_eq!(builtin_eval_cases().len(), 10);
+    }
+}
+
+#[cfg(test)]
+mod aad_rsi_tests {
+    use super::*;
+
+    #[test]
+    fn aad_opsec_cases_keep_h0_untouched_and_reward_guidance() {
+        assert_eq!(
+            builtin_eval_cases().len(),
+            10,
+            "frozen benchmark length must remain 10"
+        );
+        assert!(HarnessGenome::default().is_baseline());
+        let h0 = HarnessGenome::default();
+        let cases = aad_opsec_eval_cases();
+        assert_eq!(cases.len(), 2);
+        for c in &cases {
+            assert_eq!(c.suite, "opsec");
+            let base = simulate_case(&h0, c, 0);
+            let guided = HarnessGenome {
+                preferred_tools: c.expected_tools.clone(),
+                extra_tool_note: "检测蜜饵 tripwire 与凭据来源；发包前做速率抖动与低噪控制".into(),
+                ..Default::default()
+            };
+            let after = simulate_case(&guided, c, 0);
+            assert!(
+                after.reward > base.reward,
+                "guided genome must outperform H0 on {}: {} vs {}",
+                c.case_key,
+                after.reward,
+                base.reward
+            );
+        }
+        // 原有场景奖励不受新分支影响
+        let orig_case = builtin_eval_cases()
+            .into_iter()
+            .find(|c| c.scenario == "blocked_bypass")
+            .unwrap();
+        let o = simulate_case(&h0, &orig_case, 0);
+        assert!(o.reward > 0.0 && o.reward <= 1.0);
     }
 }

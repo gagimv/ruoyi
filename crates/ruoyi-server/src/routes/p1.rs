@@ -1262,6 +1262,15 @@ pub const FORCED_READONLY_TOOLS: &[&str] = &[
     "hexbrain_get_attack_surface",
     "hexbrain_get_cve",
     "list_experts",
+    // Honeyguard v2 与 AAD 离线只读分析工具（不含任何出站副作用）
+    "honeyguard_scan",
+    "opsec_consistency_check",
+    "det_rule_search",
+    "det_rule_get",
+    "det_ioc_search",
+    "opsec_preview",
+    "det_replay",
+    "det_export",
 ];
 
 /// 按 Agent 配置装配领域工具集（与运行期 `agent_policy_allows` 共用同一允许集合来源 `agent_base_allowed_names`）：

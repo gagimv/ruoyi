@@ -1,0 +1,374 @@
+//! OPSEC 2.0 流量身份一致性纯函数：HTTP Profile 请求头策略与 UA/TLS 栈/JA4 一致性审计。
+//!
+//! 背景（参考 ThreatDefence/agentic-attack-detections `lab/tls-fingerprints/` 与 `docs/tls-client-fingerprints.md`）：
+//! 蓝队在 CDN/WAF 日志里会把同一行的 User-Agent 与 JA3/JA4 对照——UA 声称 Chrome 而 JA4 属于
+//! Python/OpenSSL、Go crypto/tls、Node/OpenSSL 或 curl/OpenSSL 时，会被判为“脚本冒充浏览器”。
+//! 因此伪造 UA 必须与底层传输栈一致；需要真浏览器身份时优先走平台沙箱 Chromium `browser_render`。
+
+use serde_json::{Value, json};
+use std::sync::OnceLock;
+
+const STACKS_JSON: &str = include_str!("../assets/tls_client_stacks.json");
+
+pub fn tls_stack_reference() -> &'static Value {
+    static V: OnceLock<Value> = OnceLock::new();
+    V.get_or_init(|| serde_json::from_str(STACKS_JSON).expect("tls_client_stacks.json valid"))
+}
+
+fn has_header(headers: &[(String, String)], name: &str) -> bool {
+    headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
+}
+
+/// 应用原生 HTTP 身份档位到 headers：
+/// - `inherit`：仅当 `configured_ua`（`biz.opsec.user_agent`）非空时补单一 UA；为空则不改动（兼容默认）；
+/// - `browser_coherent`：补 UA（优先 `configured_ua`，空则用内置 Chrome UA）以及缺失的 `Accept` / `Accept-Language`；
+///   不补 `Sec-Fetch-*`（非浏览器 TLS 栈带浏览器 Sec-Fetch 反而构成新的身份矛盾）；
+/// - `custom:<UA>`：补指定自定义 UA。
+///   任何档位下，用户显式传入的 `User-Agent` 都绝不覆盖。返回最终生效的 UA（未设置则 None）。
+pub fn apply_http_profile(
+    profile: &str,
+    configured_ua: &str,
+    headers: &mut Vec<(String, String)>,
+) -> Option<String> {
+    let builtin_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+    let profile = profile.trim();
+
+    if has_header(headers, "User-Agent") {
+        return headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("User-Agent"))
+            .map(|(_, v)| v.clone());
+    }
+
+    let ua_to_set: Option<String> = if let Some(custom) = profile.strip_prefix("custom:") {
+        let c = custom.trim();
+        if c.is_empty() {
+            None
+        } else {
+            Some(c.to_string())
+        }
+    } else if profile.eq_ignore_ascii_case("browser_coherent") {
+        let u = if configured_ua.trim().is_empty() {
+            builtin_ua.to_string()
+        } else {
+            configured_ua.trim().to_string()
+        };
+        Some(u)
+    } else {
+        // inherit / 未知值：仅使用显式配置的 UA（空则不注入）
+        if configured_ua.trim().is_empty() {
+            None
+        } else {
+            Some(configured_ua.trim().to_string())
+        }
+    };
+
+    if let Some(u) = ua_to_set {
+        headers.push(("User-Agent".to_string(), u.clone()));
+        if profile.eq_ignore_ascii_case("browser_coherent") {
+            if !has_header(headers, "Accept") {
+                headers.push((
+                    "Accept".to_string(),
+                    "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8".to_string(),
+                ));
+            }
+            if !has_header(headers, "Accept-Language") {
+                headers.push((
+                    "Accept-Language".to_string(),
+                    "zh-CN,zh;q=0.9,en;q=0.8".to_string(),
+                ));
+            }
+        }
+        return Some(u);
+    }
+    None
+}
+
+/// 将传输栈标识归类到参考指纹家族。
+/// 返回 (family_key, family_label, sample_ja4s, reference_alpns, matched_note)。
+fn classify_transport(transport: &str) -> (&'static str, Vec<String>, String) {
+    let t = transport.trim().to_ascii_lowercase();
+    let doc = tls_stack_reference();
+    let find_family = |pred: &dyn Fn(&Value) -> bool| -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(arr) = doc["families"].as_array() {
+            for f in arr {
+                if pred(f) {
+                    for j in f["ja4"].as_array().into_iter().flatten() {
+                        if let Some(s) = j.as_str() {
+                            if !out.iter().any(|x| x == s) {
+                                out.push(s.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.truncate(4);
+        out
+    };
+
+    if t.contains("chromium")
+        || t.contains("browser_render")
+        || t.contains("playwright")
+        || t == "browser"
+    {
+        let ja4 = find_family(&|f| {
+            f["stack"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Chromium (browser")
+        });
+        ("chromium", ja4, "BoringSSL (Chromium)".to_string())
+    } else if t.contains("python")
+        || t.contains("httpx")
+        || t.contains("requests")
+        || t.contains("aiohttp")
+        || t.contains("urllib")
+    {
+        let ja4 = find_family(&|f| f["stack"].as_str().unwrap_or("").contains("Python"));
+        (
+            "python",
+            ja4,
+            "OpenSSL (Python httpx/requests/aiohttp)".to_string(),
+        )
+    } else if t.contains("golang") || t == "go" || t.contains("net/http") || t.contains("nuclei") {
+        let ja4 = find_family(&|f| f["stack"].as_str().unwrap_or("").contains("Go"));
+        ("go", ja4, "Go crypto/tls".to_string())
+    } else if t.contains("node") || t.contains("axios") || t.contains("undici") {
+        let ja4 = find_family(&|f| f["stack"].as_str().unwrap_or("").contains("Node.js"));
+        ("node", ja4, "OpenSSL (Node.js undici/axios)".to_string())
+    } else if t.contains("curl") {
+        let ja4 = find_family(&|f| f["family"].as_str().unwrap_or("") == "OpenSSL default (curl)");
+        ("curl", ja4, "OpenSSL default (curl)".to_string())
+    } else if t.contains("reqwest") || t.contains("rustls") || t == "native" || t.is_empty() {
+        (
+            "rustls",
+            Vec::new(),
+            "Rust reqwest/rustls（上游未实测其 JA4，标为参考缺口）".to_string(),
+        )
+    } else {
+        ("other", Vec::new(), transport.to_string())
+    }
+}
+
+/// UA 声称的客户端家族。
+pub fn classify_user_agent_family(ua: &str) -> &'static str {
+    let u = ua.trim().to_ascii_lowercase();
+    if u.is_empty() {
+        return "empty";
+    }
+    if u.contains("headlesschrome") {
+        return "headless_chrome";
+    }
+    if u.contains("chrome/") && u.contains("safari/") {
+        return "chrome";
+    }
+    if u.contains("firefox/") {
+        return "firefox";
+    }
+    if u.contains("safari/") && u.contains("version/") {
+        return "safari";
+    }
+    if u.starts_with("python-") || u.starts_with("python/") {
+        return "python";
+    }
+    if u.starts_with("curl/") {
+        return "curl";
+    }
+    if u.starts_with("go-http-client/") {
+        return "go";
+    }
+    if u == "node" || u.starts_with("axios/") || u.starts_with("undici") {
+        return "node";
+    }
+    if u.contains("sqlmap")
+        || u.contains("nikto")
+        || u.contains("nuclei")
+        || u.contains("gobuster")
+        || u.contains("ffuf")
+        || u.contains("dirsearch")
+    {
+        return "scanner";
+    }
+    "other"
+}
+
+/// 生成 UA / 传输栈 / 请求头一致性审计报告（纯函数，离线）。
+pub fn opsec_consistency_report(
+    user_agent: &str,
+    transport: &str,
+    header_names: Option<&[String]>,
+) -> Value {
+    let (tfam, ja4s, tlabel) = classify_transport(transport);
+    let ufam = classify_user_agent_family(user_agent);
+    let mut issues: Vec<Value> = Vec::new();
+
+    let ua_is_browser = matches!(ufam, "chrome" | "firefox" | "safari");
+    let transport_is_browser = tfam == "chromium";
+    let transport_is_script = matches!(tfam, "python" | "go" | "node" | "curl");
+
+    if ua_is_browser && transport_is_script {
+        issues.push(json!({
+            "severity": "high",
+            "code": "ua_browser_but_script_tls_stack",
+            "detail": format!("User-Agent 声称 {ufam} 浏览器，但底层传输栈为 {tlabel}：CDN/WAF 对照同一行日志的 UA 与 JA4/JA3 会直接识别为脚本冒充浏览器"),
+            "transportTypicalJa4": ja4s,
+            "referenceAlpn": if tfam == "go" { vec!["h2", "http/1.1"] } else if tfam == "python" { vec!["http/1.1"] } else { vec!["h2", "http/1.1"] },
+        }));
+    }
+
+    if transport_is_script
+        && matches!(
+            ufam,
+            "curl" | "python" | "go" | "node" | "scanner" | "other"
+        )
+        && ua_is_browser == false
+    {
+        if matches!(ufam, "curl" | "python" | "go" | "node" | "scanner") {
+            issues.push(json!({
+                "severity": "medium",
+                "code": "tool_default_ua_fingerprint",
+                "detail": format!("当前 UA 属于客户端库或扫描器默认 UA（家族 {ufam}），蓝队 Sigma/Suricata UA 规则可直接识别为自动化工具（诚实一致，但特征明显）"),
+            }));
+        }
+    }
+
+    // UA 截断在 (KHTML, like Gecko) 前（AAD 行为规则列出的多框架共享线索）
+    let trimmed_ua = user_agent.trim();
+    if (trimmed_ua.starts_with("Mozilla/5.0") || trimmed_ua.contains("AppleWebKit"))
+        && !trimmed_ua.contains("KHTML")
+        && tfam != "rustls"
+    {
+        issues.push(json!({
+            "severity": "medium",
+            "code": "ua_truncated_before_khtml",
+            "detail": "User-Agent 缺少 `(KHTML, like Gecko)` 片段（疑似客户端 UA 拼接被截断），属于多框架共享的异常 UA 线索",
+        }));
+    }
+
+    if let Some(hnames) = header_names {
+        let has = |n: &str| hnames.iter().any(|h| h.eq_ignore_ascii_case(n));
+        if ua_is_browser && (!has("Accept") || !has("Accept-Language")) {
+            issues.push(json!({
+                "severity": "low",
+                "code": "browser_ua_missing_accept_headers",
+                "detail": format!("UA 声称浏览器，但请求头缺少 {}（浏览器导航请求通常同时携带）", if !has("Accept") { "Accept" } else { "Accept-Language" }),
+            }));
+        }
+        if !transport_is_browser
+            && hnames
+                .iter()
+                .any(|h| h.to_ascii_lowercase().starts_with("sec-fetch-"))
+        {
+            issues.push(json!({
+                "severity": "low",
+                "code": "sec_fetch_headers_on_non_browser",
+                "detail": "非浏览器传输栈携带 Sec-Fetch-* 头，与真实浏览器发起上下文不一致",
+            }));
+        }
+    }
+
+    let mut recommendations = Vec::new();
+    if ua_is_browser && transport_is_script {
+        recommendations.push("若目标依赖浏览器指纹校验：改用沙箱 browser_render（Chromium，真实 BoringSSL JA4 + h2 ALPN + 浏览器头序）承载关键请求，而不是在脚本栈上改 UA。".to_string());
+        recommendations.push(format!("若继续使用当前脚本栈（{tlabel}）：把 UA 改成与该栈一致的真实客户端标识（或符合目标的合法 API 客户端标识），避免 Chrome UA 与 {tfam} JA4 自相矛盾。"));
+    }
+    if ua_is_browser && tfam == "rustls" {
+        recommendations.push("原生 http_request 使用 Rust reqwest/rustls（非 BoringSSL）：若遇到强 JA4 校验 WAF，优先使用 browser_render；普通 API 测试使用与场景相符的 UA 即可。".to_string());
+    }
+    if issues.is_empty() {
+        recommendations.push("UA 与声明的传输栈未发现明显矛盾。".to_string());
+    }
+
+    json!({
+        "userAgentFamily": ufam,
+        "transportFamily": tfam,
+        "transportTlsLabel": tlabel,
+        "transportTypicalJa4": ja4s,
+        "issues": issues,
+        "consistent": !issues.iter().any(|i| i["severity"] == "high" || i["severity"] == "medium"),
+        "recommendations": recommendations,
+        "referenceNote": "JA4/JA3 来自上游对客户端库默认设置的实测参考表（ThreatDefence AAD fingerprints.csv）；仅作栈家族参考，不代表具体框架唯一指纹；reqwest/rustls 未在上游表内实测。",
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_user_agent_never_overwritten() {
+        let mut h = vec![("user-agent".to_string(), "CustomUA/1.0".to_string())];
+        let out = apply_http_profile("browser_coherent", "OtherUA", &mut h);
+        assert_eq!(out.as_deref(), Some("CustomUA/1.0"));
+        assert_eq!(
+            h.iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn profiles_behave_as_specified() {
+        let mut h = Vec::new();
+        assert_eq!(apply_http_profile("inherit", "", &mut h), None);
+        assert!(h.is_empty());
+
+        let mut h2 = Vec::new();
+        let ua = apply_http_profile("browser_coherent", "", &mut h2);
+        assert!(ua.as_deref().unwrap_or("").contains("Chrome/"));
+        assert!(has_header(&h2, "Accept"));
+        assert!(has_header(&h2, "Accept-Language"));
+        assert!(!has_header(&h2, "Sec-Fetch-Site"));
+
+        let mut h3 = Vec::new();
+        assert_eq!(
+            apply_http_profile("custom:MyAgent/2.0", "", &mut h3).as_deref(),
+            Some("MyAgent/2.0")
+        );
+    }
+
+    #[test]
+    fn chrome_ua_on_python_stack_flagged_with_reference_ja4() {
+        let r = opsec_consistency_report(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            "python-httpx",
+            None,
+        );
+        assert_eq!(r["consistent"], json!(false));
+        assert!(
+            r["issues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["code"] == "ua_browser_but_script_tls_stack")
+        );
+        assert!(
+            r["transportTypicalJa4"]
+                .as_array()
+                .map(|a| !a.is_empty())
+                .unwrap_or(false)
+        );
+    }
+
+    #[test]
+    fn browser_on_chromium_is_consistent_and_truncated_ua_flagged() {
+        let r = opsec_consistency_report(
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
+            "chromium",
+            Some(&["Accept".into(), "Accept-Language".into()][..]),
+        );
+        assert_eq!(r["consistent"], json!(true));
+
+        let r2 = opsec_consistency_report("Mozilla/5.0 (Windows NT 10.0;", "curl", None);
+        assert!(
+            r2["issues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["code"] == "ua_truncated_before_khtml")
+        );
+    }
+}

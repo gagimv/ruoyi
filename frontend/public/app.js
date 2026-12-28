@@ -26,6 +26,7 @@ import { registerFindingsViews } from "./views-findings.js";
 import { registerRuoyiViews } from "./views-ruoyi.js";
 import { registerGatewayViews } from "./views-gateway.js";
 import { registerHexBrainViews } from "./views-hexbrain.js";
+import { registerDetectionViews } from "./views-detection.js";
 import { registerExpertCenterViews } from "./views-experts.js";
 import { registerRsiViews } from "./views-rsi.js";
 import { registerAdminViews } from "./views-admin.js";
@@ -561,6 +562,7 @@ const NAV = [
       { key: "agents", title: "Agent", icon: "✦", perm: "business:agent:list" },
       { key: "experts", title: "专家调用", icon: "✧", perm: "business:agent:list" },
       { key: "hexbrain", title: "HexBrain 情报", icon: "◉", perm: "business:task:query" },
+      { key: "detection", title: "AI 攻防检测", icon: "◈", perm: "business:task:query" },
       { key: "mcp", title: "MCP", icon: "◈", perm: "business:agent:list" },
       { key: "skills", title: "Skill", icon: "✦", perm: "business:agent:list" },
       { key: "toolmgr", title: "工具", icon: "⚙", perm: "business:task:query" },
@@ -3905,6 +3907,7 @@ registerAdminViews({ views, api, esc, dataTable, badge, toast, openModal, closeM
   registerAgentsViews(ctx); // Harness 图谱 / BabelTele 通信（views.agents 已由 agent-workbench 提供）
   registerAgentViews(ctx); // views.agents：卡片网格 + 多 Tab 抽屉（对齐原版）
   registerHexBrainViews(ctx); // HexBrain 情报库工作台
+  registerDetectionViews(ctx); // AI 攻防检测与 OPSEC 自评工作台（AAD 移植）
   registerExpertCenterViews(ctx); // 专家 Agent 可见与点对点调用中心
   registerRsiViews(ctx); // Agent RSI Harness 自进化工作台
   registerIntelViews(ctx);

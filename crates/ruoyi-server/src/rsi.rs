@@ -431,7 +431,10 @@ pub fn ensure_rsi_seed(state: &AppState) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
     }
     // 内置评测用例（按 case_key 幂等补齐）
-    for c in rcore::builtin_eval_cases() {
+    for c in rcore::builtin_eval_cases()
+        .into_iter()
+        .chain(rcore::aad_opsec_eval_cases())
+    {
         state
             .db
             .execute(
@@ -517,6 +520,7 @@ fn load_cases(state: &AppState, split: &str) -> Vec<rcore::EvalCaseSpec> {
     if rows.is_empty() {
         return rcore::builtin_eval_cases()
             .into_iter()
+            .chain(rcore::aad_opsec_eval_cases())
             .filter(|c| c.suite == split)
             .collect();
     }

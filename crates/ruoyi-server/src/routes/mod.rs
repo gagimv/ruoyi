@@ -9,6 +9,7 @@ pub mod c2bridge;
 pub mod chat;
 pub mod codegen;
 pub mod common;
+pub mod det;
 pub mod engine;
 pub mod expert;
 pub mod gateway;

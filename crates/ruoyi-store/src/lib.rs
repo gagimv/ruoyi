@@ -5,9 +5,11 @@
 
 pub mod business;
 pub mod db;
+pub mod det;
 pub mod hexbrain;
 pub mod schema;
 pub mod seed;
+pub mod skill_aad_seed;
 pub mod skill_files_data;
 pub mod skill_seed;
 pub mod system;
