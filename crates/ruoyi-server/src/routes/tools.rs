@@ -1204,6 +1204,59 @@ pub async fn http_request(
     json_ok(RuoYi::ok_data(data))
 }
 
+/// POST /business/tool/intel-rescue — 受阻情报联合分析（本地 HexBrain 情报 + 漏洞情报 NVD/KEV/EPSS/PoC，纯只读不发目标网络包）。
+pub async fn intel_rescue_manual(
+    State(state): State<AppState>,
+    Extension(user): Extension<CurrentUser>,
+    Json(body): Json<Value>,
+) -> ApiResp {
+    require(&user, "business:task:edit")?;
+    let task_id = body_i64(&body, "taskId");
+    if task_id > 0 && state.db.get_task(task_id).map_err(db_err)?.is_none() {
+        return Err(ApiError::not_found("任务不存在"));
+    }
+    let obstacle = {
+        let s = body_str(&body, "obstacle");
+        if s.is_empty() {
+            body_str(&body, "blockedBy")
+        } else {
+            s
+        }
+    };
+    let context = {
+        let s = body_str(&body, "context");
+        if s.is_empty() {
+            body_str(&body, "query")
+        } else {
+            s
+        }
+    };
+    let report = crate::intent_intel::build_intel_rescue_report(
+        &state.db,
+        &state.config.data_dir,
+        task_id.max(0),
+        &obstacle,
+        &context,
+    );
+    let mut data = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
+    let priv_st = if task_id > 0 {
+        crate::intranet_gate::evaluate_privilege_gate(&state, task_id)
+    } else {
+        crate::intranet_gate::PrivilegeGateStatus {
+            required: false,
+            satisfied: true,
+            evidences: Vec::new(),
+            summary: "未指定任务（全局情报检索）".into(),
+        }
+    };
+    if let Some(obj) = data.as_object_mut() {
+        obj.insert("privilegeGateRequired".into(), json!(priv_st.required));
+        obj.insert("privilegeGateSatisfied".into(), json!(priv_st.satisfied));
+        obj.insert("privilegeGateSummary".into(), json!(priv_st.summary));
+    }
+    json_ok(RuoYi::ok_data(data))
+}
+
 /// POST /business/tool/browser — Camoufox 反检测浏览器手工渲染（JS 挑战求解、Cookie/cf_clearance 回写与截图）。
 pub async fn browser_render_manual(
     State(state): State<AppState>,

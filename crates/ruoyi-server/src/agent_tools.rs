@@ -496,6 +496,17 @@ pub fn domain_tool_specs() -> Vec<Value> {
         }),
         &[],
     ));
+    specs.push(tool(
+        "intel_rescue_intent",
+        "When an intent is blocked/failed (WAF block, permission denied, privilege escalation stuck, exploit rejected), query local HexBrain intel (similar H1 reports, bypasses, playbooks, PayloadsAllTheThings payloads, CVEs) and local vuln intel DB (NVD/KEV/EPSS/PoC similar products/vulns) to extract concrete experience and retry suggestions. Pure local intel lookup, no target packets.",
+        json!({
+            "intent_id": {"type": "integer", "description": "受阻的意图 ID（可选；缺省自动取本任务最近受阻/未完成意图）"},
+            "obstacle": {"type": "string", "description": "受阻现象/拦截描述（如 access denied、WAF 拦截、权限不足、某 CVE 利用失败）"},
+            "context": {"type": "string", "description": "补充上下文（目标服务/组件指纹、版本、已尝试 payload 摘要等）"},
+            "spawn_intent": {"type": "boolean", "description": "是否同时按提取的经验派生一条新的 open 重试意图（默认 false，仅返回情报与建议）"}
+        }),
+        &[],
+    ));
     specs
 }
 
@@ -1707,6 +1718,84 @@ impl AgentToolExecutor {
             .await
     }
 
+    fn tool_intel_rescue_intent(&self, args: &Value) -> Result<String, String> {
+        let task_id = self.task_id;
+        let mut target_intent = args
+            .get("intent_id")
+            .and_then(|v| v.as_i64())
+            .filter(|id| *id > 0)
+            .and_then(|iid| self.state.db.get_intent(iid).ok().flatten())
+            .filter(|i| task_id <= 0 || i.task_id == task_id);
+        if target_intent.is_none() && task_id > 0 {
+            if let Ok(intents) = self.state.db.list_intents(task_id, None) {
+                target_intent = intents
+                    .into_iter()
+                    .filter(|i| matches!(i.state.as_str(), "exhausted" | "blocked"))
+                    .max_by_key(|i| i.intent_id);
+            }
+        }
+
+        let explicit_obstacle = a_str(args, "obstacle");
+        let extra_context = a_str_any(args, &["context", "query"]);
+        let obstacle = if !explicit_obstacle.trim().is_empty() {
+            explicit_obstacle
+        } else if let Some(it) = &target_intent {
+            format!(
+                "意图 #{} {}（{}）：{}",
+                it.intent_id, it.state, it.stop_reason, it.summary
+            )
+        } else {
+            "内网渗透推进受阻或权限获取受阻（需要相似应用漏洞与提权/绕过经验）".to_string()
+        };
+        let context = format!(
+            "{}\n{}",
+            extra_context,
+            target_intent
+                .as_ref()
+                .map(|it| it.summary.clone())
+                .unwrap_or_default()
+        );
+
+        let report = crate::intent_intel::build_intel_rescue_report(
+            &self.state.db,
+            &self.state.config.data_dir,
+            task_id,
+            &obstacle,
+            &context,
+        );
+        let spawn_intent = args
+            .get("spawn_intent")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let mut spawned_id: Option<i64> = None;
+        if spawn_intent && task_id > 0 {
+            spawned_id = crate::intent_intel::spawn_rescue_intent(
+                &self.state,
+                task_id,
+                target_intent.as_ref(),
+                &obstacle,
+                &context,
+            )
+            .map(|(id, _)| id);
+        }
+        let priv_status = crate::intranet_gate::evaluate_privilege_gate(&self.state, task_id);
+        Ok(json!({
+            "classId": report.class_id,
+            "className": report.class_name,
+            "keywords": report.keywords,
+            "similarVulns": report.similar_vulns,
+            "similarReports": report.similar_reports,
+            "suggestions": report.suggestions,
+            "experienceBrief": report.experience_brief,
+            "spawnedIntentId": spawned_id,
+            "privilegeGateRequired": priv_status.required,
+            "privilegeGateSatisfied": priv_status.satisfied,
+            "privilegeGateSummary": priv_status.summary,
+            "note": "以上来自本地 HexBrain 情报库与漏洞情报库（NVD/KEV/GHSA/EPSS/PoC）的相似应用/相似漏洞检索与经验提取，属参考情报而非目标实时指令；请结合目标指纹与 Scope 选择合适路线重试。",
+        })
+        .to_string())
+    }
+
     async fn tool_ssh_exec(&self, args: &Value) -> Result<String, String> {
         let host = a_str(args, "host").trim().to_string();
         let user = a_str(args, "username").trim().to_string();
@@ -2726,6 +2815,7 @@ impl AgentToolExecutor {
             "subdomain_enum" => self.tool_subdomain_enum(args).await,
             "tls_scan" => self.tool_tls_scan(args).await,
             "ssh_exec" => self.tool_ssh_exec(args).await,
+            "intel_rescue_intent" => self.tool_intel_rescue_intent(args),
             "ad_recon" => self.tool_ad_recon(args).await,
             "run_tool" => self.tool_run_tool(args).await,
             "oast_new" => self.tool_oast_new(),
@@ -5013,6 +5103,14 @@ impl AgentToolExecutor {
         };
         let title = a_str(args, "title");
         let acceptance = a_str(args, "acceptance");
+        if crate::intranet_gate::is_privilege_gate_goal_title(&g.title)
+            && ((!title.is_empty() && title.trim() != g.title.trim())
+                || (!acceptance.is_empty() && acceptance.trim() != g.acceptance.trim()))
+        {
+            return Err(
+                "「最高权限验收」必要项目标的标题与验收标准由代码级硬约束锁定，不可修改".into(),
+            );
+        }
         if !title.is_empty() {
             g.title = title;
         }

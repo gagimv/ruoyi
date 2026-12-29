@@ -137,8 +137,10 @@ fn load_coverage_cells(state: &AppState, task_id: i64) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-/// 收尾硬门禁：仅在 `biz.verify.required=true` 时生效，返回 Err 即拒绝收官。
+/// 收尾硬门禁：内网域渗透最高权限必要项默认硬生效（独立于 biz.verify.required）；
+/// 独立验证/覆盖门禁仅在 `biz.verify.required=true` 时生效，返回 Err 即拒绝收官。
 pub(crate) fn enforce_finish_gate(state: &AppState, task_id: i64) -> Result<(), String> {
+    crate::intranet_gate::enforce_privilege_gate(state, task_id)?;
     if !verify_gate_enabled(state) {
         return Ok(());
     }

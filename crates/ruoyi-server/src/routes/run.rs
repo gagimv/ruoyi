@@ -293,13 +293,34 @@ pub async fn execute_task_pipeline(
     record_babel_message(state, task_id, &report_rec)?;
     babel_messages += 1;
 
+    crate::intranet_gate::sync_privilege_goal_state(state, task_id);
+    let priv_check = crate::intranet_gate::enforce_privilege_gate(state, task_id);
+    let (final_status, final_reason) = match priv_check {
+        Ok(()) => ("completed".to_string(), String::new()),
+        Err(msg) => {
+            let _ = state.db.execute(
+                "UPDATE biz_task SET stop_reason = ?, finished_at = ? WHERE task_id = ?",
+                &[
+                    json!(crate::context::truncate_bytes(&msg, 450)),
+                    json!(now_string()),
+                    json!(task_id),
+                ],
+            );
+            (msg, "intranet_privilege_gate_unsatisfied".to_string())
+        }
+    };
     let _ = state.db.refresh_task_counts(task_id);
-    let _ = state.db.set_task_status(task_id, "completed", Some(100));
+    let _ = state.db.set_task_status(task_id, &final_status, Some(100));
     crate::sandbox::cleanup(state, task_id).await;
+    if final_status != "completed" {
+        return Err(ApiError::bad_request(format!(
+            "[intranet_privilege_gate] 同步流水线未完成最高权限必要项验收（{final_reason}），任务已置为 timeout 而非 completed：{final_status}"
+        )));
+    }
 
     Ok(json!({
         "taskId": task_id,
-        "status": "completed",
+        "status": final_status,
         "mode": if use_llm { "llm" } else { "mock" },
         "requestedMode": mode,
         "tier": tier.as_str(),
@@ -495,8 +516,13 @@ pub(crate) fn finalize_intents_and_goals(
             }
         }
     }
+    let _ = crate::intranet_gate::sync_privilege_goal_state(state, task_id);
     let goals = state.db.list_goals(task_id).map_err(db_err)?;
     for mut g in goals {
+        // 最高权限必要项目标的 goal_met 只能由真实权限回执驱动，严禁 finalize 直接全标 met
+        if crate::intranet_gate::is_privilege_gate_goal_title(&g.title) {
+            continue;
+        }
         if !g.goal_met {
             g.goal_met = true;
             g.status = "met".into();

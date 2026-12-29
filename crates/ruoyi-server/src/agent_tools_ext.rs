@@ -1037,6 +1037,10 @@ impl AgentToolExecutor {
             if title.is_empty() {
                 continue;
             }
+            if crate::intranet_gate::is_privilege_gate_goal_title(&title) {
+                // 权限必要项目标由平台统一注入与管理，忽略模型手工同名项，防重复或自定义 acceptance
+                continue;
+            }
             let gid = self
                 .state
                 .db
@@ -1063,6 +1067,8 @@ impl AgentToolExecutor {
             );
             out.push(json!({ "goalId": gid, "title": title, "acceptance": acceptance, "status": "pending" }));
         }
+        // replace=true 清空目标后立即回补平台最高权限必要项目标，确保不可被 set_goals 抹掉
+        let _ = crate::intranet_gate::ensure_privilege_goal(&self.state, self.task_id);
         if out.is_empty() {
             return Err("goals 中没有有效的目标标题".into());
         }
@@ -1166,6 +1172,39 @@ impl AgentToolExecutor {
         };
         if g.task_id != self.task_id {
             return Err(format!("目标 #{goal_id} 不属于当前任务"));
+        }
+        if crate::intranet_gate::is_privilege_gate_goal_title(&g.title) {
+            let pst = crate::intranet_gate::sync_privilege_goal_state(&self.state, self.task_id);
+            if !pst.satisfied {
+                return Err(format!(
+                    "[intranet_privilege_gate] 「最高权限验收」为代码级必要项，不能靠 prove_goal 绑定普通 fact/finding 或文字说明绕过；必须在授权目标机真实执行 id/whoami 拿到最高权限回执。受阻时可先调用 intel_rescue_intent 检索 HexBrain 与漏洞情报经验。当前状态：{}",
+                    pst.summary
+                ));
+            }
+            let all = self.state.db.list_goals(self.task_id).unwrap_or_default();
+            let all_met = !all.is_empty() && all.iter().all(|x| x.goal_met || x.status == "met");
+            let mut gate_blocked: Option<String> = None;
+            if all_met {
+                if let Err(e) =
+                    super::agent_tools_verify::enforce_finish_gate(&self.state, self.task_id)
+                {
+                    gate_blocked = Some(e);
+                } else {
+                    let _ = self
+                        .state
+                        .db
+                        .set_task_status(self.task_id, "completed", Some(100));
+                }
+            }
+            return Ok(json!({
+                "goalId": goal_id,
+                "status": "met",
+                "evidences": pst.evidences,
+                "allGoalsMet": all_met,
+                "taskStatus": if all_met && gate_blocked.is_none() { "completed" } else { "running" },
+                "finishGateBlocked": gate_blocked,
+            })
+            .to_string());
         }
         let goal_node = self
             .state
@@ -1408,6 +1447,7 @@ impl AgentToolExecutor {
         if reason.trim().is_empty() {
             return Err("reason 必填：必须是目标真正达成的证据说明".into());
         }
+        crate::intranet_gate::sync_privilege_goal_state(&self.state, self.task_id);
         let goals = self.state.db.list_goals(self.task_id).unwrap_or_default();
         let unmet: Vec<i64> = goals
             .iter()

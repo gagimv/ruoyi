@@ -31,6 +31,8 @@ pub mod honeyguard;
 pub mod honeyguard_guard;
 pub mod host_install;
 pub mod hostenv;
+pub mod intent_intel;
+pub mod intranet_gate;
 pub mod lateral_opsec;
 pub mod llm;
 pub mod llm_judge;
@@ -796,6 +798,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         // ---------- 原生 HTTP 工具 / 流量 ----------
         .route("/business/tool/http", post(routes::tools::http_request))
+        .route(
+            "/business/tool/intel-rescue",
+            post(routes::tools::intel_rescue_manual),
+        )
         .route(
             "/business/tool/browser",
             post(routes::tools::browser_render_manual),

@@ -357,6 +357,24 @@ pub fn build_index(state: &AppState, task_id: i64) -> String {
     let mut lines: Vec<String> = Vec::new();
     // 纪律字段优先
     lines.extend(discipline_lines(state, task_id));
+    if let Some(t) = task.as_ref() {
+        if crate::intranet_gate::privilege_gate_applies(state, t) {
+            let pst = crate::intranet_gate::sync_privilege_goal_state(state, task_id);
+            lines.push(format!(
+                "【最高权限验收代码硬约束 · {}】{}",
+                if pst.satisfied {
+                    "已达成"
+                } else {
+                    "未达成（未拿到 root/Administrator 严禁 completed 收官）"
+                },
+                pst.summary
+            ));
+        }
+    }
+    let rescue_lines = crate::intent_intel::recent_rescue_context_lines(state, task_id, 2);
+    if !rescue_lines.is_empty() {
+        lines.extend(rescue_lines);
+    }
     let digests = crate::cold_digest::active_digest_lines(state, task_id, 12);
     if !digests.is_empty() {
         lines.push("冷图摘要（active digest，展开用 expand_digest）：".into());

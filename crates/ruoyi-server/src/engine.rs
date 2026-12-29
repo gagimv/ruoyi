@@ -196,6 +196,7 @@ pub fn planner_allowed_tools(state: &AppState) -> std::collections::BTreeSet<Str
         "hexbrain_find_cves",
         "hexbrain_get_attack_surface",
         "hexbrain_get_cve",
+        "intel_rescue_intent",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -220,6 +221,7 @@ pub fn planner_allowed_tools(state: &AppState) -> std::collections::BTreeSet<Str
             "hexbrain_plan_tests",
             "hexbrain_find_bypasses",
             "hexbrain_find_payloads",
+            "intel_rescue_intent",
         ] {
             set.insert(k.to_string());
         }
@@ -568,6 +570,8 @@ pub fn sync_graph(state: &AppState, task_id: i64, task_title: &str) {
 
 /// 评估目标闸门并持久化每个目标的 met/unmet 状态。
 pub fn evaluate_and_persist_gate(state: &AppState, task_id: i64) -> (Vec<GoalGateResult>, bool) {
+    // 内网域渗透最高权限必要项：先同步真实证据到 biz_goal，保证权限目标存在且不被启发式/普通 prove_goal 伪造
+    let priv_gate = crate::intranet_gate::sync_privilege_goal_state(state, task_id);
     let goals = state.db.list_goals(task_id).unwrap_or_default();
     let findings = state.db.list_findings_by_task(task_id).unwrap_or_default();
     let evidences = state
@@ -593,6 +597,24 @@ pub fn evaluate_and_persist_gate(state: &AppState, task_id: i64) -> (Vec<GoalGat
         .filter_map(|r| r["goal_id"].as_i64())
         .collect();
     for g in &mut gate {
+        if crate::intranet_gate::is_privilege_gate_goal_title(&g.title) {
+            g.met = if priv_gate.required {
+                priv_gate.satisfied
+            } else {
+                true
+            };
+            g.reason = priv_gate.summary.clone();
+            let _ = state.db.execute(
+                "UPDATE biz_goal SET goal_met = ?, status = ?, update_time = ? WHERE goal_id = ?",
+                &[
+                    json!(if g.met { 1 } else { 0 }),
+                    json!(if g.met { "met" } else { "unmet" }),
+                    json!(now_string()),
+                    json!(g.goal_id),
+                ],
+            );
+            continue;
+        }
         if proved_ids.contains(&g.goal_id) {
             g.met = true;
             g.reason = "已由 prove_goal 绑定真实证据节点显式证明达成（不被启发式覆盖）".into();
@@ -2636,6 +2658,18 @@ async fn execute_intent(
                     ),
                     json!({ "intentId": intent.intent_id, "done": done, "total": total, "state": intent_state, "stopReason": stop_reason, "turns": rep.turns }),
                 );
+                // 意图受阻（撞步数/超时/无增量）自动调用 HexBrain + 漏洞情报提取经验并派生新 open 重试意图（带次数上限防循环）
+                let rescue_obstacle = format!(
+                    "意图受阻未完成（{stop_reason}，共 {} 回合）：{}",
+                    rep.turns, intent.summary
+                );
+                let _ = crate::intent_intel::spawn_rescue_intent(
+                    state,
+                    task_id,
+                    Some(&intent),
+                    &rescue_obstacle,
+                    &intent.summary,
+                );
             }
             record_agent_babel(
                 state,
@@ -2797,6 +2831,18 @@ async fn execute_intent(
                 &format!("意图 #{} 执行失败：{}", intent.intent_id, e),
                 json!({ "intentId": intent.intent_id }),
             );
+            // 非 LLM 基础设施类执行受阻（harness error）：检索 HexBrain 与漏洞情报提取经验后派生重试意图
+            let rescue_obstacle = format!(
+                "意图执行受阻（harness error）：{e}；原目标：{}",
+                intent.summary
+            );
+            let _ = crate::intent_intel::spawn_rescue_intent(
+                state,
+                task_id,
+                Some(&intent),
+                &rescue_obstacle,
+                &intent.summary,
+            );
             record_agent_babel(
                 state,
                 task_id,
@@ -2897,6 +2943,8 @@ async fn run_engine(
         &[json!(task_id)],
     );
     heartbeat(&state, task_id);
+    // 内网域渗透：任务启动即幂等注入最高权限必要验收目标（仅内网/域渗透任务生效）
+    let _ = crate::intranet_gate::ensure_privilege_goal(&state, task_id);
     let _ = ensure_assets(&state, &task);
     ensure_goal_node(&state, task_id, &task.task_name);
     sync_graph(&state, task_id, &task.task_name);
@@ -3012,6 +3060,7 @@ async fn run_engine(
     // 任务级 LLM 不可用退避阶梯（秒）：1 → 3 → 5 → 30 分钟；全部重试仍失败才终止任务。
     const LLM_RETRY_LADDER_SECS: [u64; 4] = [60, 180, 300, 1800];
     let mut autopilot_rounds: i64 = 0;
+    let mut priv_idle_rescue_rounds: i64 = 0;
     let mut llm_retry_idx: usize = 0;
     let mut last_llm_error = String::new();
     // Worker 并发执行时把真实 LLM 错误写入共享槽，收尾时用于生成可操作的 stopReason。
@@ -3631,6 +3680,59 @@ async fn run_engine(
             max_rounds,
         );
         if let Some((reason, detail)) = settle {
+            // 内网域渗透未拿到 root/Administrator 必要项时，auto_idle 不直接空转收官：先查 HexBrain+漏洞情报救援重试（有界轮数）
+            if reason == "auto_idle" && !all_met_after {
+                let gate_applies_unsatisfied = state
+                    .db
+                    .get_task(task_id)
+                    .ok()
+                    .flatten()
+                    .map(|t| {
+                        crate::intranet_gate::privilege_gate_applies(&state, &t)
+                            && crate::intranet_gate::enforce_privilege_gate(&state, task_id)
+                                .is_err()
+                    })
+                    .unwrap_or(false);
+                let max_idle_rescues = {
+                    let s = state.settings.lock();
+                    s.get("biz.intranet.max_idle_rescues")
+                        .and_then(|v| v.trim().parse::<i64>().ok())
+                        .unwrap_or(4)
+                        .clamp(1, 12)
+                };
+                if gate_applies_unsatisfied && priv_idle_rescue_rounds < max_idle_rescues {
+                    priv_idle_rescue_rounds += 1;
+                    let spawned = crate::intent_intel::rescue_idle_task(&state, task_id);
+                    idle_rounds = 0;
+                    let hint_text = format!(
+                        "【内网域渗透最高权限硬约束续跑 · 第 {priv_idle_rescue_rounds}/{max_idle_rescues} 次空转救援】任务尚未取得目标机 root/Administrator 真实回执，严禁收官。请优先加载检索情报工具（可用 intel_rescue_intent / hexbrain_find_bypasses / hexbrain_search_reports / search_vulns）分析相似应用/相似漏洞与提权路径，并派发新的换路线验证意图（严禁原样重复已 exhausted 意图）。{}",
+                        spawned.as_ref().map(|(nid, _)| format!(" 系统已自动检索情报并派生救援意图 #{nid}，可直接补充派发配套立足点/横向意图。")).unwrap_or_else(|| " 请规划器立即派发 2-3 条基于不同技术路线的新意图。".to_string())
+                    );
+                    let _ = state.db.insert(
+                        "biz_task_hint",
+                        &[
+                            ("task_id", json!(task_id)),
+                            ("kind", json!("planner_hint")),
+                            ("content", json!(hint_text)),
+                            ("actor", json!("intranet_privilege_gate")),
+                            ("consumed", json!(0)),
+                            ("create_time", json!(now_string())),
+                        ],
+                    );
+                    state.wake_task(task_id);
+                    record_activity(
+                        &state,
+                        task_id,
+                        "intranet_privilege_idle_rescue",
+                        "engine",
+                        &format!(
+                            "最高权限必要项未达成，拦截 auto_idle 收官并触发情报救援（第 {priv_idle_rescue_rounds}/{max_idle_rescues} 次）"
+                        ),
+                        json!({ "round": round, "spawnedIntentId": spawned.as_ref().map(|(id, _)| *id) }),
+                    );
+                    continue 'outer;
+                }
+            }
             if autopilot && !all_met_after && round < max_rounds && autopilot_rounds < 3 {
                 // autopilot 续跑在主循环内部真正生效：归零空闲计数，把未达成目标清单作为强制 trigger
                 // 投递给下一轮 plan_round（由 consume_hints 作为非 steer 全局 hint 消费），真正派意图执行。
@@ -3784,12 +3886,26 @@ async fn run_engine(
             "on_complete",
             &format!("goals {met_count}/{}", gate.len()),
         );
-        let terminal_status = if all_met && final_status == "completed" {
-            "completed"
-        } else {
-            "timeout"
-        };
-        if !all_met && stop_reason.is_empty() {
+        let privilege_gate_check = crate::intranet_gate::enforce_privilege_gate(&state, task_id);
+        let terminal_status =
+            if all_met && final_status == "completed" && privilege_gate_check.is_ok() {
+                "completed"
+            } else {
+                "timeout"
+            };
+        if let Err(msg) = &privilege_gate_check {
+            stop_reason = crate::context::truncate_bytes(msg, 450);
+            record_activity(
+                &state,
+                task_id,
+                "intranet_privilege_gate_blocked",
+                "engine",
+                &format!(
+                    "内网域渗透最高权限硬约束拦截 completed 收官，任务终态置为 timeout：{msg}"
+                ),
+                json!({ "stopReason": msg }),
+            );
+        } else if !all_met && stop_reason.is_empty() {
             stop_reason = "goals_unmet".into();
         }
         *handle.phase.lock() = "reporting".into();

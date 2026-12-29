@@ -864,6 +864,13 @@ pub async fn task_control(
         "complete" => ("completed", Some(100)),
         other => return Err(ApiError::bad_request(format!("不支持的控制动作: {other}"))),
     };
+    if status == "completed" {
+        // 内网域渗透验收必要项代码硬闸：未取得目标机 root/Administrator 真实证据禁止 completed
+        crate::intranet_gate::sync_privilege_goal_state(&state, task_id);
+        if let Err(msg) = crate::intranet_gate::enforce_privilege_gate(&state, task_id) {
+            return Err(ApiError::bad_request(msg));
+        }
+    }
     state
         .db
         .set_task_status(task_id, status, progress)
