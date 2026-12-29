@@ -273,7 +273,31 @@ fn classify_transport(transport: &str) -> (&'static str, Vec<String>, String) {
         out
     };
 
-    if t.contains("chromium")
+    if t.starts_with("curl_cffi:") || t == "curl_cffi" {
+        let sub = t.rsplit(':').next().unwrap_or("");
+        if sub.starts_with("firefox") {
+            (
+                "firefox_tls",
+                vec![
+                    "t13d1517h2_8daaf6152771_3cbfd9057e0d".to_string(),
+                    "t13d1717h2_5b57614c22b0_3cbfd9057e0d".to_string(),
+                ],
+                format!("curl_cffi {sub}（Firefox NSS ClientHello + HTTP/2）"),
+            )
+        } else if sub.starts_with("chrome") || sub.starts_with("edge") {
+            (
+                "chromium",
+                vec!["t13d1516h2_8daaf6152771_d8a2da3f94cd".to_string()],
+                format!("curl_cffi {sub}（Chrome BoringSSL 族 ClientHello + HTTP/2）"),
+            )
+        } else {
+            (
+                "safari_tls",
+                vec![SAFARI_270_IOS_JA4.to_string()],
+                "curl_cffi safari（Safari ClientHello + HTTP/2）".to_string(),
+            )
+        }
+    } else if t.contains("chromium")
         || t.contains("browser_render")
         || t.contains("playwright")
         || t == "browser"
@@ -285,6 +309,15 @@ fn classify_transport(transport: &str) -> (&'static str, Vec<String>, String) {
                 .contains("Chromium (browser")
         });
         ("chromium", ja4, "BoringSSL (Chromium)".to_string())
+    } else if t.contains("camoufox") || t.contains("camoucat") {
+        (
+            "firefox",
+            vec![
+                "t13d1517h2_8daaf6152771_3cbfd9057e0d".to_string(),
+                "t13d1717h2_5b57614c22b0_3cbfd9057e0d".to_string(),
+            ],
+            "Firefox NSS（Camoufox 反检测浏览器）".to_string(),
+        )
     } else if t.contains("python")
         || t.contains("httpx")
         || t.contains("requests")
@@ -380,7 +413,7 @@ pub fn opsec_consistency_report(
     let mut issues: Vec<Value> = Vec::new();
 
     let ua_is_browser = matches!(ufam, "chrome" | "firefox" | "safari");
-    let transport_is_browser = tfam == "chromium";
+    let transport_is_browser = matches!(tfam, "chromium" | "firefox" | "firefox_tls");
     let transport_is_safari = tfam == "safari_tls";
     let transport_is_script = matches!(tfam, "python" | "go" | "node" | "curl");
 
@@ -414,6 +447,7 @@ pub fn opsec_consistency_report(
     let trimmed_ua = user_agent.trim();
     if (trimmed_ua.starts_with("Mozilla/5.0") || trimmed_ua.contains("AppleWebKit"))
         && !trimmed_ua.contains("KHTML")
+        && !trimmed_ua.contains("Firefox/")
         && tfam != "rustls"
     {
         issues.push(json!({
@@ -673,6 +707,40 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|i| i["code"] == "ua_truncated_before_khtml")
+        );
+    }
+}
+
+#[cfg(test)]
+mod cf_transport_tests {
+    use super::*;
+
+    #[test]
+    fn curl_cffi_multi_profile_and_camoufox_transports_match_browser_ua() {
+        let hdrs = [
+            "Accept".into(),
+            "Accept-Language".into(),
+            "Sec-Fetch-Dest".into(),
+        ];
+        let ff_ua =
+            "Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:159.0) Gecko/20100101 Firefox/159.0";
+        let r1 = opsec_consistency_report(ff_ua, "curl_cffi:firefox155", Some(&hdrs));
+        assert_eq!(r1["consistent"], json!(true), "{r1}");
+        assert_eq!(r1["transportFamily"], json!("firefox_tls"));
+
+        let cr_ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
+        let r2 = opsec_consistency_report(cr_ua, "curl_cffi:chrome142", Some(&hdrs));
+        assert_eq!(r2["consistent"], json!(true), "{r2}");
+        assert_eq!(r2["transportFamily"], json!("chromium"));
+
+        let r3 = opsec_consistency_report(ff_ua, "camoufox:camoufox", Some(&hdrs));
+        assert_eq!(r3["consistent"], json!(true), "{r3}");
+        assert_eq!(r3["transportFamily"], json!("firefox"));
+        assert!(
+            r3["issues"]
+                .as_array()
+                .map(|a| a.is_empty())
+                .unwrap_or(false)
         );
     }
 }

@@ -9,6 +9,7 @@
 //!   报告与漏洞详情走中文自然语言豁免通道。
 
 pub mod bus;
+pub mod camoufox;
 pub mod ccs;
 pub mod edg;
 pub mod executor;

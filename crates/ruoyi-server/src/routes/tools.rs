@@ -1116,7 +1116,7 @@ pub async fn http_request(
         timeout_s: body.get("timeoutS").and_then(|v| v.as_u64()).unwrap_or(15),
     };
     let proxy = pick_proxy(&state)?;
-    let mut jar = load_cookies(&state, task_id, &session);
+    let jar = load_cookies(&state, task_id, &session);
     let cookie = if jar.is_empty() {
         None
     } else {
@@ -1128,32 +1128,40 @@ pub async fn http_request(
             "[concurrency_limited] Program Profile 并发上限 {maxc}，请稍后重试"
         )));
     }
-    let receipt = match send_http_resilient(&spec, cookie.as_deref(), proxy.as_deref()).await {
-        Ok((r, fallback)) => {
-            if let Some(reason) = fallback {
-                record_egress_fallback(&state, task_id, &user.user_name, proxy.as_deref(), &reason);
-            }
-            r
-        }
+    let allow_browser_solve = body
+        .get("autoSolveChallenge")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let tctx = crate::cf_bypass::TargetHttpContext {
+        task_id,
+        actor: user.user_name.clone(),
+        session: session.clone(),
+        allow_browser_solve,
+    };
+    let send_res =
+        crate::cf_bypass::send_target_http(&state, &spec, cookie.as_deref(), &tctx).await;
+    state.release_slot(task_id);
+    let t_out = match send_res {
+        Ok(o) => o,
         Err(e) => {
-            state.release_slot(task_id);
             if let Some(p) = proxy.as_deref() {
                 record_proxy_failure(&state, p);
             }
             return Err(ApiError::error(format!("HTTP 请求失败: {e}")));
         }
     };
-    state.release_slot(task_id);
-    if !session.is_empty() && !receipt.set_cookies.is_empty() {
-        merge_set_cookies(&mut jar, &receipt.set_cookies);
-        save_cookies(&state, task_id, &session, &jar);
+    if let Some(reason) = &t_out.egress_fallback_reason {
+        record_egress_fallback(&state, task_id, &user.user_name, proxy.as_deref(), reason);
     }
+    let receipt = &t_out.receipt;
+    let cf_bypass_meta = t_out.cf_bypass_json();
+    let delivered_by = t_out.delivered_by.clone();
     let traffic_id = persist_traffic(
         &state,
         task_id,
         &session,
         &spec,
-        &receipt,
+        receipt,
         &req_body,
         "native_http",
     )?;
@@ -1167,7 +1175,7 @@ pub async fn http_request(
     );
     let diagnosis =
         crate::agent_tools::diagnose_http_response(&method, receipt.status_code, &receipt.body);
-    json_ok(RuoYi::ok_data(json!({
+    let mut data = json!({
         "trafficId": traffic_id,
         "method": receipt.method,
         "url": receipt.url,
@@ -1178,11 +1186,192 @@ pub async fn http_request(
         "bodyLen": receipt.body_len,
         "bodySha256": receipt.body_sha256,
         "elapsedMs": receipt.elapsed_ms,
+        "transport": receipt.transport,
+        "deliveredBy": delivered_by,
         "session": session,
         "layer": outcome.layer,
         "action": outcome.action,
         "autoContentType": auto_content_type,
         "diagnosis": if diagnosis.is_empty() { Value::Null } else { json!(diagnosis) }
+    });
+    if !cf_bypass_meta.is_null() {
+        data["cfBypass"] = cf_bypass_meta;
+    }
+    if t_out.egress_fallback_used {
+        data["egressWarning"] =
+            json!("本次请求绕过代理直连，出口 IP 已暴露给目标（egress_fallback）");
+    }
+    json_ok(RuoYi::ok_data(data))
+}
+
+/// POST /business/tool/browser — Camoufox 反检测浏览器手工渲染（JS 挑战求解、Cookie/cf_clearance 回写与截图）。
+pub async fn browser_render_manual(
+    State(state): State<AppState>,
+    Extension(user): Extension<CurrentUser>,
+    Json(body): Json<Value>,
+) -> ApiResp {
+    require(&user, "business:task:edit")?;
+    let task_id = body_i64(&body, "taskId");
+    let url = body_str(&body, "url");
+    if task_id <= 0 || url.is_empty() {
+        return Err(ApiError::bad_request("taskId 与 url 不能为空"));
+    }
+    if state.db.get_task(task_id).map_err(db_err)?.is_none() {
+        return Err(ApiError::not_found("任务不存在"));
+    }
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err(ApiError::bad_request("url 需为 http(s) URL"));
+    }
+    scope_guard_paced(&state, task_id, &url).await?;
+    let use_judge = body
+        .get("useJudge")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let approval_id = body.get("approvalId").and_then(|v| v.as_i64());
+    let text = format!("GET {url}");
+    let outcome = evaluate_action_smart(
+        &state,
+        task_id,
+        "http",
+        &text,
+        &user.user_name,
+        use_judge,
+        approval_id,
+        "browser_render",
+        "",
+    )
+    .await?;
+    if outcome.action == "block" {
+        return Err(ApiError::warn(format!("被拦截：{}", outcome.reason)));
+    }
+    if outcome.action == "ask" {
+        return Err(ApiError::warn(format!(
+            "{}（待审批 pendingId={}）：请运营者在审批队列处理，批准后携带 approvalId 重试",
+            outcome.reason,
+            outcome.pending_id.unwrap_or(0)
+        )));
+    }
+
+    let screenshot = body
+        .get("screenshot")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let file_name = format!("browser-{}.png", ruoyi_core::time::now_millis());
+    let workdir = state
+        .config
+        .data_dir
+        .join("tasks")
+        .join(task_id.to_string());
+    let _ = std::fs::create_dir_all(&workdir);
+    let shot_path = workdir.join(&file_name).to_string_lossy().to_string();
+
+    let session = body_str(&body, "session");
+    let seed_cookies = if session.is_empty() {
+        Vec::new()
+    } else {
+        load_cookies(&state, task_id, &session)
+    };
+    let mut extra_headers = parse_headers(body.get("headers"));
+    for (k, v) in program_extra_headers(&state, task_id) {
+        if !extra_headers
+            .iter()
+            .any(|(hk, _)| hk.eq_ignore_ascii_case(&k))
+        {
+            extra_headers.push((k, v));
+        }
+    }
+    let solve_challenge = body
+        .get("solveChallenge")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let wait_ms = body.get("waitMs").and_then(|v| v.as_u64()).unwrap_or(1500);
+    let timeout_s = body
+        .get("timeoutS")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(35)
+        .clamp(15, 90);
+
+    let params = crate::cf_bypass::BrowserRenderTaskParams {
+        task_id,
+        actor: user.user_name.clone(),
+        url: url.clone(),
+        engine: body_str(&body, "engine"),
+        solve_challenge,
+        screenshot,
+        shot_path: shot_path.clone(),
+        session: session.clone(),
+        timeout_s,
+        wait_ms,
+        seed_cookies,
+        extra_headers,
+    };
+    let (res, meta) = crate::cf_bypass::run_browser_render_task(&state, &params)
+        .await
+        .map_err(ApiError::error)?;
+
+    let status = if res.status_code > 0 {
+        res.status_code
+    } else {
+        200
+    };
+    let spec = HttpRequestSpec::new("GET", &url);
+    let sc_raw: Vec<String> = res
+        .cookies
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    let receipt = ruoyi_harness::http::HttpReceipt {
+        url: spec.url.clone(),
+        method: "GET".to_string(),
+        status_code: status,
+        headers: vec![(
+            "content-type".to_string(),
+            "text/html; charset=utf-8".to_string(),
+        )],
+        set_cookies: sc_raw,
+        body_len: res.dom.len(),
+        body_sha256: ruoyi_core::crypto::sha256_hex(res.dom.as_bytes()),
+        body: crate::context::truncate_bytes(&res.dom, 64 * 1024),
+        elapsed_ms: res.elapsed_ms,
+        transport: format!("camoufox:{}", res.engine),
+    };
+    let traffic_id = persist_traffic(
+        &state,
+        task_id,
+        &session,
+        &spec,
+        &receipt,
+        "",
+        "native_browser",
+    )?;
+    crate::engine::record_activity(
+        &state,
+        task_id,
+        "browser_render",
+        &user.user_name,
+        &format!("browser_render({}) {} → HTTP {}", res.engine, url, status),
+        json!({"trafficId": traffic_id, "statusCode": status, "cfClearance": res.cf_clearance}),
+    );
+
+    json_ok(RuoYi::ok_data(json!({
+        "trafficId": traffic_id,
+        "engine": res.engine,
+        "statusCode": status,
+        "url": url,
+        "finalUrl": res.final_url,
+        "title": res.title,
+        "ua": res.user_agent,
+        "cfClearance": res.cf_clearance,
+        "challengeDetected": res.challenge_detected,
+        "challengeSolved": res.challenge_solved,
+        "challengeKind": res.challenge_kind,
+        "cookiesHarvested": res.cookies.len(),
+        "session": session,
+        "body": crate::context::truncate_bytes(&res.dom, 32 * 1024),
+        "bodyLen": res.dom_len,
+        "elapsedMs": res.elapsed_ms,
+        "screenshotPath": if res.screenshot_ok { res.screenshot_path } else { None },
+        "browserMeta": meta,
     })))
 }
 

@@ -16,6 +16,7 @@ pub mod audit;
 pub mod auth;
 pub mod c2_relay;
 pub mod capabilities;
+pub mod cf_bypass;
 pub mod cold_digest;
 pub mod context;
 pub mod datakey;
@@ -795,6 +796,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         // ---------- 原生 HTTP 工具 / 流量 ----------
         .route("/business/tool/http", post(routes::tools::http_request))
+        .route(
+            "/business/tool/browser",
+            post(routes::tools::browser_render_manual),
+        )
         .route("/business/tool/http/login", post(routes::tools::http_login))
         .route("/business/traffic/list", get(routes::tools::traffic_list))
         .route(

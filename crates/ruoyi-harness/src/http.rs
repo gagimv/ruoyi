@@ -402,14 +402,17 @@ struct BridgeResponseMeta {
     headers: Vec<(String, String)>,
 }
 
-/// 通过本地 Python `curl_cffi`（`impersonate="safari270_ios"`）发送请求：
-/// TLS ClientHello（JA3/JA4）、ALPN 与 HTTP/2 SETTINGS/优先级/头序均按 iOS Safari 27 建模。
-async fn send_http_via_safari_bridge(
+/// 通过本地 Python `curl_cffi` 浏览器档案桥发送请求：
+/// `impersonate` 指定浏览器 TLS/HTTP2 档案（如 safari270_ios / chrome142 / firefox155），
+/// `ua` 非空时覆盖 User-Agent（用于承接浏览器拿到的 cf_clearance，与 UA 严格一致）。
+async fn send_http_via_profile_bridge(
     py: &str,
     method: &str,
     spec: &HttpRequestSpec,
     headers: &[(String, String)],
     proxy: Option<&str>,
+    impersonate: &str,
+    ua: Option<&str>,
 ) -> Result<HttpReceipt, String> {
     use tokio::io::AsyncWriteExt;
 
@@ -421,6 +424,8 @@ async fn send_http_via_safari_bridge(
         "body": spec.body,
         "timeout": timeout_s,
         "proxy": proxy.unwrap_or(""),
+        "impersonate": impersonate,
+        "ua": ua,
     })
     .to_string();
 
@@ -435,7 +440,7 @@ async fn send_http_via_safari_bridge(
     cmd.creation_flags(0x08000000);
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("启动 Safari 桥失败: {e}"))?;
+        .map_err(|e| format!("启动浏览器 TLS 桥失败: {e}"))?;
     if let Some(mut stdin) = child.stdin.take() {
         tokio::spawn(async move {
             let _ = stdin.write_all(payload.as_bytes()).await;
@@ -447,13 +452,13 @@ async fn send_http_via_safari_bridge(
         child.wait_with_output(),
     )
     .await
-    .map_err(|_| format!("Safari 桥请求超时（{timeout_s}s）"))?
-    .map_err(|e| format!("Safari 桥进程异常: {e}"))?;
+    .map_err(|_| format!("浏览器 TLS 桥请求超时（{timeout_s}s）"))?
+    .map_err(|e| format!("浏览器 TLS 桥进程异常: {e}"))?;
 
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(format!(
-            "Safari 桥返回非零退出码 {:?}: {}",
+            "浏览器 TLS 桥返回非零退出码 {:?}: {}",
             out.status.code(),
             err.chars().take(300).collect::<String>()
         ));
@@ -462,9 +467,9 @@ async fn send_http_via_safari_bridge(
         .stdout
         .iter()
         .position(|b| *b == b'\n')
-        .ok_or_else(|| "Safari 桥输出缺少响应头分隔符".to_string())?;
+        .ok_or_else(|| "浏览器 TLS 桥输出缺少响应头分隔符".to_string())?;
     let meta: BridgeResponseMeta = serde_json::from_slice(&out.stdout[..nl])
-        .map_err(|e| format!("Safari 桥响应头解析失败: {e}"))?;
+        .map_err(|e| format!("浏览器 TLS 桥响应头解析失败: {e}"))?;
     let full = &out.stdout[nl + 1..];
     let body_len = full.len();
     let body_sha256 = sha256_hex(full);
@@ -485,8 +490,48 @@ async fn send_http_via_safari_bridge(
         body_len,
         body_sha256,
         elapsed_ms: 0,
-        transport: "curl_cffi:safari270_ios".to_string(),
+        transport: format!("curl_cffi:{impersonate}"),
     })
+}
+
+/// 指定单一 curl_cffi 档案发一次桥接请求（不走 reqwest 回退，确保任何情况下 UA 与 JA4 严格同族）。
+async fn send_http_bridge_once(
+    spec: &HttpRequestSpec,
+    cookie_header_value: Option<&str>,
+    proxy: Option<&str>,
+    profile: &str,
+    ua: Option<&str>,
+) -> Result<HttpReceipt, String> {
+    reqwest::Method::from_bytes(spec.method.trim().to_uppercase().as_bytes())
+        .map_err(|e| format!("非法 HTTP 方法 {}: {e}", spec.method))?;
+    let py = ready_safari_python(false)
+        .await
+        .ok_or_else(|| "curl_cffi 桥运行时未就绪".to_string())?;
+    host_wait_url(&spec.url).await;
+    let started = Instant::now();
+    let mut base = spec.headers.clone();
+    // Safari 默认档案沿用全局身份钩子（与历史 send_http 行为一致）；其余档案交给 Python 按各自浏览器族构造原生头。
+    if profile == "safari270_ios" && ua.is_none() {
+        apply_http_identity_hook(&mut base);
+    } else {
+        base.retain(|(k, _)| !k.eq_ignore_ascii_case("user-agent"));
+    }
+    base.retain(|(k, _)| !k.eq_ignore_ascii_case("cookie"));
+    if let Some(c) = cookie_header_value.filter(|s| !s.trim().is_empty()) {
+        base.push(("Cookie".to_string(), c.to_string()));
+    }
+    let mut r = send_http_via_profile_bridge(
+        &py,
+        spec.method.trim().to_uppercase().as_str(),
+        spec,
+        &base,
+        proxy,
+        profile,
+        ua,
+    )
+    .await?;
+    r.elapsed_ms = started.elapsed().as_millis() as u64;
+    Ok(r)
 }
 
 /// 发送一次原生 HTTP 请求；`cookie_header` 非空时自动附带 `Cookie` 头；
@@ -514,8 +559,16 @@ pub async fn send_http(
     // 运行时未就绪时先用已统一的 Safari UA/请求头回退 reqwest（ensure_safari_runtime 已在后台预热）。
     if safari_tls_enabled() {
         if let Some(py) = ready_safari_python(false).await {
-            match send_http_via_safari_bridge(&py, method.as_str(), spec, &identity_headers, proxy)
-                .await
+            match send_http_via_profile_bridge(
+                &py,
+                method.as_str(),
+                spec,
+                &identity_headers,
+                proxy,
+                "safari270_ios",
+                None,
+            )
+            .await
             {
                 Ok(mut r) => {
                     r.elapsed_ms = started.elapsed().as_millis() as u64;
@@ -743,6 +796,469 @@ fn urlencode(s: &str) -> String {
     out
 }
 
+// ==================== Cloudflare 挑战识别、Clearance 保险库与多档案自适应发送 ====================
+
+/// Cloudflare 边缘响应分类（区分「可通过 TLS 档案/浏览器通过的交互式挑战」与「换出口才有意义的 IP 封禁」）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CfChallengeKind {
+    ManagedChallenge,
+    JsChallenge,
+    Turnstile,
+    /// error code: 1010 — 按浏览器/TLS 签名封禁，换 TLS 档案或真浏览器可解
+    TlsBan,
+    /// error code: 1005/1006/1007 — IP/ASN 封禁，必须换出口 IP
+    IpBlock,
+    /// 429 / error code: 1015 — 边缘限速
+    RateLimited,
+    /// error code: 1020 / Attention Required — WAF 自定义规则拦截（非 JS 挑战页）
+    WafBlock,
+}
+
+impl CfChallengeKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ManagedChallenge => "managed_challenge",
+            Self::JsChallenge => "js_challenge",
+            Self::Turnstile => "turnstile",
+            Self::TlsBan => "tls_ban",
+            Self::IpBlock => "ip_block",
+            Self::RateLimited => "rate_limited",
+            Self::WafBlock => "waf_block",
+        }
+    }
+
+    /// 是否属于可通过换 TLS 档案或 Camoufox 浏览器执行 JS 解开的交互式挑战。
+    pub fn is_interactive_challenge(&self) -> bool {
+        matches!(
+            self,
+            Self::ManagedChallenge | Self::JsChallenge | Self::Turnstile | Self::TlsBan
+        )
+    }
+
+    /// 是否属于换 TLS 档案无意义、必须优先换出口 IP 的边缘封禁/限速。
+    pub fn is_ip_bound_block(&self) -> bool {
+        matches!(self, Self::IpBlock | Self::RateLimited)
+    }
+}
+
+fn header_val_lower(headers: &[(String, String)], name: &str) -> String {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.trim().to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+fn title_lower(body: &str) -> String {
+    let low = body.to_ascii_lowercase();
+    let Some(s) = low.find("<title") else {
+        return String::new();
+    };
+    let Some(gt) = low[s..].find('>').map(|i| s + i + 1) else {
+        return String::new();
+    };
+    let Some(e) = low[gt..].find("</title>").map(|i| gt + i) else {
+        return String::new();
+    };
+    low[gt..e].trim().to_string()
+}
+
+/// 精确识别 Cloudflare JS/Managed/Turnstile 挑战页、TLS 签名封禁、IP 封禁、限速与 WAF 拦截页。
+/// 普通业务页面即使嵌入 Turnstile 登录组件（`turnstile/v0/api.js`）或提到 Cloudflare 字样也不会误判为拦截。
+pub fn detect_cf_challenge(
+    status: i64,
+    headers: &[(String, String)],
+    body: &str,
+) -> Option<CfChallengeKind> {
+    let cf_mitigated = header_val_lower(headers, "cf-mitigated");
+    let server = header_val_lower(headers, "server");
+    let has_cf_ray = headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("cf-ray"));
+    let b = if body.len() > 128 * 1024 {
+        &body[..128 * 1024]
+    } else {
+        body
+    };
+    let bl = b.to_ascii_lowercase();
+    let is_cf = cf_mitigated == "challenge"
+        || server.contains("cloudflare")
+        || has_cf_ray
+        || bl.contains("/cdn-cgi/");
+
+    if status == 429 && is_cf {
+        return Some(CfChallengeKind::RateLimited);
+    }
+    if bl.contains("error code: 1015") && is_cf {
+        return Some(CfChallengeKind::RateLimited);
+    }
+
+    // 明确的交互式挑战特征优先于通用错误模板文本
+    if cf_mitigated == "challenge" {
+        if bl.contains("challenges.cloudflare.com/turnstile/") && !bl.contains("_cf_chl_opt") {
+            return Some(CfChallengeKind::Turnstile);
+        }
+        return Some(CfChallengeKind::ManagedChallenge);
+    }
+    if bl.contains("window._cf_chl_opt") || bl.contains("__cf_chl_opt") {
+        return Some(CfChallengeKind::ManagedChallenge);
+    }
+    if bl.contains("/cdn-cgi/challenge-platform/") {
+        if bl.contains("jschl") || bl.contains("js-challenge") {
+            return Some(CfChallengeKind::JsChallenge);
+        }
+        return Some(CfChallengeKind::ManagedChallenge);
+    }
+    if is_cf {
+        let t = title_lower(b);
+        if t.starts_with("just a moment")
+            || t.contains("checking your browser before accessing")
+            || ((t.contains("请稍候") || t.contains("請稍候")) && bl.contains("cloudflare"))
+        {
+            return Some(CfChallengeKind::JsChallenge);
+        }
+    }
+
+    // IP / ASN / 签名 / WAF 封禁页
+    if bl.contains("error code: 1005")
+        || bl.contains("error code: 1006")
+        || bl.contains("error code: 1007")
+    {
+        return Some(CfChallengeKind::IpBlock);
+    }
+    if bl.contains("error code: 1010") {
+        return Some(CfChallengeKind::TlsBan);
+    }
+    if bl.contains("error code: 1020")
+        || bl.contains("sorry, you have been blocked")
+        || (is_cf && title_lower(b).contains("attention required! | cloudflare"))
+    {
+        return Some(CfChallengeKind::WafBlock);
+    }
+    None
+}
+
+/// 解析请求头里的 Cookie 字符串为键值对列表（用于合并而非盲目拼接）。
+pub fn parse_cookie_pairs(header: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for part in header.split(';') {
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
+        let name = k.trim();
+        if name.is_empty() {
+            continue;
+        }
+        out.push((name.to_string(), v.trim().to_string()));
+    }
+    out
+}
+
+/// 按 Cookie 名合并键值对（`add` 覆盖 `jar` 中同名项）。
+pub fn merge_named_cookies(jar: &mut Vec<(String, String)>, add: &[(String, String)]) {
+    for (k, v) in add {
+        if k.trim().is_empty() {
+            continue;
+        }
+        if let Some(existing) = jar.iter_mut().find(|(n, _)| n == k) {
+            existing.1 = v.clone();
+        } else {
+            jar.push((k.clone(), v.clone()));
+        }
+    }
+}
+
+/// URL 的源键（scheme://host:port），保险库按源隔离 Cookie/UA/档案，绝不跨站串 Cookie。
+pub fn origin_key_of(url: &str) -> Option<String> {
+    let u = reqwest::Url::parse(url).ok()?;
+    let host = u.host_str()?.to_ascii_lowercase();
+    let port = u.port_or_known_default()?;
+    if host.contains(':') {
+        Some(format!("{}://[{}]:{}", u.scheme(), host, port))
+    } else {
+        Some(format!("{}://{}:{}", u.scheme(), host, port))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ClearanceEntry {
+    pub cookies: Vec<(String, String)>,
+    pub profile: String,
+    pub ua: Option<String>,
+    pub expires_at_ms: u64,
+}
+
+static CLEARANCE_VAULT: OnceLock<Mutex<HashMap<String, ClearanceEntry>>> = OnceLock::new();
+const CLEARANCE_VAULT_TTL_MS: u64 = 20 * 60 * 1000;
+
+fn vault_map() -> &'static Mutex<HashMap<String, ClearanceEntry>> {
+    CLEARANCE_VAULT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 仅 Cloudflare 边缘风控 Cookie 允许进入按源共享的 Clearance 保险库；
+/// 应用业务会话 Cookie（如 JSESSIONID/sid/session）严禁跨请求或无 session 共享（防越权串号）。
+pub fn is_cf_edge_cookie(name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase();
+    n.starts_with("cf_") || n.starts_with("__cf") || n.starts_with("_cf")
+}
+
+fn only_cf_edge_cookies(pairs: &[(String, String)]) -> Vec<(String, String)> {
+    pairs
+        .iter()
+        .filter(|(k, _)| is_cf_edge_cookie(k))
+        .cloned()
+        .collect()
+}
+
+/// 读取目标源当前仍有效的 Clearance/边缘风控 Cookie/档案绑定（不含业务会话 Cookie）。
+pub fn clearance_vault_get(url: &str) -> Option<ClearanceEntry> {
+    let key = origin_key_of(url)?;
+    let now = safari_now_ms();
+    let g = vault_map().lock().ok()?;
+    let e = g.get(&key)?;
+    if e.expires_at_ms <= now {
+        return None;
+    }
+    let mut out = e.clone();
+    out.cookies = only_cf_edge_cookies(&out.cookies);
+    Some(out)
+}
+
+/// 记录目标源的 Cloudflare 边缘风控 Cookie（滚动续期 20 分钟；业务会话 Cookie 自动忽略）；
+/// `profile` 为 Some 时同步锁定配套 TLS 档案与精确 UA。
+pub fn clearance_vault_record(
+    url: &str,
+    cookies: &[(String, String)],
+    profile: Option<(&str, Option<&str>)>,
+) {
+    let Some(key) = origin_key_of(url) else {
+        return;
+    };
+    let cf_only = only_cf_edge_cookies(cookies);
+    if let Ok(mut g) = vault_map().lock() {
+        let now = safari_now_ms();
+        let entry = g.entry(key).or_insert_with(|| ClearanceEntry {
+            cookies: Vec::new(),
+            profile: "safari270_ios".to_string(),
+            ua: None,
+            expires_at_ms: now + CLEARANCE_VAULT_TTL_MS,
+        });
+        merge_named_cookies(&mut entry.cookies, &cf_only);
+        if let Some((p, u)) = profile {
+            entry.profile = p.to_string();
+            entry.ua = u.map(|s| s.to_string());
+        }
+        entry.expires_at_ms = now + CLEARANCE_VAULT_TTL_MS;
+    }
+}
+
+/// 删除目标源指定 Cookie（例如出口 IP 轮换后必须丢弃旧 IP 绑定的 cf_clearance）。
+pub fn clearance_vault_remove_cookie(url: &str, name: &str) {
+    let Some(key) = origin_key_of(url) else {
+        return;
+    };
+    if let Ok(mut g) = vault_map().lock() {
+        if let Some(entry) = g.get_mut(&key) {
+            entry.cookies.retain(|(k, _)| k != name);
+        }
+    }
+}
+
+pub fn clearance_vault_clear(url: &str) {
+    let Some(key) = origin_key_of(url) else {
+        return;
+    };
+    if let Ok(mut g) = vault_map().lock() {
+        g.remove(&key);
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AdaptiveHttpOptions {
+    pub enabled: bool,
+    pub allow_direct_fallback: bool,
+    pub profiles: Vec<String>,
+    pub max_profile_attempts: usize,
+}
+
+impl Default for AdaptiveHttpOptions {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            allow_direct_fallback: true,
+            profiles: vec![
+                "safari270_ios".to_string(),
+                "chrome142".to_string(),
+                "firefox155".to_string(),
+            ],
+            max_profile_attempts: 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AdaptiveHttpResult {
+    pub receipt: HttpReceipt,
+    pub challenge: Option<String>,
+    pub profiles_tried: Vec<String>,
+    pub proxy_used: Option<String>,
+    pub egress_fallback_reason: Option<String>,
+    pub used_vault: bool,
+}
+
+/// 多档案自适应 HTTP 发送：
+/// - 关闭时完全走原 `send_http_resilient_policy`（单次、原回退语义不变）；
+/// - 开启且 Safari TLS 桥就绪时，先查按源绑定的 Clearance 保险库（复用 cf_clearance/__cf_bm/UA/档案）；
+/// - 遇到交互式挑战时在同一出口 IP 上轮换一致的 TLS 档案（UA/sec-ch-ua/头序随档案自动匹配），并接力累积 `Set-Cookie`；
+/// - 遇到 IP 封禁/限速立刻停止档案轮换交上层换代理出口；遇到代理/桥整体失败回退原弹性发送策略（尊重 strict_proxy）。
+pub async fn send_http_adaptive(
+    spec: &HttpRequestSpec,
+    cookie_header_value: Option<&str>,
+    proxy: Option<&str>,
+    opts: &AdaptiveHttpOptions,
+) -> Result<AdaptiveHttpResult, String> {
+    let legacy_once = |r: HttpReceipt, fb: Option<String>| AdaptiveHttpResult {
+        challenge: detect_cf_challenge(r.status_code, &r.headers, &r.body)
+            .map(|k| k.as_str().to_string()),
+        profiles_tried: Vec::new(),
+        receipt: r,
+        proxy_used: proxy.map(|s| s.to_string()),
+        egress_fallback_reason: fb,
+        used_vault: false,
+    };
+
+    if !opts.enabled || !safari_tls_enabled() || ready_safari_python(false).await.is_none() {
+        let (r, fb) = send_http_resilient_policy(
+            spec,
+            cookie_header_value,
+            proxy,
+            opts.allow_direct_fallback,
+        )
+        .await?;
+        return Ok(legacy_once(r, fb));
+    }
+
+    let vault = clearance_vault_get(&spec.url);
+    let mut candidates: Vec<(String, Option<String>)> = Vec::new();
+    if let Some(v) = &vault {
+        candidates.push((v.profile.clone(), v.ua.clone()));
+    }
+    candidates.push(("safari270_ios".to_string(), None));
+    for p in &opts.profiles {
+        let clean: String = p
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if clean.is_empty() {
+            continue;
+        }
+        if !candidates.iter().any(|(c, _)| *c == clean) {
+            candidates.push((clean, None));
+        }
+    }
+    let max_attempts = opts.max_profile_attempts.clamp(1, 4);
+    candidates.truncate(max_attempts);
+
+    let vault_cookies: Vec<(String, String)> = vault
+        .as_ref()
+        .map(|v| v.cookies.clone())
+        .unwrap_or_default();
+    let caller_cookies: Vec<(String, String)> = cookie_header_value
+        .map(parse_cookie_pairs)
+        .unwrap_or_default();
+    let mut attempt_sc_jar: Vec<(String, String)> = Vec::new();
+    let mut last_receipt: Option<HttpReceipt> = None;
+    let mut last_kind: Option<CfChallengeKind> = None;
+    let mut summaries: Vec<String> = Vec::new();
+    let bridge_proxy = proxy.map(|s| s.to_string());
+
+    for (profile, ua) in &candidates {
+        // 合并优先级：保险库 Cookie < 本轮历次 Set-Cookie（如 __cf_bm 更新） < 调用方显式会话 Cookie
+        let mut jar = vault_cookies.clone();
+        merge_named_cookies(&mut jar, &attempt_sc_jar);
+        merge_named_cookies(&mut jar, &caller_cookies);
+        let ch = if jar.is_empty() {
+            None
+        } else {
+            Some(cookie_header(&jar))
+        };
+        match send_http_bridge_once(
+            spec,
+            ch.as_deref(),
+            bridge_proxy.as_deref(),
+            profile,
+            ua.as_deref(),
+        )
+        .await
+        {
+            Ok(r) => {
+                merge_set_cookies(&mut attempt_sc_jar, &r.set_cookies);
+                let kind = detect_cf_challenge(r.status_code, &r.headers, &r.body);
+                summaries.push(match &kind {
+                    None => format!("{profile}:{}(ok)", r.status_code),
+                    Some(k) => format!("{profile}:{}({})", r.status_code, k.as_str()),
+                });
+                if kind.is_none() {
+                    let mut all_c = vault_cookies.clone();
+                    merge_named_cookies(&mut all_c, &attempt_sc_jar);
+                    clearance_vault_record(
+                        &spec.url,
+                        &all_c,
+                        Some((profile.as_str(), ua.as_deref())),
+                    );
+                    return Ok(AdaptiveHttpResult {
+                        receipt: r,
+                        challenge: None,
+                        profiles_tried: summaries,
+                        proxy_used: bridge_proxy,
+                        egress_fallback_reason: None,
+                        used_vault: vault.is_some(),
+                    });
+                }
+                let k = kind.unwrap_or(CfChallengeKind::ManagedChallenge);
+                last_kind = Some(k);
+                last_receipt = Some(r);
+                if k.is_ip_bound_block() {
+                    // IP/ASN 封禁或边缘限速：换 TLS 档案在同一 IP 上无意义，立即交上层轮换出口 IP
+                    break;
+                }
+            }
+            Err(e) => {
+                let short: String = e.chars().take(120).collect();
+                summaries.push(format!("{profile}:bridge_err({short})"));
+            }
+        }
+    }
+
+    if let Some(r) = last_receipt {
+        let mut all_c = vault_cookies.clone();
+        merge_named_cookies(&mut all_c, &attempt_sc_jar);
+        clearance_vault_record(&spec.url, &all_c, None);
+        return Ok(AdaptiveHttpResult {
+            receipt: r,
+            challenge: last_kind.map(|k| k.as_str().to_string()),
+            profiles_tried: summaries,
+            proxy_used: bridge_proxy,
+            egress_fallback_reason: None,
+            used_vault: vault.is_some(),
+        });
+    }
+
+    // 所有桥尝试均因进程/代理错误未拿到任何响应：回退原弹性发送（严格遵循 strict_proxy）
+    let (r, fb) =
+        send_http_resilient_policy(spec, cookie_header_value, proxy, opts.allow_direct_fallback)
+            .await?;
+    Ok(AdaptiveHttpResult {
+        challenge: detect_cf_challenge(r.status_code, &r.headers, &r.body)
+            .map(|k| k.as_str().to_string()),
+        profiles_tried: summaries,
+        receipt: r,
+        proxy_used: proxy.map(|s| s.to_string()),
+        egress_fallback_reason: fb,
+        used_vault: false,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -830,5 +1346,107 @@ mod tests {
         let (ct2, body2) = build_login_body("admin", "123", "user", "pass", true);
         assert_eq!(ct2, "application/json");
         assert_eq!(body2, "{\"pass\":\"123\",\"user\":\"admin\"}");
+    }
+
+    #[test]
+    fn cf_challenge_detection_distinguishes_interstitial_from_ip_and_waf() {
+        let cf_hdrs = vec![
+            ("server".to_string(), "cloudflare".to_string()),
+            ("cf-ray".to_string(), "9abc-SJC".to_string()),
+        ];
+        let mut mit_hdrs = cf_hdrs.clone();
+        mit_hdrs.push(("cf-mitigated".to_string(), "challenge".to_string()));
+        assert_eq!(
+            detect_cf_challenge(403, &mit_hdrs, "<html>challenge</html>"),
+            Some(CfChallengeKind::ManagedChallenge)
+        );
+        assert_eq!(
+            detect_cf_challenge(
+                503,
+                &cf_hdrs,
+                "<title>Just a moment...</title><script src=\"/cdn-cgi/challenge-platform/h/g/orchestrate/chl_page/v1\"></script>"
+            ),
+            Some(CfChallengeKind::ManagedChallenge)
+        );
+        assert_eq!(
+            detect_cf_challenge(
+                403,
+                &cf_hdrs,
+                "<html><title>Error</title><p>error code: 1006</p><div class=\"cf-error-details\"></div></html>"
+            ),
+            Some(CfChallengeKind::IpBlock)
+        );
+        assert_eq!(
+            detect_cf_challenge(
+                403,
+                &cf_hdrs,
+                "<title>Attention Required! | Cloudflare</title><p>error code: 1020</p>"
+            ),
+            Some(CfChallengeKind::WafBlock)
+        );
+        assert_eq!(
+            detect_cf_challenge(403, &cf_hdrs, "error code: 1010"),
+            Some(CfChallengeKind::TlsBan)
+        );
+        assert_eq!(
+            detect_cf_challenge(429, &cf_hdrs, "rate limited"),
+            Some(CfChallengeKind::RateLimited)
+        );
+        // 正常业务页含 Turnstile 登录组件脚本但无挑战平台编排页 → 不误判
+        assert_eq!(
+            detect_cf_challenge(
+                200,
+                &cf_hdrs,
+                "<html><title>Sign in</title><script src=\"https://challenges.cloudflare.com/turnstile/v0/api.js\"></script><div class=\"cf-turnstile\"></div><p>Powered by Cloudflare</p></html>"
+            ),
+            None
+        );
+        assert_eq!(
+            detect_cf_challenge(200, &[], "{\"ok\":true,\"note\":\"behind cloudflare\"}"),
+            None
+        );
+    }
+
+    #[test]
+    fn clearance_vault_isolation_and_cookie_merge() {
+        let u = "https://Vault-Test.Example.com:443/login";
+        clearance_vault_clear(u);
+        assert!(clearance_vault_get(u).is_none());
+        clearance_vault_record(
+            u,
+            &[
+                ("cf_clearance".into(), "old".into()),
+                ("__cf_bm".into(), "bm1".into()),
+                ("JSESSIONID".into(), "business-session-must-not-leak".into()),
+                ("sid".into(), "app-session-cookie".into()),
+            ],
+            Some(("chrome142", None)),
+        );
+        assert!(is_cf_edge_cookie("cf_clearance"));
+        assert!(is_cf_edge_cookie("__cf_bm"));
+        assert!(is_cf_edge_cookie("_cfuvid"));
+        assert!(!is_cf_edge_cookie("JSESSIONID"));
+        assert!(!is_cf_edge_cookie("session"));
+        let e = clearance_vault_get(u).expect("vault entry");
+        assert_eq!(e.profile, "chrome142");
+        assert_eq!(e.cookies.len(), 2);
+        // 同源大小写规范化命中
+        assert!(clearance_vault_get("https://vault-test.example.com/other").is_some());
+        // 不同源不共享
+        assert!(clearance_vault_get("https://other.example.com/").is_none());
+
+        clearance_vault_remove_cookie(u, "cf_clearance");
+        let e2 = clearance_vault_get(u).expect("entry still there");
+        assert!(e2.cookies.iter().all(|(k, _)| k != "cf_clearance"));
+        assert!(e2.cookies.iter().any(|(k, _)| k == "__cf_bm"));
+
+        let mut pairs = parse_cookie_pairs("a=1; b=x=y; empty=");
+        assert_eq!(pairs.len(), 3);
+        assert_eq!(pairs[1].1, "x=y");
+        merge_named_cookies(&mut pairs, &[("b".to_string(), "new".to_string())]);
+        assert_eq!(cookie_header(&pairs), "a=1; b=new; empty=");
+
+        clearance_vault_clear(u);
+        assert!(clearance_vault_get(u).is_none());
     }
 }

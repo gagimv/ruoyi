@@ -28,6 +28,7 @@ fn http_identity_runtime() -> &'static std::sync::RwLock<(String, String)> {
 
 /// 在正式服务端启动时后台预热 curl_cffi `safari270_ios` Python venv（避免首个请求承担 pip 安装耗时）。
 pub fn spawn_safari_runtime_warmup() {
+    ruoyi_harness::camoufox::spawn_background_prewarm();
     tokio::spawn(async move {
         let _ = ruoyi_harness::http::ensure_safari_runtime().await;
     });
