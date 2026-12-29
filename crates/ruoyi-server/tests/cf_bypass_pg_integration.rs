@@ -392,3 +392,187 @@ async fn pg_http_challenge_browser_solve_replay_and_cookie_session() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = hits;
 }
+
+#[tokio::test]
+async fn b3_browser_proxy_error_rotates_pool_without_direct_leak() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    set_cf_browser_runner_hook(None);
+
+    let (state, _dir) = test_state();
+    {
+        let mut s = state.settings.lock();
+        s.insert("biz.scope.enforce".into(), "true".into());
+        s.insert("biz.scope.auto_approve".into(), "off".into());
+        s.insert("biz.egress.strict_proxy".into(), "true".into());
+        s.insert(
+            "biz.egress.global_proxy".into(),
+            "http://127.0.0.1:1080".into(),
+        );
+        s.insert("biz.cf_bypass.max_proxy_rotations".into(), "3".into());
+        s.insert("biz.cf_bypass.proxy_pin".into(), "true".into());
+        s.insert("biz.cf_bypass.auto_browser".into(), "false".into());
+    }
+    for url in [
+        "http://127.0.0.1:18201",
+        "http://127.0.0.1:18202",
+        "http://127.0.0.1:18203",
+        "http://127.0.0.1:18204",
+    ] {
+        state
+            .db
+            .insert(
+                "biz_proxy",
+                &[
+                    ("url", json!(url)),
+                    ("enabled", json!(1)),
+                    ("status", json!("ok")),
+                ],
+            )
+            .unwrap();
+    }
+
+    let app = build_router(state.clone());
+    let token = login(&app).await;
+    let (st, task_v) = call(
+        &app,
+        Method::POST,
+        "/business/task",
+        Some(&token),
+        Some(json!({
+            "taskName": "BROWSER-PROXY-ROT",
+            "goal": "验证浏览器代理失败池内轮换不直连",
+            "target": "proxy-rotate-test.example.com",
+            "category": "Web 渗透"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "create task failed: {task_v}");
+    assert_eq!(task_v["code"], json!(200), "create task body: {task_v}");
+    let task_id = task_v["data"]["taskId"].as_i64().unwrap_or(0);
+
+    // 场景 1：首个被粘性选中的代理一律报 NS_ERROR_PROXY_GATEWAY_TIMEOUT，换到其它代理即成功 → 必须池内轮换后拿到 200 且不直连
+    let seen: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_h = seen.clone();
+    let first_proxy: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let fp_h = first_proxy.clone();
+    let hook: BrowserRunnerHook = Arc::new(move |req, _checker| {
+        let seen_h = seen_h.clone();
+        let fp_h = fp_h.clone();
+        Box::pin(async move {
+            seen_h.lock().unwrap().push(req.proxy.clone());
+            let is_first_bad = {
+                let mut guard = fp_h.lock().unwrap();
+                if guard.is_none() {
+                    *guard = req.proxy.clone();
+                }
+                req.proxy.is_some() && *guard == req.proxy
+            };
+            if !is_first_bad && req.proxy.is_some() {
+                Ok(CamoufoxRenderResult {
+                    ok: true,
+                    engine: "camoufox".into(),
+                    final_url: req.url.clone(),
+                    status_code: 200,
+                    title: "Proxy Rotated OK".into(),
+                    user_agent: CAMOU_UA.to_string(),
+                    dom: "<html>ok</html>".into(),
+                    dom_len: 15,
+                    ..Default::default()
+                })
+            } else {
+                Ok(CamoufoxRenderResult {
+                    proxy_error: true,
+                    error: Some("NS_ERROR_PROXY_GATEWAY_TIMEOUT".into()),
+                    engine: "camoufox".into(),
+                    ..Default::default()
+                })
+            }
+        })
+    });
+    set_cf_browser_runner_hook(Some(hook));
+
+    let (st1, r1) = call(
+        &app,
+        Method::POST,
+        "/business/tool/browser",
+        Some(&token),
+        Some(json!({
+            "taskId": task_id, "url": "http://proxy-rotate-test.example.com/index",
+            "engine": "camoufox", "useJudge": false, "solveChallenge": false, "screenshot": false, "timeoutS": 20
+        })),
+    )
+    .await;
+    set_cf_browser_runner_hook(None);
+    assert_eq!(st1, StatusCode::OK, "browser request HTTP failed: {r1}");
+    assert_eq!(
+        r1["code"],
+        json!(200),
+        "expected rotated browser success, got: {r1}"
+    );
+    assert_eq!(r1["data"]["engine"], json!("camoufox"));
+    assert_eq!(r1["data"]["statusCode"], json!(200));
+    let rots = r1["data"]["browserMeta"]["proxyRotations"]
+        .as_u64()
+        .unwrap_or(0);
+    assert!(rots >= 1, "proxyRotations should be >=1, got {rots}");
+    {
+        let v = seen.lock().unwrap();
+        assert!(
+            v.iter().all(|p| p.is_some()),
+            "strict_proxy 下浏览器绝不允许直连 proxy=None: {v:?}"
+        );
+        let fp = first_proxy.lock().unwrap().clone();
+        assert!(
+            fp.is_some() && v.last() != Some(&fp),
+            "末次代理应不同于首个失败代理: last={:?} first={:?}",
+            v.last(),
+            fp
+        );
+    }
+
+    // 场景 2：全部代理节点都超时 → strict_proxy 开启时必须明确失败，且绝不直连（proxy 永远非 None）
+    let seen2: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen2_h = seen2.clone();
+    let hook2: BrowserRunnerHook = Arc::new(move |req, _checker| {
+        let seen2_h = seen2_h.clone();
+        Box::pin(async move {
+            seen2_h.lock().unwrap().push(req.proxy.clone());
+            Ok(CamoufoxRenderResult {
+                proxy_error: true,
+                error: Some("NS_ERROR_PROXY_GATEWAY_TIMEOUT".into()),
+                engine: "camoufox".into(),
+                ..Default::default()
+            })
+        })
+    });
+    set_cf_browser_runner_hook(Some(hook2));
+    let (_st2, r2) = call(
+        &app,
+        Method::POST,
+        "/business/tool/browser",
+        Some(&token),
+        Some(json!({
+            "taskId": task_id, "url": "http://proxy-rotate-test.example.com/index2",
+            "engine": "camoufox", "useJudge": false, "solveChallenge": false, "screenshot": false, "timeoutS": 20
+        })),
+    )
+    .await;
+    set_cf_browser_runner_hook(None);
+    assert_ne!(
+        r2["code"],
+        json!(200),
+        "全部代理失败时 strict_proxy 必须返回错误: {r2}"
+    );
+    assert!(
+        r2["msg"].as_str().unwrap_or("").contains("strict_proxy"),
+        "错误信息应说明 strict_proxy 拒绝直连: {r2}"
+    );
+    {
+        let v = seen2.lock().unwrap();
+        assert!(v.len() >= 2, "全失败前应先尝试池内轮换: {v:?}");
+        assert!(
+            v.iter().all(|p| p.is_some()),
+            "strict_proxy 下全失败也不允许直连: {v:?}"
+        );
+    }
+}

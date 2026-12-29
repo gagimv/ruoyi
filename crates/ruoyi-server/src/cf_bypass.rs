@@ -984,7 +984,7 @@ pub async fn run_browser_render_task(
     let cfg = CfBypassSettings::from_state(state);
     let base_proxy = crate::routes::tools::pick_proxy(state).map_err(|e| e.msg)?;
     let strict_proxy = crate::routes::tools::strict_proxy_enabled(state);
-    let proxy = effective_proxy_for(state, &params.url, base_proxy.as_deref(), &cfg).await;
+    let mut proxy = effective_proxy_for(state, &params.url, base_proxy.as_deref(), &cfg).await;
 
     let settle_ms = if params.wait_ms == 0 {
         1500
@@ -1028,15 +1028,34 @@ pub async fn run_browser_render_task(
     let checker = scope_checker_for(state, params.task_id);
     let mut res = invoke_browser(&req, checker.clone()).await?;
     let mut direct_fallback = false;
+    let mut proxy_rotations = 0u32;
+
+    // 代理连接失败（上游节点超时/网关错误，区别于目标站 403/挑战）时，先在候选代理池内轮换到未试过的上游出口重试；
+    // strict_proxy 开启时绝不因代理故障自动直连泄露真实出口 IP。
+    while res.proxy_error && proxy_rotations < cfg.max_proxy_rotations {
+        let Some(next_proxy) =
+            rotate_proxy_for(state, &params.url, base_proxy.as_deref(), &cfg).await
+        else {
+            break;
+        };
+        if proxy.as_deref() == Some(next_proxy.as_str()) {
+            break;
+        }
+        clearance_vault_remove_cookie(&params.url, "cf_clearance");
+        proxy = Some(next_proxy.clone());
+        req.proxy = Some(next_proxy);
+        proxy_rotations += 1;
+        res = invoke_browser(&req, checker.clone()).await?;
+    }
 
     if res.proxy_error && !strict_proxy && proxy.is_some() {
-        // 非严格出口策略：代理失败时允许直连一次并显式告警（与 http_request 的 egress_fallback 一致）
+        // 非严格出口策略：池内轮换后代理仍失败才允许直连一次并显式告警（与 http_request 的 egress_fallback 一致）
         req.proxy = None;
         let r2 = invoke_browser(&req, checker).await?;
         if r2.ok || !r2.proxy_error {
             direct_fallback = true;
             let reason = format!(
-                "browser_render 出口代理不可用，已绕过代理直连重试（出口 IP 已暴露给目标）：{}",
+                "browser_render 出口代理轮换后仍不可用，已绕过代理直连重试（出口 IP 已暴露给目标）：{}",
                 res.error.clone().unwrap_or_default()
             );
             crate::routes::tools::record_egress_fallback(
@@ -1052,12 +1071,13 @@ pub async fn run_browser_render_task(
 
     if res.proxy_error {
         return Err(format!(
-            "浏览器经出口代理连接目标失败{}: {}",
+            "浏览器经出口代理连接目标失败{}（已尝试代理池轮换 {} 次）: {}",
             if strict_proxy {
                 "（strict_proxy 已开启，拒绝直连）"
             } else {
                 ""
             },
+            proxy_rotations,
             res.error.clone().unwrap_or_default()
         ));
     }
@@ -1092,6 +1112,7 @@ pub async fn run_browser_render_task(
 
     let meta = json!({
         "engine": res.engine,
+        "proxyRotations": proxy_rotations,
         "camoufoxFallback": res.camoufox_error.is_some(),
         "camoufoxError": res.camoufox_error,
         "finalUrl": res.final_url,
