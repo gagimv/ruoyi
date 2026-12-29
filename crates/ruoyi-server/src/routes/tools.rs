@@ -2157,6 +2157,7 @@ pub async fn artifact_upload(
             &format!("附件上传对象存储失败（保留本地副本）：{e}"),
         ),
     }
+    crate::hf_persist::enqueue_kick(&state, vec![stored_path.clone()]);
     let sha = sha256_hex(&part.data);
     let id = state
         .db
@@ -2252,6 +2253,7 @@ pub async fn artifact_download(
     let data = match data_opt {
         Some(b) => b,
         None => {
+            let _ = crate::hf_persist::ensure_rel(&state, rel).await;
             let path = state.config.data_dir.join(rel);
             std::fs::read(&path).map_err(|_| ApiError::not_found("附件文件已丢失"))?
         }
@@ -2315,6 +2317,7 @@ pub async fn artifact_delete(
             if !rel.contains("..") {
                 let _ = std::fs::remove_file(state.config.data_dir.join(rel));
                 let _ = crate::storage::delete(rel).await;
+                crate::hf_persist::delete_remote_rels(&state, &[rel.to_string()]).await;
             }
         }
     }
@@ -2357,6 +2360,7 @@ pub async fn artifact_export_zip(
             }
         }
         if data.is_none() {
+            let _ = crate::hf_persist::ensure_rel(&state, rel).await;
             data = std::fs::read(state.config.data_dir.join(rel)).ok();
         }
         let Some(data) = data else { continue };
@@ -3677,6 +3681,7 @@ pub async fn workspace_list(
         .unwrap_or(0);
     let rel = q.get("path").cloned().unwrap_or_default();
     let (root_real, path, clean_rel) = ws_resolve(&state, task_id, &rel)?;
+    crate::hf_persist::hydrate_task(&state, task_id).await;
     if !path.exists() {
         return Err(ApiError::not_found("路径不存在"));
     }
@@ -3730,6 +3735,7 @@ pub async fn workspace_read(
     if clean_rel.is_empty() {
         return Err(ApiError::bad_request("是目录，不能作为文件读取"));
     }
+    crate::hf_persist::hydrate_task(&state, task_id).await;
     let meta = std::fs::metadata(&path).map_err(|_| ApiError::not_found("文件不存在"))?;
     if meta.is_dir() {
         return Err(ApiError::bad_request("是目录，不能作为文件读取"));
@@ -3773,6 +3779,7 @@ pub async fn workspace_write(
     }
     std::fs::write(&path, body_str(&body, "content").as_bytes())
         .map_err(|e| ApiError::error(format!("写入失败: {e}")))?;
+    crate::hf_persist::enqueue_kick(&state, vec![format!("tasks/{task_id}/{clean_rel}")]);
     json_ok(RuoYi::ok_msg_data("写入成功", json!({ "path": clean_rel })))
 }
 
@@ -3817,6 +3824,7 @@ pub async fn workspace_delete(
     } else {
         std::fs::remove_file(&path).map_err(|e| ApiError::error(format!("删除失败: {e}")))?;
     }
+    crate::hf_persist::delete_remote_subtree(&state, &format!("tasks/{task_id}/{clean_rel}")).await;
     json_ok(RuoYi::ok_msg("删除成功"))
 }
 
@@ -3866,6 +3874,7 @@ pub async fn workspace_download(
     if clean_rel.is_empty() {
         return Err(ApiError::bad_request("是目录，不能下载"));
     }
+    crate::hf_persist::hydrate_task(&state, task_id).await;
     let meta = std::fs::metadata(&path).map_err(|_| ApiError::not_found("文件不存在"))?;
     if meta.is_dir() {
         return Err(ApiError::bad_request("是目录，不能下载"));
@@ -3946,6 +3955,7 @@ pub async fn workspace_upload(
         }
         std::fs::write(&dest, &p.data)
             .map_err(|e| ApiError::error(format!("保存失败 {name}: {e}")))?;
+        crate::hf_persist::enqueue_kick(&state, vec![format!("tasks/{task_id}/{rel_norm}")]);
         saved.push(rel_norm);
     }
     if saved.is_empty() {

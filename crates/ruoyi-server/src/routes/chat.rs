@@ -266,6 +266,7 @@ pub async fn conversation_upload(
             ("create_time", json!(now_string())),
         ],
     );
+    crate::hf_persist::enqueue_kick(&state, vec![format!("chat-uploads/{stored}")]);
     let url = format!("/business/chat-uploads/{stored}");
     json_ok(RuoYi::ok_msg_data(
         "上传成功",
@@ -291,6 +292,7 @@ pub async fn chat_upload_get(
     let data = match data_opt {
         Some(b) => b,
         None => {
+            let _ = crate::hf_persist::ensure_rel(&state, &format!("chat-uploads/{name}")).await;
             let path = state.config.data_dir.join("chat-uploads").join(&name);
             std::fs::read(&path).map_err(|_| ApiError::not_found("附件不存在"))?
         }

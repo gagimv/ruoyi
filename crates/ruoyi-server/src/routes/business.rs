@@ -660,6 +660,12 @@ pub async fn task_upload(
             "abs": abs
         }));
     }
+    let draft_rels: Vec<String> = attachments
+        .iter()
+        .filter_map(|a| a["name"].as_str())
+        .map(|base| format!("drafts/{draft_id}/uploads/{base}"))
+        .collect();
+    crate::hf_persist::enqueue_kick(&state, draft_rels);
     json_ok(RuoYi::ok_data(json!({ "attachments": attachments })))
 }
 
@@ -743,6 +749,7 @@ pub(crate) fn finalize_task_uploads(
     }
     let _ = std::fs::remove_dir_all(&src_dir);
     let _ = std::fs::remove_dir(state.config.data_dir.join("drafts").join(draft_id));
+    crate::hf_persist::notify_draft_moved(state, task_id, draft_id);
     Ok(())
 }
 

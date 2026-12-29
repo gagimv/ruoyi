@@ -156,6 +156,7 @@ pub async fn execute_task_pipeline(
         .data_dir
         .join("tasks")
         .join(task_id.to_string());
+    crate::hf_persist::hydrate_task(state, task_id).await;
     let goal_text = format!("{}（目标：{}）", task.goal, task.target);
     let opts = RunOptions::new(task_id, &goal_text, &workdir)
         .with_tier(tier)

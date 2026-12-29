@@ -138,6 +138,7 @@ fn save_upload(
     std::fs::write(dir.join(&new_name), data)
         .map_err(|e| ApiError::error(format!("写入文件失败: {e}")))?;
     let file_name = format!("{rel_dir}/{new_name}");
+    crate::hf_persist::enqueue_kick(state, vec![file_name.clone()]);
     let url = if !state.config.public_base_url.is_empty() {
         format!(
             "{}/profile/{file_name}",
@@ -285,6 +286,16 @@ pub async fn download(
 ) -> Result<Response, ApiError> {
     let file_name = q.get("fileName").cloned().unwrap_or_default();
     let delete = q.get("delete").map(|v| v == "true").unwrap_or(false);
+    if !file_name.contains("..") {
+        let clean = file_name.trim_start_matches('/');
+        let up_rel = if clean.starts_with("upload/") {
+            clean.to_string()
+        } else {
+            format!("upload/{clean}")
+        };
+        let _ = crate::hf_persist::ensure_rel(&state, &up_rel).await;
+        let _ = crate::hf_persist::ensure_rel(&state, clean).await;
+    }
     file_download(&state, &file_name, delete)
 }
 
@@ -299,6 +310,16 @@ pub async fn download_resource(
         .or_else(|| q.get("fileName"))
         .cloned()
         .unwrap_or_default();
+    if !file_name.contains("..") {
+        let clean = file_name.trim_start_matches('/');
+        let up_rel = if clean.starts_with("upload/") {
+            clean.to_string()
+        } else {
+            format!("upload/{clean}")
+        };
+        let _ = crate::hf_persist::ensure_rel(&state, &up_rel).await;
+        let _ = crate::hf_persist::ensure_rel(&state, clean).await;
+    }
     file_download(&state, &file_name, false)
 }
 

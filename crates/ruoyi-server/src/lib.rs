@@ -27,6 +27,7 @@ pub mod enterprise_auth;
 pub mod expert;
 pub mod gateway;
 pub mod hexbrain_sync;
+pub mod hf_persist;
 pub mod honeyguard;
 pub mod honeyguard_guard;
 pub mod host_install;
@@ -1596,6 +1597,30 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::ops::hostenv_catalog),
         )
         .route(
+            "/business/hf-persist/status",
+            get(crate::hf_persist::status),
+        )
+        .route(
+            "/business/hf-persist/config",
+            post(crate::hf_persist::save_config),
+        )
+        .route(
+            "/business/hf-persist/test",
+            post(crate::hf_persist::test_conn),
+        )
+        .route(
+            "/business/hf-persist/sync",
+            post(crate::hf_persist::sync_now),
+        )
+        .route(
+            "/business/hf-persist/restore",
+            post(crate::hf_persist::restore_now),
+        )
+        .route(
+            "/business/hf-persist/objects",
+            get(crate::hf_persist::list_objects),
+        )
+        .route(
             "/business/capabilities/status",
             get(routes::ops::capabilities_status),
         )
@@ -2444,6 +2469,7 @@ pub fn build_router(state: AppState) -> Router {
     scheduler::spawn_intercept_auto_approve(health_state.clone());
     engine::spawn_recovery(health_state.clone());
     datakey::spawn_startup_migration(health_state.clone());
+    crate::hf_persist::spawn_background_sync(health_state.clone());
     scheduler::spawn_scheduler(health_state);
     app
 }

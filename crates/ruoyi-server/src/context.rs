@@ -113,6 +113,10 @@ fn discipline_lines(state: &AppState, task_id: i64) -> Vec<String> {
         "- 浏览器硬约束：页面渲染/截图/JS 与 Cloudflare 挑战统一使用 browser_render 工具（已代码锁定 Camoufox 引擎）；chromium 已从宿主工具移除，禁止调用或安装 chromium。"
             .to_string(),
     );
+    lines.push(
+        "- 文件持久化：过程文件、脚本、下载样本与证据附件请保存在任务工作目录（tasks/<task_id>/...）内，平台会自动加密上传到 HuggingFace（.gguf 封装）并在跨 Runner 接棒后自动恢复缺失文件，无需手动上传外部网盘。"
+            .to_string(),
+    );
     if let Ok(rows) = state
         .db
         .query_json("SELECT content FROM biz_constraint WHERE task_id = ? AND enabled = 1 ORDER BY constraint_id", &[json!(task_id)])

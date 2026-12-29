@@ -1966,4 +1966,20 @@ CREATE TABLE IF NOT EXISTS biz_det_meta (
   update_time TEXT NOT NULL DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS biz_hf_object (
+  rel_path TEXT PRIMARY KEY,
+  size BIGINT NOT NULL DEFAULT 0,
+  mtime_ms BIGINT NOT NULL DEFAULT 0,
+  sha256 TEXT NOT NULL DEFAULT '',
+  is_multipart BIGINT NOT NULL DEFAULT 0,
+  part_count BIGINT NOT NULL DEFAULT 1,
+  repo_paths TEXT NOT NULL DEFAULT '[]',
+  manifest TEXT NOT NULL DEFAULT '{}',
+  status TEXT NOT NULL DEFAULT 'pending',
+  last_error TEXT NOT NULL DEFAULT '',
+  synced_at TEXT NOT NULL DEFAULT '',
+  update_time TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_biz_hf_object_status ON biz_hf_object(status);
+
 "#;

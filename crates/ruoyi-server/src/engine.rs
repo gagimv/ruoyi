@@ -2056,6 +2056,8 @@ async fn execute_intent(
         .data_dir
         .join("tasks")
         .join(task_id.to_string());
+    // Worker 执行前确保任务工作区在 HF 中持久化过的文件已回源到本地（含沙箱挂载目录）
+    crate::hf_persist::hydrate_task(state, task_id).await;
     let constraints: Vec<String> = state
         .db
         .query_json("SELECT content FROM biz_constraint WHERE task_id = ? AND enabled = 1 ORDER BY constraint_id", &[json!(task_id)])
@@ -2945,6 +2947,8 @@ async fn run_engine(
     heartbeat(&state, task_id);
     // 内网域渗透：任务启动即幂等注入最高权限必要验收目标（仅内网/域渗透任务生效）
     let _ = crate::intranet_gate::ensure_privilege_goal(&state, task_id);
+    // 跨 Runner 接棒防丢：任务启动前从 HuggingFace 回源本地缺失的过程文件/上传附件/证据附件
+    crate::hf_persist::hydrate_task(&state, task_id).await;
     let _ = ensure_assets(&state, &task);
     ensure_goal_node(&state, task_id, &task.task_name);
     sync_graph(&state, task_id, &task.task_name);

@@ -2718,6 +2718,30 @@ const EDITABLE_KEYS: &[(&str, &str)] = &[
         "biz.install.pypi",
         "PyPI 安装源（空=系统默认 / tencent / tuna）",
     ),
+    (
+        "biz.hf.enabled",
+        "HuggingFace 持久化开关（true/false，默认 true；配置 token 与 repo_id 后生效）",
+    ),
+    (
+        "biz.hf.token",
+        "HuggingFace Write Token（hf_...，落库加密；亦可用环境变量 HF_TOKEN）",
+    ),
+    (
+        "biz.hf.repo_id",
+        "HuggingFace 公开仓库 ID（如 用户名/ruoyi-persist，自动创建 public 仓库）",
+    ),
+    (
+        "biz.hf.repo_type",
+        "HuggingFace 仓库类型（dataset/model/space，默认 dataset）",
+    ),
+    (
+        "biz.hf.endpoint",
+        "HuggingFace 端点（默认 https://huggingface.co）",
+    ),
+    (
+        "biz.hf.prefix",
+        "HuggingFace 存储前缀（默认 ruoyi-persist，远端统一 .gguf 加密对象）",
+    ),
 ];
 
 pub async fn settings_full(
@@ -2728,7 +2752,7 @@ pub async fn settings_full(
     let mut items = Vec::new();
     let plain_mode = crate::routes::backup::plain_enabled(&state);
     for (key, label) in EDITABLE_KEYS {
-        let default_val = if *key == "biz.backup.plaintext" {
+        let default_val = if *key == "biz.backup.plaintext" || *key == "biz.hf.enabled" {
             "true"
         } else if *key == "biz.opsec.http_profile" {
             "iphone_safari"
@@ -2994,9 +3018,25 @@ pub async fn settings_put(
                 "biz.docpreview.max_pages 需为 1-10 的整数",
             ));
         }
+        if key == "biz.hf.repo_type" && !matches!(sval.as_str(), "" | "dataset" | "model" | "space")
+        {
+            return Err(ApiError::bad_request(
+                "biz.hf.repo_type 仅支持 dataset/model/space/空",
+            ));
+        }
+        if key == "biz.hf.endpoint"
+            && !sval.trim().is_empty()
+            && !sval.trim().starts_with("http://")
+            && !sval.trim().starts_with("https://")
+        {
+            return Err(ApiError::bad_request(
+                "biz.hf.endpoint 须以 http:// 或 https:// 开头或留空",
+            ));
+        }
         if matches!(
             key.as_str(),
-            "biz.honeyguard.enabled"
+            "biz.hf.enabled"
+                | "biz.honeyguard.enabled"
                 | "biz.scope.enforce"
                 | "biz.backup.plaintext"
                 | "biz.opsec.identity_enabled"

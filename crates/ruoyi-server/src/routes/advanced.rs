@@ -283,6 +283,9 @@ async fn resolve_artifact_path(
 ) -> Option<std::path::PathBuf> {
     let mut path = state.config.data_dir.join(rel);
     if !path.is_file() {
+        let _ = crate::hf_persist::ensure_rel(state, rel).await;
+    }
+    if !path.is_file() {
         if let Ok(Some(bytes)) = crate::storage::get(rel).await {
             let tmp_dir = state.config.data_dir.join("tmp-s3");
             let _ = std::fs::create_dir_all(&tmp_dir);
@@ -923,10 +926,25 @@ pub async fn app_log_list(
 }
 
 pub async fn storage_status(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     Extension(_user): Extension<CurrentUser>,
 ) -> ApiResp {
-    json_ok(RuoYi::ok_data(crate::storage::status()))
+    let mut v = crate::storage::status();
+    if let Some(obj) = v.as_object_mut() {
+        let hf_cfg = crate::hf_persist::HfConfig::from_state(&state);
+        obj.insert(
+            "hf".into(),
+            json!({
+                "configured": hf_cfg.active(),
+                "enabled": hf_cfg.enabled,
+                "repoId": hf_cfg.repo_id,
+                "repoType": hf_cfg.repo_type,
+                "repoUrl": hf_cfg.repo_url(),
+                "suffix": crate::hf_persist::SUFFIX,
+            }),
+        );
+    }
+    json_ok(RuoYi::ok_data(v))
 }
 
 /// POST /business/llm/chat/stream — SSE 流式对话（`data: {"delta":"..."}`、`event: usage`、`event: error`）

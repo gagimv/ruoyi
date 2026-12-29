@@ -512,6 +512,114 @@ export function registerRuoyiViews(ctx) {
             toast(r.msg || "更新包已处理");
           } catch (e) { toast(e.message, "err"); }
         };
+
+        // HuggingFace 持久化卡片：过程文件 / 证据附件 / 上传附件加密 .gguf 存公开仓库，跨接棒自动恢复
+        const hfc = document.createElement("div");
+        hfc.className = "card";
+        hfc.id = "set-hf-persist-card";
+        hfc.style.gridColumn = "1 / -1";
+        hfc.innerHTML =
+          '<div class="card-head"><b>HuggingFace 持久化（过程文件 / 证据 / 附件）</b><span class="hint">小于 5GB 加密为 .gguf 放公开空间；大于 5GB 分包压缩加密为多个 .gguf；接棒后自动恢复缺失文件</span></div>' +
+          '<div class="card-body form-stack">' +
+          '<label>启用开关<select id="hf-p-enabled"><option value="true">true（启用）</option><option value="false">false（关闭）</option></select></label>' +
+          '<label>公开仓库 ID<input id="hf-p-repo" placeholder="你的用户名/ruoyi-persist（不存在时自动创建 private=false 公开仓库）"/></label>' +
+          '<label>仓库类型<select id="hf-p-rtype"><option value="dataset">dataset（推荐）</option><option value="model">model</option><option value="space">space</option></select></label>' +
+          '<label>HuggingFace Write Token<input id="hf-p-token" type="password" placeholder="hf_...（留空保持已存 Token，或使用环境变量 / Secret HF_TOKEN）"/></label>' +
+          '<label>仓库内前缀<input id="hf-p-prefix" placeholder="ruoyi-persist"/></label>' +
+          '<label>HF 端点<input id="hf-p-endpoint" placeholder="https://huggingface.co"/></label>' +
+          '<div class="ops">' +
+          '<button class="btn btn-sm btn-primary" id="hf-p-save">保存配置</button>' +
+          '<button class="btn btn-sm" id="hf-p-test">测试连接/建仓</button>' +
+          '<button class="btn btn-sm" id="hf-p-sync">立即同步</button>' +
+          '<button class="btn btn-sm" id="hf-p-restore">补回缺失文件</button>' +
+          '</div>' +
+          '<div class="meta-row" id="hf-p-status"></div>' +
+          '<div id="hf-p-out"></div>' +
+          '</div>';
+        grid.appendChild(hfc);
+        const hfFillStatus = async () => {
+          try {
+            const r = await api("/business/hf-persist/status");
+            const d = r.data || {};
+            const st = $("#hf-p-status");
+            if (!st) return;
+            $("#hf-p-enabled").value = d.enabled === false ? "false" : "true";
+            if (document.activeElement !== $("#hf-p-repo")) $("#hf-p-repo").value = d.repoId || "";
+            $("#hf-p-rtype").value = d.repoType || "dataset";
+            if (document.activeElement !== $("#hf-p-prefix")) $("#hf-p-prefix").value = d.prefix || "ruoyi-persist";
+            if (document.activeElement !== $("#hf-p-endpoint")) $("#hf-p-endpoint").value = d.endpoint || "https://huggingface.co";
+            const c = d.counts || {};
+            const stateBadge = !d.enabled ? badge("已关闭", "tier") : (d.active ? badge("运行中", "st-completed") : badge("未配置 Token 或仓库", "st-paused"));
+            st.innerHTML = stateBadge +
+              badge("已同步 " + (c.synced || 0) + " 个（" + fmtBytesHf(c.syncedBytes || 0) + "）", "st-completed") +
+              badge("待同步 " + (c.pending || 0), "tier") +
+              badge("失败 " + (c.failed || 0), (c.failed || 0) > 0 ? "st-failed" : "tier") +
+              badge("后缀 " + (d.suffix || ".gguf"), "tier") +
+              (d.repoUrl ? badge("公开仓库 " + d.repoId, "tier") : "");
+          } catch (e) {}
+        };
+        const fmtBytesHf = (n) => {
+          n = Number(n) || 0;
+          if (n < 1024) return n + " B";
+          if (n < 1048576) return (n / 1024).toFixed(1) + " KB";
+          if (n < 1073741824) return (n / 1048576).toFixed(1) + " MB";
+          return (n / 1073741824).toFixed(2) + " GB";
+        };
+        const hfOut = (html) => { const o = $("#hf-p-out"); if (o) o.innerHTML = html; };
+        $("#hf-p-save").onclick = async () => {
+          try {
+            const body = {
+              enabled: $("#hf-p-enabled").value === "true",
+              repoId: $("#hf-p-repo").value.trim(),
+              repoType: $("#hf-p-rtype").value,
+              token: $("#hf-p-token").value.trim(),
+              prefix: $("#hf-p-prefix").value.trim() || "ruoyi-persist",
+              endpoint: $("#hf-p-endpoint").value.trim() || "https://huggingface.co",
+            };
+            const r = await api("/business/hf-persist/config", { method: "POST", body });
+            $("#hf-p-token").value = "";
+            toast(r.msg || "HuggingFace 持久化配置已保存");
+            await hfFillStatus();
+          } catch (e) { toast(e.message, "err"); }
+        };
+        $("#hf-p-test").onclick = async () => {
+          hfOut('<div class="loading">测试 HuggingFace 连接与建仓中…</div>');
+          try {
+            const r = await api("/business/hf-persist/test", { method: "POST", body: {} });
+            const d = r.data || {};
+            if (d.tokenPresent === false) {
+              hfOut('<div class="banner banner-warn">' + esc("HF 端点连通正常（endpointReachable=" + d.endpointReachable + "），但尚未配置 Token：请填写 Token 与仓库 ID 后保存再测试建仓") + "</div>");
+            } else {
+              hfOut('<div class="banner banner-ok">' + esc("连接成功：仓库 " + (d.repoId || "") + "（" + ((d.repo && d.repo.private) ? "private" : "public 公开") + "），账号 " + ((d.whoami && d.whoami.name) || "-") + "，" + (d.repoUrl || "") + "</div>"));
+            }
+            toast("HuggingFace 连接检测完成");
+          } catch (e) {
+            hfOut('<div class="banner banner-warn">' + esc("测试失败：" + e.message) + "</div>");
+            toast(e.message, "err");
+          }
+          await hfFillStatus();
+        };
+        $("#hf-p-sync").onclick = async () => {
+          hfOut('<div class="loading">正在扫描本地过程文件/证据/附件并加密上传到 HF…</div>');
+          try {
+            const r = await api("/business/hf-persist/sync", { method: "POST", body: { force: false, maxItems: 2000 } });
+            const d = r.data || {};
+            hfOut('<div class="banner ' + ((d.failed || 0) > 0 ? "banner-warn" : "banner-ok") + '">' + esc(d.active === false ? (d.message || "未配置 HF 持久化") : "同步完成：新上传 " + (d.uploaded || 0) + " 个，跳过未变化 " + (d.unchanged || 0) + " 个，失败 " + (d.failed || 0) + " 个") + "</div>");
+            toast(r.msg || (d.active === false ? "未配置 HF 持久化" : "HF 同步完成"));
+          } catch (e) { hfOut('<div class="banner banner-warn">' + esc("同步失败：" + e.message) + "</div>"); toast(e.message, "err"); }
+          await hfFillStatus();
+        };
+        $("#hf-p-restore").onclick = async () => {
+          hfOut('<div class="loading">正在从 HuggingFace 拉取本地缺失的文件…</div>');
+          try {
+            const r = await api("/business/hf-persist/restore", { method: "POST", body: { force: false } });
+            const d = r.data || {};
+            hfOut('<div class="banner banner-ok">' + esc("恢复完成：本次补回 " + (d.restored || 0) + " 个缺失文件，本地已存在 " + (d.alreadyLocal || 0) + " 个") + "</div>");
+            toast("已从 HF 检查补回缺失文件");
+          } catch (e) { hfOut('<div class="banner banner-warn">' + esc("恢复失败：" + e.message) + "</div>"); toast(e.message, "err"); }
+          await hfFillStatus();
+        };
+        hfFillStatus();
       } catch {}
     };
   }
