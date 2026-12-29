@@ -548,7 +548,8 @@ pub async fn run_camoufox(
         None => None,
     };
 
-    let nonce = format!("{}-{}", std::process::id(), now_ms() % 1_000_000_000);
+    // 每次调用使用 UUID 保证结果文件全局唯一：同进程并发调用即使同毫秒启动也绝不共用 result_path（防跨任务 Cookie/DOM 串台）
+    let nonce = format!("{}-{}", std::process::id(), uuid::Uuid::new_v4().simple());
     let result_path = std::env::temp_dir().join(format!("ruoyi-camoufox-{nonce}.json"));
     let timeout_s = req.timeout_s.clamp(10, 90);
     let challenge_wait_s = req.challenge_wait_s.min(60);
