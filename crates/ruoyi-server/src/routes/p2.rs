@@ -2585,6 +2585,11 @@ pub(crate) async fn create_host_job(
     action: &str,
 ) -> Result<i64, ApiError> {
     let tool = tool.trim().to_lowercase();
+    if tool == "chromium" || tool == "chromium-browser" {
+        return Err(ApiError::bad_request(
+            "chromium 已从宿主工具目录移除并禁止安装；浏览器渲染请使用内置 browser_render（已硬约束使用 Camoufox）",
+        ));
+    }
     if tool.is_empty()
         || tool.len() > 64
         || !tool

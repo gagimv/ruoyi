@@ -1,4 +1,4 @@
-//! 宿主环境体检（对齐 `hosttools`）：108 项工具/协议库统一目录 + PATH/路径/Python 模块探测，
+//! 宿主环境体检（对齐 `hosttools`）：107 项工具/协议库统一目录 + PATH/路径/Python 模块探测（chromium 已移除，统一使用 Camoufox），
 //! 并驱动「宿主环境」页面与 Agent 提示（`cached_summary_text` 注入可用工具与用途）。
 //!
 //! 同一份 catalog 同时给出缺失时的安装提示；环境检测结果缓存 30 秒，`refresh=1` 强制刷新。
@@ -877,17 +877,6 @@ pub const CATALOG: &[ToolDef] = &[
         purpose: "SMB/WinRM 横移与凭据喷洒(现代版 CrackMapExec；PyPI 已撤包，需源码安装)",
     },
     ToolDef {
-        name: "chromium",
-        bin: "chromium",
-        category: "web",
-        kind: "apt",
-        apt: "chromium",
-        pip: "",
-        detect: "",
-        repo: "",
-        purpose: "无头浏览器渲染/截图(浏览器自动化与 SPA 接口提取)",
-    },
-    ToolDef {
         name: "semgrep",
         bin: "",
         category: "code",
@@ -1273,6 +1262,28 @@ pub fn auto_install_cmd(t: &ToolDef) -> Option<String> {
     }
 }
 
+/// 判断命令段是否直接调用 chromium / chromium-browser 浏览器二进制（平台已统一使用 Camoufox）。
+pub fn is_chromium_browser_invocation(command: &str) -> bool {
+    for seg in command.split([';', '\n', '|', '&']) {
+        let toks: Vec<&str> = seg.split_whitespace().collect();
+        for (idx, raw) in toks.iter().enumerate() {
+            let t = raw.trim_matches(|c| c == '\'' || c == '"' || c == '(');
+            if t.starts_with('-')
+                || matches!(t, "sudo" | "nohup" | "setsid" | "timeout" | "nice" | "env")
+                || (t.contains('=') && !t.contains('/') && idx == 0)
+            {
+                continue;
+            }
+            let base = t.rsplit('/').next().unwrap_or(t);
+            if matches!(base, "chromium" | "chromium-browser") {
+                return true;
+            }
+            break;
+        }
+    }
+    false
+}
+
 pub fn find_tool(name_or_bin: &str) -> Option<&'static ToolDef> {
     let q = name_or_bin.trim().to_lowercase();
     CATALOG.iter().find(|t| {
@@ -1481,7 +1492,7 @@ pub fn hostd_info(state: &AppState) -> Value {
     })
 }
 
-/// 108 项工具体检（缓存 30 秒；`refresh=true` 强制刷新）。
+/// 107 项工具体检（缓存 30 秒；`refresh=true` 强制刷新；不含已移除的 chromium）。
 pub async fn inventory(state: &AppState, refresh: bool) -> Value {
     if !refresh {
         let cache = state.hostenv_cache.lock();
@@ -1646,7 +1657,7 @@ pub fn cached_summary_text(state: &AppState, max_chars: usize) -> String {
                 .collect()
         })
         .unwrap_or_default();
-    let total = val["total"].as_u64().unwrap_or(108);
+    let total = val["total"].as_u64().unwrap_or(CATALOG.len() as u64);
     let available = val["available"]
         .as_u64()
         .unwrap_or(avail_lines.len() as u64);
@@ -1654,7 +1665,7 @@ pub fn cached_summary_text(state: &AppState, max_chars: usize) -> String {
     let header = format!(
         "\n\n[本机宿主环境工具（已探测可用 {available}/{total} 个，缺失 {missing} 个）——以下命令可由执行型 Agent 直接经 bash 调用（在 run_tool 白名单内的也可用 run_tool）；可按用途挑选对口工具，不要只凭名字猜测，也不要用 python 从零造轮子]\n"
     );
-    let footer = "\n注意：只使用上面列出的可用工具或确认 PATH 中存在的命令，不要臆测未列出的工具已安装；不要自行安装缺失工具（需要时在 record_fact / 小结中写明缺失工具名，提醒运营者在「宿主环境」页安装，或由 hostfix 处理）。";
+    let footer = "\n注意：只使用上面列出的可用工具或确认 PATH 中存在的命令，不要臆测未列出的工具已安装；不要自行安装缺失工具（需要时在 record_fact / 小结中写明缺失工具名，提醒运营者在「宿主环境」页安装，或由 hostfix 处理）。浏览器渲染/截图/JS 与 Cloudflare 挑战一律使用内置 browser_render 工具（已硬约束使用 Camoufox），禁止使用 chromium / chromium-browser 命令或安装 chromium。";
     let mut out = header;
     if avail_lines.is_empty() {
         out.push_str(
@@ -1691,7 +1702,7 @@ mod tests {
 
     #[test]
     fn catalog_size_and_all_categories() {
-        assert_eq!(CATALOG.len(), 108);
+        assert_eq!(CATALOG.len(), 107);
         let mut seen = std::collections::HashSet::new();
         for t in CATALOG {
             assert!(
@@ -1704,7 +1715,26 @@ mod tests {
         }
         assert!(seen.len() >= 10, "categories used = {}", seen.len());
         assert!(find_tool("nmap").is_some());
-        assert!(find_tool("chromium").is_some());
+        assert!(
+            find_tool("chromium").is_none(),
+            "chromium 已从宿主目录移除，统一使用 Camoufox"
+        );
+        assert!(is_chromium_browser_invocation(
+            "chromium --headless https://a.example"
+        ));
+        assert!(is_chromium_browser_invocation(
+            "sudo chromium-browser --no-sandbox"
+        ));
+        assert!(is_chromium_browser_invocation(
+            "nmap 127.0.0.1; chromium --dump-dom http://a"
+        ));
+        assert!(!is_chromium_browser_invocation("echo chromium"));
+        assert!(!is_chromium_browser_invocation(
+            "cat /etc/chromium/policy.json"
+        ));
+        assert!(!is_chromium_browser_invocation(
+            "python3 chromium_parser.py"
+        ));
         assert!(
             find_tool("magick")
                 .map(|t| t.name == "imagemagick")

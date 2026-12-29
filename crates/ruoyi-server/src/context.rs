@@ -109,6 +109,10 @@ pub fn ensure_goal_node(state: &AppState, task_id: i64, title: &str) -> i64 {
 /// 纪律字段（操作约束 + 未消费 hint）：即使超预算也永不折叠。
 fn discipline_lines(state: &AppState, task_id: i64) -> Vec<String> {
     let mut lines = Vec::new();
+    lines.push(
+        "- 浏览器硬约束：页面渲染/截图/JS 与 Cloudflare 挑战统一使用 browser_render 工具（已代码锁定 Camoufox 引擎）；chromium 已从宿主工具移除，禁止调用或安装 chromium。"
+            .to_string(),
+    );
     if let Ok(rows) = state
         .db
         .query_json("SELECT content FROM biz_constraint WHERE task_id = ? AND enabled = 1 ORDER BY constraint_id", &[json!(task_id)])

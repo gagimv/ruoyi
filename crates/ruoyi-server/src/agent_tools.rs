@@ -445,12 +445,12 @@ pub fn domain_tool_specs() -> Vec<Value> {
         ),
         tool(
             "browser_render",
-            "Render an in-scope URL with the Camoufox anti-fingerprint browser (Firefox-based C++ spoofing, humanized input, Cloudflare JS/Turnstile challenge solving with cf_clearance harvest and cookie write-back to session/vault, optional screenshot). Engine defaults to camoufox with Chromium fallback; cookies/UA/clearance are automatically reused by http_request on the same origin and proxy exit.",
+            "Render an in-scope URL with the Camoufox anti-fingerprint browser (Firefox-based C++ spoofing, humanized input, Cloudflare JS/Turnstile challenge solving with cf_clearance harvest and cookie write-back to session/vault, optional screenshot). Browser engine is hard-locked to camoufox (Chromium removed, no chromium fallback); never use chromium via bash. Cookies/UA/clearance are automatically reused by http_request on the same origin and proxy exit.",
             json!({
                 "url": {"type": "string"},
                 "wait_ms": {"type": "integer", "description": "Optional settle wait after DOM load (ms, default 1500, real time, no virtual time)"},
                 "screenshot": {"type": "boolean"},
-                "engine": {"type": "string", "description": "Browser engine: camoufox (default) or chromium"},
+                "engine": {"type": "string", "enum": ["camoufox"], "description": "Fixed to camoufox (platform hard-constraint; chromium disabled)"},
                 "solve_challenge": {"type": "boolean", "description": "Solve Cloudflare JS/Managed/Turnstile interstitial and harvest cf_clearance (default true)"},
                 "session": {"type": "string", "description": "Optional named session to load seed cookies from and save resulting cookies into"},
                 "headers": {"type": "object", "description": "Optional custom business headers (UA/sec-* are kept native to browser fingerprint)"},
@@ -2214,7 +2214,8 @@ impl AgentToolExecutor {
                 extra_headers.push((k, v));
             }
         }
-        let engine = a_str(args, "engine");
+        // 硬约束：忽略模型传入的 chromium，统一强制 Camoufox
+        let engine = "camoufox".to_string();
         let solve_challenge = args
             .get("solve_challenge")
             .and_then(|v| v.as_bool())
@@ -5758,6 +5759,26 @@ impl AgentToolExecutor {
         timeout_s: u64,
     ) -> Receipt {
         let started = Instant::now();
+        // 平台硬约束：禁用 chromium 命令行浏览器，统一引导使用 Camoufox（browser_render）
+        if crate::hostenv::is_chromium_browser_invocation(command) {
+            let msg = "[camoufox_only] 平台已移除并禁用 chromium 浏览器命令；浏览器渲染/截图/JS 与 Cloudflare 挑战请统一使用 browser_render 工具（已硬约束使用 Camoufox 引擎）。".to_string();
+            self.audit(
+                tool,
+                arguments,
+                &msg,
+                "blocked",
+                started.elapsed().as_millis() as u64,
+            );
+            return Receipt::new(
+                call_id,
+                tool,
+                arguments,
+                1,
+                "",
+                &msg,
+                started.elapsed().as_millis() as u64,
+            );
+        }
         // bash 也经过规则层与安全裁判；被拦截时返回错误回执（不真正执行）
         if let Ok(outcome) = self
             .guard_eval(

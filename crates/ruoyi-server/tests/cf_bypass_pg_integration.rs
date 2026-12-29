@@ -576,3 +576,181 @@ async fn b3_browser_proxy_error_rotates_pool_without_direct_leak() {
         );
     }
 }
+
+#[tokio::test]
+async fn b4_camoufox_hard_constraint_and_chromium_removed() {
+    use ruoyi_harness::ToolExecutor;
+
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    set_cf_browser_runner_hook(None);
+    let (state, dir) = test_state();
+    {
+        let mut s = state.settings.lock();
+        s.insert("biz.egress.strict_proxy".into(), "false".into());
+        s.insert("biz.egress.global_proxy".into(), "".into());
+        s.insert("biz.cf_bypass.auto_browser".into(), "false".into());
+    }
+    // hostenv_recipes.json 也不含 chromium 配方
+    let recipes: Value =
+        serde_json::from_str(include_str!("../assets/hostenv_recipes.json")).unwrap();
+    assert!(
+        recipes.get("chromium").is_none(),
+        "hostenv_recipes.json 不得包含 chromium"
+    );
+
+    let app = build_router(state.clone());
+    let token = login(&app).await;
+
+    // 1. /business/hostenv/catalog 列表（截图页数据源）已无 chromium，Agent 上下文摘要也不含 chromium
+    let (st_c, c_v) = call(
+        &app,
+        Method::GET,
+        "/business/hostenv/catalog?refresh=1",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(st_c, StatusCode::OK);
+    assert_eq!(c_v["code"], json!(200), "catalog body: {c_v}");
+    assert_eq!(
+        c_v["data"]["total"].as_u64(),
+        Some(107),
+        "catalog total 应为 107: {}",
+        c_v["data"]["total"]
+    );
+    let list = c_v["data"]["tools"]
+        .as_array()
+        .or_else(|| c_v["data"]["items"].as_array());
+    let tools_arr = list.expect("catalog 应返回 tools 数组");
+    assert!(
+        tools_arr
+            .iter()
+            .all(|t| t["name"].as_str() != Some("chromium")),
+        "hostenv 列表不得再出现 chromium"
+    );
+    ruoyi_server::hostenv::warm_cache(&state).await;
+    let summary_txt = ruoyi_server::hostenv::cached_summary_text(&state, 3400);
+    assert!(
+        !summary_txt.contains("chromium ——"),
+        "Agent 上下文宿主工具摘要不得包含 chromium 可用项: {summary_txt}"
+    );
+    assert!(
+        summary_txt.contains("Camoufox"),
+        "Agent 宿主工具摘要应提示统一使用 Camoufox"
+    );
+
+    // 2. REST 单个与批量安装 chromium 均被拒绝
+    let (_st_i, iv) = call(
+        &app,
+        Method::POST,
+        "/business/hostenv/install",
+        Some(&token),
+        Some(json!({"tool": "chromium", "action": "install"})),
+    )
+    .await;
+    assert_ne!(iv["code"], json!(200), "安装 chromium 必须被拒绝: {iv}");
+    assert!(iv["msg"].as_str().unwrap_or("").contains("Camoufox"));
+    let (_st_b, bv) = call(
+        &app,
+        Method::POST,
+        "/business/hostenv/install-batch",
+        Some(&token),
+        Some(json!({"tools": ["nmap", "chromium"]})),
+    )
+    .await;
+    let skipped = bv["data"]["skipped"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        skipped
+            .iter()
+            .any(|x| x["tool_id"].as_str() == Some("chromium")),
+        "批量安装 chromium 应进入 skipped: {bv}"
+    );
+    // 清理批量测试刚入队的 nmap job，避免后台线程真实执行安装
+    state
+        .db
+        .execute("DELETE FROM biz_host_job WHERE status = 'queued'", &[])
+        .unwrap();
+
+    // 3. 即使模型/调用方显式传 engine="chromium"，浏览器执行器收到的仍是 camoufox 且 allow_chromium_fallback=false
+    let captured: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_h = captured.clone();
+    let hook: BrowserRunnerHook = Arc::new(move |req, _checker| {
+        let cap_h = cap_h.clone();
+        Box::pin(async move {
+            cap_h
+                .lock()
+                .unwrap()
+                .push((req.engine.clone(), req.allow_chromium_fallback));
+            Ok(CamoufoxRenderResult {
+                ok: true,
+                engine: "camoufox".into(),
+                final_url: req.url.clone(),
+                status_code: 200,
+                user_agent: CAMOU_UA.to_string(),
+                dom: "<html>camoufox-only</html>".into(),
+                dom_len: 23,
+                ..Default::default()
+            })
+        })
+    });
+    set_cf_browser_runner_hook(Some(hook));
+
+    let (st_t, tv) = call(
+        &app,
+        Method::POST,
+        "/business/task",
+        Some(&token),
+        Some(json!({
+            "taskName": "CAMOUFOX-LOCK-TEST", "goal": "验证浏览器硬约束 Camoufox",
+            "target": "camoufox-lock-test.example.com", "category": "Web 渗透"
+        })),
+    )
+    .await;
+    assert_eq!(tv["code"], json!(200), "create task failed: {tv}");
+    let task_id = tv["data"]["taskId"].as_i64().unwrap_or(0);
+    let _ = st_t;
+
+    let (_st_br, br_v) = call(
+        &app, Method::POST, "/business/tool/browser", Some(&token),
+        Some(json!({
+            "taskId": task_id, "url": "http://camoufox-lock-test.example.com/", "engine": "chromium",
+            "useJudge": false, "solveChallenge": true, "screenshot": false, "timeoutS": 20
+        })),
+    ).await;
+    set_cf_browser_runner_hook(None);
+    assert_eq!(br_v["code"], json!(200), "browser render failed: {br_v}");
+    assert_eq!(br_v["data"]["engine"], json!("camoufox"));
+    {
+        let v = captured.lock().unwrap();
+        assert_eq!(v.len(), 1, "应只调用一次浏览器引擎");
+        assert_eq!(
+            v[0].0, "camoufox",
+            "模型传 chromium 也必须强制改成 camoufox"
+        );
+        assert!(
+            !v[0].1,
+            "allow_chromium_fallback 必须为 false（禁止回退 Chromium）"
+        );
+    }
+
+    // 4. bash 直接调 chromium 命令被 run_shell_core 前置硬闸拦截，非浏览器同名文本不误伤
+    let ex = ruoyi_server::agent_tools::AgentToolExecutor::new(
+        state.clone(),
+        task_id,
+        dir.join("wd"),
+        "worker-1".into(),
+        0,
+        false,
+    )
+    .with_allowed_tools(["bash".to_string()].into_iter().collect());
+    let r_ch = ex.execute("c-chromium", "bash", &json!({"command": "chromium --headless --dump-dom http://camoufox-lock-test.example.com/"})).await;
+    assert_eq!(r_ch.return_code, 1, "bash 调 chromium 必须被拒绝: {r_ch:?}");
+    assert!(
+        r_ch.stderr.contains("camoufox_only"),
+        "拒绝原因应引导使用 Camoufox: {}",
+        r_ch.stderr
+    );
+}

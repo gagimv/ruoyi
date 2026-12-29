@@ -577,8 +577,8 @@ fn browser_req_from_base(
 ) -> CamoufoxRenderRequest {
     CamoufoxRenderRequest {
         url: url.to_string(),
-        engine: cfg.browser_engine.clone(),
-        allow_chromium_fallback: true,
+        engine: "camoufox".to_string(),
+        allow_chromium_fallback: false,
         proxy,
         timeout_s: 35,
         challenge_wait_s: cfg.challenge_wait_s,
@@ -1000,12 +1000,9 @@ pub async fn run_browser_render_task(
 
     let mut req = CamoufoxRenderRequest {
         url: params.url.clone(),
-        engine: if params.engine.trim().is_empty() {
-            cfg.browser_engine.clone()
-        } else {
-            params.engine.trim().to_lowercase()
-        },
-        allow_chromium_fallback: true,
+        // 平台硬约束：Agent/REST 浏览器渲染只允许 Camoufox，禁止回退 Chromium 内核
+        engine: "camoufox".to_string(),
+        allow_chromium_fallback: false,
         proxy: proxy.clone(),
         timeout_s,
         challenge_wait_s,
