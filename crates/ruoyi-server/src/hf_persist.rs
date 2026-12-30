@@ -1171,7 +1171,10 @@ impl HfHttp {
         let mut has_ct = false;
         if let Some(hm) = headers {
             for (k, v) in hm {
-                if k.eq_ignore_ascii_case("chunk_size") {
+                if k.eq_ignore_ascii_case("chunk_size")
+                    || k.eq_ignore_ascii_case("content-length")
+                    || k.eq_ignore_ascii_case("transfer-encoding")
+                {
                     continue;
                 }
                 if let Some(s) = v.as_str() {
@@ -1182,6 +1185,9 @@ impl HfHttp {
                 }
             }
         }
+        // S3 预签名普通 PUT 不支持 Transfer-Encoding: chunked（否则返回 HTTP 501 NotImplemented）。
+        // wrap_stream 的 SizeHint 未知，必须显式设置 Content-Length 固定长度 framing。
+        req = req.header(reqwest::header::CONTENT_LENGTH, expected_size);
         if !has_ct {
             req = req.header(REQ_CONTENT_TYPE, "application/octet-stream");
         }

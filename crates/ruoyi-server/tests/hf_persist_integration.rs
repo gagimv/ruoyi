@@ -170,6 +170,23 @@ async fn mock_hf_handler(State(ms): State<MockShared>, req: Request) -> Response
         return json_resp(StatusCode::OK, json!({ "objects": out_objs }));
     }
     if method == Method::PUT && path.starts_with("/lfs-put/") {
+        // 模拟真实 AWS S3 预签名 PUT：拒绝 Transfer-Encoding: chunked（501 NotImplemented），并要求精确 Content-Length
+        if headers.get("transfer-encoding").is_some() {
+            return json_resp(
+                StatusCode::NOT_IMPLEMENTED,
+                json!({"Code": "NotImplemented", "Message": "A header you provided implies functionality that is not implemented", "Header": "Transfer-Encoding"}),
+            );
+        }
+        let cl = headers
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<usize>().ok());
+        if cl != Some(body.len()) {
+            return json_resp(
+                StatusCode::BAD_REQUEST,
+                json!({"Code": "InvalidContentLength", "Message": format!("content-length {:?} != body {}", cl, body.len())}),
+            );
+        }
         let oid = path.trim_start_matches("/lfs-put/").to_string();
         let mut st = ms.inner.lock().unwrap();
         st.lfs_blobs.insert(oid, body);
