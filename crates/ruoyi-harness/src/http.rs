@@ -46,11 +46,16 @@ pub fn apply_http_identity_hook(headers: &mut Vec<(String, String)>) {
 // ==================== iPhone Safari TLS/HTTP2 传输桥（curl_cffi safari270_ios） ====================
 
 static SAFARI_TLS_ENABLED: AtomicBool = AtomicBool::new(false);
+static RANDOM_FP_ENABLED: AtomicBool = AtomicBool::new(false);
 static SAFARI_PYTHON: OnceLock<String> = OnceLock::new();
 static SAFARI_PROBE_BACKOFF_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 static SAFARI_BOOTSTRAP_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-const SAFARI_BRIDGE_PY: &str = include_str!("safari_bridge.py");
+const SAFARI_BRIDGE_PY: &str = concat!(
+    include_str!("fp_random_gen.py"),
+    "\n",
+    include_str!("safari_bridge.py")
+);
 const SAFARI_CURL_CFFI_VERSION: &str = "0.17.1";
 
 fn safari_now_ms() -> u64 {
@@ -67,6 +72,16 @@ pub fn set_safari_tls_enabled(enabled: bool) {
 
 pub fn safari_tls_enabled() -> bool {
     SAFARI_TLS_ENABLED.load(Ordering::Relaxed)
+}
+
+/// 由服务端 settings 同步：`random` 档位下每次桥接请求独立随机 TLS/JA3/JA4/Akamai/UA。
+/// 仅影响 `ruoyi_harness::http` 出向目标请求；LLM 渠道客户端不经过此开关。
+pub fn set_random_fp_enabled(enabled: bool) {
+    RANDOM_FP_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+pub fn random_fp_enabled() -> bool {
+    RANDOM_FP_ENABLED.load(Ordering::Relaxed)
 }
 
 fn safari_venv_dir() -> std::path::PathBuf {
@@ -400,11 +415,16 @@ const MAX_BODY: usize = 64 * 1024;
 struct BridgeResponseMeta {
     status: i64,
     headers: Vec<(String, String)>,
+    #[serde(default)]
+    impersonate: Option<String>,
+    #[serde(default)]
+    ua: Option<String>,
 }
 
 /// 通过本地 Python `curl_cffi` 浏览器档案桥发送请求：
-/// `impersonate` 指定浏览器 TLS/HTTP2 档案（如 safari270_ios / chrome142 / firefox155），
+/// `impersonate` 指定浏览器 TLS/HTTP2 档案（如 safari270_ios / chrome142 / firefox155），或为 `random` 触发随机档案；
 /// `ua` 非空时覆盖 User-Agent（用于承接浏览器拿到的 cf_clearance，与 UA 严格一致）。
+/// 返回 `(回执, 实际承载的 impersonate 档案, 实际发送的 UA)`，供保险库记录真实绑定身份。
 async fn send_http_via_profile_bridge(
     py: &str,
     method: &str,
@@ -413,7 +433,7 @@ async fn send_http_via_profile_bridge(
     proxy: Option<&str>,
     impersonate: &str,
     ua: Option<&str>,
-) -> Result<HttpReceipt, String> {
+) -> Result<(HttpReceipt, String, Option<String>), String> {
     use tokio::io::AsyncWriteExt;
 
     let timeout_s = spec.timeout_s.clamp(1, 120);
@@ -480,7 +500,13 @@ async fn send_http_via_profile_bridge(
             set_cookies.push(v.clone());
         }
     }
-    Ok(HttpReceipt {
+    let actual_profile = meta
+        .impersonate
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| impersonate.to_string());
+    let actual_ua = meta.ua.clone();
+    let receipt = HttpReceipt {
         url: spec.url.clone(),
         method: method.to_string(),
         status_code: meta.status,
@@ -490,18 +516,19 @@ async fn send_http_via_profile_bridge(
         body_len,
         body_sha256,
         elapsed_ms: 0,
-        transport: format!("curl_cffi:{impersonate}"),
-    })
+        transport: format!("curl_cffi:{actual_profile}"),
+    };
+    Ok((receipt, actual_profile, actual_ua))
 }
 
-/// 指定单一 curl_cffi 档案发一次桥接请求（不走 reqwest 回退，确保任何情况下 UA 与 JA4 严格同族）。
+/// 指定单一 curl_cffi 档案（或 `random` 随机档案）发一次桥接请求（不走 reqwest 回退，确保 UA 与 JA4 同族）。
 async fn send_http_bridge_once(
     spec: &HttpRequestSpec,
     cookie_header_value: Option<&str>,
     proxy: Option<&str>,
     profile: &str,
     ua: Option<&str>,
-) -> Result<HttpReceipt, String> {
+) -> Result<(HttpReceipt, String, Option<String>), String> {
     reqwest::Method::from_bytes(spec.method.trim().to_uppercase().as_bytes())
         .map_err(|e| format!("非法 HTTP 方法 {}: {e}", spec.method))?;
     let py = ready_safari_python(false)
@@ -513,6 +540,12 @@ async fn send_http_bridge_once(
     // Safari 默认档案沿用全局身份钩子（与历史 send_http 行为一致）；其余档案交给 Python 按各自浏览器族构造原生头。
     if profile == "safari270_ios" && ua.is_none() {
         apply_http_identity_hook(&mut base);
+    } else if profile == "random" || profile == "random_browser" {
+        // random 档由 Python 侧统一产出与随机 UA 同族的全套浏览器头，剥离外层可能预注入的 UA/Client Hints
+        base.retain(|(k, _)| {
+            let lk = k.to_ascii_lowercase();
+            lk != "user-agent" && !lk.starts_with("sec-ch-ua")
+        });
     } else {
         base.retain(|(k, _)| !k.eq_ignore_ascii_case("user-agent"));
     }
@@ -520,7 +553,7 @@ async fn send_http_bridge_once(
     if let Some(c) = cookie_header_value.filter(|s| !s.trim().is_empty()) {
         base.push(("Cookie".to_string(), c.to_string()));
     }
-    let mut r = send_http_via_profile_bridge(
+    let mut out = send_http_via_profile_bridge(
         &py,
         spec.method.trim().to_uppercase().as_str(),
         spec,
@@ -530,8 +563,8 @@ async fn send_http_bridge_once(
         ua,
     )
     .await?;
-    r.elapsed_ms = started.elapsed().as_millis() as u64;
-    Ok(r)
+    out.0.elapsed_ms = started.elapsed().as_millis() as u64;
+    Ok(out)
 }
 
 /// 发送一次原生 HTTP 请求；`cookie_header` 非空时自动附带 `Cookie` 头；
@@ -555,27 +588,58 @@ pub async fn send_http(
         }
     }
 
-    // iphone_safari 档位：优先走 curl_cffi safari270_ios 的真实 Safari TLS/JA4 + HTTP/2 栈。
-    // 运行时未就绪时先用已统一的 Safari UA/请求头回退 reqwest（ensure_safari_runtime 已在后台预热）。
+    // iphone_safari / random 档位：优先走 curl_cffi 浏览器 TLS/JA4 + HTTP/2 栈。
+    // random 档每次子进程独立生成新 TLS/JA3/JA4/Akamai/UA，握手偶发 SSL_ERROR_SYSCALL 时换新随机 spec 重试最多 3 次。
+    // 运行时未就绪时先用已统一的 UA/请求头回退 reqwest（ensure_safari_runtime 已在后台预热）。
     if safari_tls_enabled() {
         if let Some(py) = ready_safari_python(false).await {
-            match send_http_via_profile_bridge(
-                &py,
-                method.as_str(),
-                spec,
-                &identity_headers,
-                proxy,
-                "safari270_ios",
-                None,
-            )
-            .await
-            {
-                Ok(mut r) => {
-                    r.elapsed_ms = started.elapsed().as_millis() as u64;
-                    return Ok(r);
+            if random_fp_enabled() {
+                let mut last_err = String::new();
+                for attempt in 0..3 {
+                    match send_http_via_profile_bridge(
+                        &py,
+                        method.as_str(),
+                        spec,
+                        &identity_headers,
+                        proxy,
+                        "random",
+                        None,
+                    )
+                    .await
+                    {
+                        Ok((mut r, _, _)) => {
+                            r.elapsed_ms = started.elapsed().as_millis() as u64;
+                            return Ok(r);
+                        }
+                        Err(e) => {
+                            last_err = e;
+                            tracing::debug!(
+                                "random fp bridge attempt {} failed: {last_err}",
+                                attempt + 1
+                            );
+                        }
+                    }
                 }
-                Err(e) => {
-                    tracing::warn!("safari270_ios bridge failed, fallback to reqwest: {e}");
+                tracing::warn!("random fp bridge failed 3 times, fallback to reqwest: {last_err}");
+            } else {
+                match send_http_via_profile_bridge(
+                    &py,
+                    method.as_str(),
+                    spec,
+                    &identity_headers,
+                    proxy,
+                    "safari270_ios",
+                    None,
+                )
+                .await
+                {
+                    Ok((mut r, _, _)) => {
+                        r.elapsed_ms = started.elapsed().as_millis() as u64;
+                        return Ok(r);
+                    }
+                    Err(e) => {
+                        tracing::warn!("safari270_ios bridge failed, fallback to reqwest: {e}");
+                    }
                 }
             }
         }
@@ -1139,25 +1203,34 @@ pub async fn send_http_adaptive(
     }
 
     let vault = clearance_vault_get(&spec.url);
+    let max_attempts = opts.max_profile_attempts.clamp(1, 4);
+    let random_mode = random_fp_enabled();
     let mut candidates: Vec<(String, Option<String>)> = Vec::new();
     if let Some(v) = &vault {
+        // cf_clearance 绑定 IP+UA+TLS 指纹：有保险库条目时优先用保险库绑定的具体档案与 UA
         candidates.push((v.profile.clone(), v.ua.clone()));
     }
-    candidates.push(("safari270_ios".to_string(), None));
-    for p in &opts.profiles {
-        let clean: String = p
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .collect();
-        if clean.is_empty() {
-            continue;
+    if random_mode {
+        // random 档其余候选全部填 `random`（不去重：每个槽位都是一次全新的随机 JA3/JA4/TLS/UA）
+        while candidates.len() < max_attempts {
+            candidates.push(("random".to_string(), None));
         }
-        if !candidates.iter().any(|(c, _)| *c == clean) {
-            candidates.push((clean, None));
+    } else {
+        candidates.push(("safari270_ios".to_string(), None));
+        for p in &opts.profiles {
+            let clean: String = p
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if clean.is_empty() {
+                continue;
+            }
+            if !candidates.iter().any(|(c, _)| *c == clean) {
+                candidates.push((clean, None));
+            }
         }
+        candidates.truncate(max_attempts);
     }
-    let max_attempts = opts.max_profile_attempts.clamp(1, 4);
-    candidates.truncate(max_attempts);
 
     let vault_cookies: Vec<(String, String)> = vault
         .as_ref()
@@ -1191,21 +1264,31 @@ pub async fn send_http_adaptive(
         )
         .await
         {
-            Ok(r) => {
+            Ok((r, actual_profile, actual_ua)) => {
                 merge_set_cookies(&mut attempt_sc_jar, &r.set_cookies);
                 let kind = detect_cf_challenge(r.status_code, &r.headers, &r.body);
+                let label = if random_mode && profile == "random" {
+                    format!("random({actual_profile})")
+                } else {
+                    profile.clone()
+                };
                 summaries.push(match &kind {
-                    None => format!("{profile}:{}(ok)", r.status_code),
-                    Some(k) => format!("{profile}:{}({})", r.status_code, k.as_str()),
+                    None => format!("{label}:{}(ok)", r.status_code),
+                    Some(k) => format!("{label}:{}({})", r.status_code, k.as_str()),
                 });
                 if kind.is_none() {
                     let mut all_c = vault_cookies.clone();
                     merge_named_cookies(&mut all_c, &attempt_sc_jar);
-                    clearance_vault_record(
-                        &spec.url,
-                        &all_c,
-                        Some((profile.as_str(), ua.as_deref())),
-                    );
+                    // 随机候选成功时回写保险库必须记录实际使用的 profile 与 UA，而不是字面 "random"
+                    let vault_pair = if profile == "random" || profile == "random_browser" {
+                        (
+                            actual_profile.as_str(),
+                            actual_ua.as_deref().or(ua.as_deref()),
+                        )
+                    } else {
+                        (profile.as_str(), ua.as_deref())
+                    };
+                    clearance_vault_record(&spec.url, &all_c, Some(vault_pair));
                     return Ok(AdaptiveHttpResult {
                         receipt: r,
                         challenge: None,

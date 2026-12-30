@@ -955,32 +955,55 @@ impl AgentToolExecutor {
         let mut proxy_env_obj = serde_json::Map::new();
         let mut proxy_prefix = String::new();
         // 内置 Python 爬虫脚本（api-recon 等）读取 RECON_UA 作为 UA 覆盖；与 http_profile 对齐统一 UA。
-        let (recon_ua, profile_is_safari, identity_enabled) = {
+        // random 档同样挂载 curl/Python shim 并导出 RECON_FP_RANDOM=1，实现 bash 内每次请求随机指纹/UA。
+        let (recon_ua, profile_use_shim, profile_is_random, identity_enabled) = {
             let s = self.state.settings.lock();
             let p = s
                 .get("biz.opsec.http_profile")
                 .map(|v| v.trim())
                 .filter(|v| !v.is_empty())
-                .unwrap_or("iphone_safari");
+                .unwrap_or("random");
+            let is_random = ruoyi_domain::opsec_audit::is_random_fp_profile(p);
             (
                 crate::opsec::unified_user_agent(&s),
-                p.eq_ignore_ascii_case("iphone_safari"),
+                p.eq_ignore_ascii_case("iphone_safari") || is_random,
+                is_random,
                 s.get("biz.opsec.identity_enabled")
                     .map(|v| v != "false")
                     .unwrap_or(true),
             )
         };
         proxy_env_obj.insert("RECON_UA".to_string(), json!(recon_ua));
-        let container_shim_prefix = if profile_is_safari && identity_enabled {
-            crate::opsec_shim::bash_identity_prefix(&self.workdir, true, &recon_ua)
+        proxy_env_obj.insert(
+            "RECON_FP_RANDOM".to_string(),
+            json!(if profile_is_random { "1" } else { "0" }),
+        );
+        let container_shim_prefix = if profile_use_shim && identity_enabled {
+            crate::opsec_shim::bash_identity_prefix_with_mode(
+                &self.workdir,
+                true,
+                &recon_ua,
+                profile_is_random,
+            )
         } else {
-            format!("export RECON_UA='{}'; ", recon_ua.replace('\'', "'\\''"))
+            format!(
+                "export RECON_UA='{}'; export RECON_FP_RANDOM=0; ",
+                recon_ua.replace('\'', "'\\''")
+            )
         };
         #[cfg(not(windows))]
-        let local_shim_prefix = if profile_is_safari && identity_enabled {
-            crate::opsec_shim::bash_identity_prefix(&self.workdir, false, &recon_ua)
+        let local_shim_prefix = if profile_use_shim && identity_enabled {
+            crate::opsec_shim::bash_identity_prefix_with_mode(
+                &self.workdir,
+                false,
+                &recon_ua,
+                profile_is_random,
+            )
         } else {
-            format!("export RECON_UA='{}'; ", recon_ua.replace('\'', "'\\''"))
+            format!(
+                "export RECON_UA='{}'; export RECON_FP_RANDOM=0; ",
+                recon_ua.replace('\'', "'\\''")
+            )
         };
         #[cfg(windows)]
         let local_shim_prefix = String::new();
@@ -3065,7 +3088,7 @@ impl AgentToolExecutor {
             headers.push(("Content-Type".to_string(), ct.to_string()));
             auto_content_type = Some(ct.to_string());
         }
-        // OPSEC 身份档位：iphone_safari 强制统一所有 UA 与 Safari 请求头，并同步限速抖动配置
+        // OPSEC 身份档位：iphone_safari 强制统一 Safari UA；random 强制每次随机 UA（桥内还会随机完整 TLS/JA3/JA4）
         let mut profile_injected_ua: Option<String> = None;
         {
             let (profile, cfg_ua, jitter_pct) = {
@@ -3074,7 +3097,7 @@ impl AgentToolExecutor {
                     .get("biz.opsec.http_profile")
                     .cloned()
                     .filter(|v| !v.trim().is_empty())
-                    .unwrap_or_else(|| "iphone_safari".to_string());
+                    .unwrap_or_else(|| "random".to_string());
                 let cfg_ua = s.get("biz.opsec.user_agent").cloned().unwrap_or_default();
                 let jp = s
                     .get("biz.opsec.http_jitter_pct")
@@ -3238,7 +3261,10 @@ impl AgentToolExecutor {
                 json!("本次请求绕过代理直连，出口 IP 已暴露给目标（egress_fallback）");
             out["bypassedProxy"] = json!(true);
         }
-        if let Some(ua) = &profile_injected_ua {
+        if ruoyi_harness::http::random_fp_enabled() {
+            // random 档每次桥接由 Python 独立生成真实发出的 UA 与指纹，避免回执误报外层预注入值
+            out["randomFingerprint"] = json!(true);
+        } else if let Some(ua) = &profile_injected_ua {
             out["appliedUserAgent"] = json!(ua);
         }
         // Honeyguard v2 响应蜜饵/Tripwire 提示：仅在命中时附加字段，干净响应保持原有 JSON 结构不变
@@ -4703,15 +4729,24 @@ impl AgentToolExecutor {
                     .get("biz.opsec.http_profile")
                     .map(|v| v.trim())
                     .filter(|v| !v.is_empty())
-                    .unwrap_or("iphone_safari");
-                if p.eq_ignore_ascii_case("iphone_safari")
+                    .unwrap_or("random");
+                let is_random = ruoyi_domain::opsec_audit::is_random_fp_profile(p);
+                if (p.eq_ignore_ascii_case("iphone_safari") || is_random)
                     && s.get("biz.opsec.identity_enabled")
                         .map(|v| v != "false")
                         .unwrap_or(true)
                 {
-                    crate::opsec_shim::bash_identity_prefix(&self.workdir, true, &ua)
+                    crate::opsec_shim::bash_identity_prefix_with_mode(
+                        &self.workdir,
+                        true,
+                        &ua,
+                        is_random,
+                    )
                 } else {
-                    format!("export RECON_UA='{}'; ", ua.replace('\'', "'\\''"))
+                    format!(
+                        "export RECON_UA='{}'; export RECON_FP_RANDOM=0; ",
+                        ua.replace('\'', "'\\''")
+                    )
                 }
             };
             std::fs::write(

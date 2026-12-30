@@ -675,6 +675,18 @@ async fn batch_e_and_rest_endpoints_and_opsec_rsi_suite_work() {
         ok_safari["code"], 200,
         "iphone_safari must be accepted: {ok_safari}"
     );
+    let (_, ok_random) = http_req(
+        &app,
+        Method::PUT,
+        "/business/settings",
+        Some(&token),
+        Some(json!({"biz.opsec.http_profile": "random"})),
+    )
+    .await;
+    assert_eq!(
+        ok_random["code"], 200,
+        "random http_profile must be accepted: {ok_random}"
+    );
     let (_, bad_prof) = http_req(
         &app,
         Method::PUT,

@@ -1,13 +1,19 @@
-//! bash / Python 出站身份 shim（仅 `iphone_safari` 档位下由 `run_bash` / 后台作业挂载到 PATH 与 PYTHONPATH）：
-//! - `curl`（shell 启动器）→ 若环境具备 `python3 + curl_cffi`，转交 `safari_curl.py` 走真实 Safari 27
-//!   TLS/JA4、HTTP/2（HTTPS）与纯 HTTP/1.1（HTTP，无 h2c 升级头）及一致 Safari 请求头；
+//! bash / Python 出站身份 shim（`iphone_safari` 与 `random` 档位下由 `run_bash` / 后台作业挂载到 PATH 与 PYTHONPATH）：
+//! - `curl`（shell 启动器）→ 若环境具备 `python3 + curl_cffi`，转交 `safari_curl.py` 走 curl_cffi 浏览器
+//!   TLS/JA4、HTTP/2（HTTPS）与纯 HTTP/1.1（HTTP，无 h2c 升级头）及一致浏览器请求头；
+//!   `RECON_FP_RANDOM=1`（`random` 档）时每次调用独立随机 impersonate + JA3 + JA4 + Akamai + UA。
 //!   遇到不支持解析的高级参数（multipart `-F`、证书 `-E/--cert`、`-K` 配置文件等）在**发送任何请求之前**
 //!   以专用退出码 93 退出，由启动器回退到真实 curl（绝不重复发包）。无 `curl_cffi` 的环境直接回退真实 curl。
 //! - `sitecustomize.py` → Python 启动期惰性后导入钩子：仅在脚本真正 import `urllib.request` / `requests` /
-//!   `httpx` 时挂钩，把 `User-Agent` 统一为 iPhone Safari UA 并补 `Accept-Language`，不改脚本文件、
-//!   不干扰非 HTTP 脚本启动速度。
+//!   `httpx` 时挂钩；默认把 `User-Agent` 统一为 iPhone Safari UA，`RECON_FP_RANDOM=1` 时每次请求换随机浏览器 UA。
+//!
+//! 注意：所有 shim 落盘文件内容与 random 开关无关（开关只通过运行时环境变量 `RECON_FP_RANDOM` 传递），
+//! 保证 `prepare_shim_dir` 幂等且并发任务互不踩踏。LLM 渠道进程不挂载此 shim。
 
 use std::path::{Path, PathBuf};
+
+/// 随机指纹生成器（与 `ruoyi-harness` 桥同源，落盘到 `.opsec-shim/fp_random_gen.py` 供 shim 导入）。
+pub const FP_RANDOM_GEN_PY: &str = include_str!("../../ruoyi-harness/src/fp_random_gen.py");
 
 /// `safari_curl.py` 参数解析遇到不支持参数时的专用退出码（网络错误绝不使用此码，防重复发包）。
 pub const CURL_UNSUPPORTED_EXIT: i32 = 93;
@@ -22,6 +28,12 @@ from urllib.parse import urlencode, urlparse
 IPHONE_SAFARI_UA = __SAFARI_UA_JSON__
 SAFARI_NAV_ACCEPT = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
 SAFARI_ACCEPT_LANGUAGE = "en-US,en;q=0.9"
+CHROME_NAV_ACCEPT = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
+FIREFOX_HEADER_ORDER = (
+    "user-agent,accept,accept-language,accept-encoding,content-type,cookie,origin,referer,"
+    "upgrade-insecure-requests,sec-fetch-dest,sec-fetch-mode,sec-fetch-site,sec-fetch-user,priority,te"
+)
+RANDOM_FP = os.environ.get("RECON_FP_RANDOM", "") == "1"
 UNSUPPORTED = 93
 
 HOP_BY_HOP = {
@@ -361,6 +373,38 @@ def format_write_out(tpl, resp, elapsed, url):
     return "".join(out)
 
 
+def _apply_random_fp_headers(headers, fp):
+    """把 Safari 形态的 custom 头调整为与随机 UA 所属浏览器族一致的形态（返回额外 curl_cffi 参数）。"""
+    out = dict(headers)
+    for k in list(out.keys()):
+        lk = str(k).lower()
+        if lk == "user-agent" or lk.startswith("sec-ch-ua"):
+            out.pop(k, None)
+    kind = fp["kind"]
+    ua = fp["ua"]
+    out["user-agent"] = ua
+    extra = dict(fp["extra_fp"])
+    if kind == "chrome":
+        from fp_random_gen import fp_client_hints
+        for hk, hv in fp_client_hints(ua).items():
+            out[hk] = hv
+        if out.get("upgrade-insecure-requests") == "1":
+            out["accept"] = CHROME_NAV_ACCEPT
+        # 与原生 Chrome 一致：fetch 不带 sec-fetch-user
+        if out.get("sec-fetch-dest") == "empty":
+            out["sec-fetch-user"] = None
+    elif kind == "firefox":
+        if out.get("sec-fetch-dest") == "empty":
+            out["priority"] = "u=4"
+            out["sec-fetch-user"] = None
+        else:
+            out.pop("priority", None)
+            out["sec-fetch-user"] = "?1"
+        out["accept-language"] = "en-US,en;q=0.5"
+        extra["header_order"] = FIREFOX_HEADER_ORDER
+    return out, extra
+
+
 def run_bridge(opts):
     from curl_cffi import requests, CurlOpt
     from curl_cffi.const import CurlHttpVersion
@@ -406,6 +450,19 @@ def run_bridge(opts):
         else opts["max_time"]
     )
 
+    extra_kwargs = {}
+    impersonate = "safari270_ios"
+    if RANDOM_FP:
+        from fp_random_gen import gen_random_fp_profile
+        fp = gen_random_fp_profile()
+        impersonate = fp["impersonate"]
+        headers, fp_extra = _apply_random_fp_headers(headers, fp)
+        extra_kwargs["extra_fp"] = fp_extra
+        extra_kwargs["ja3"] = fp["ja3"]
+        # akamai 会强制 HTTP_VERSION=V2_0，明文 HTTP 传了会变成 h2c，因此仅 HTTPS 传
+        if url.lower().startswith("https://"):
+            extra_kwargs["akamai"] = fp["akamai"]
+
     started = time.perf_counter()
     resp = requests.request(
         method=method,
@@ -413,7 +470,7 @@ def run_bridge(opts):
         data=body_bytes,
         headers=headers,
         auth=auth,
-        impersonate="safari270_ios",
+        impersonate=impersonate,
         default_headers=True,
         http_version=CurlHttpVersion.V2TLS,
         timeout=timeout_val,
@@ -422,6 +479,7 @@ def run_bridge(opts):
         verify=False,
         proxy=(opts["proxy"] or None),
         curl_options=curl_options or None,
+        **extra_kwargs,
     )
     elapsed = time.perf_counter() - started
     raw = bytes(resp.content)
@@ -563,7 +621,25 @@ for d in $PATH; do
 done
 IFS="$OLDIFS"
 export PATH="$CLEAN_PATH"
-# curl 多次 -A 以后者为准：末尾强制统一 Safari UA（-H User-Agent 仍按 libcurl 规则优先）
+# curl 多次 -A 以后者为准：末尾强制统一 UA（-H User-Agent 仍按 libcurl 规则优先）
+if [ "${RECON_FP_RANDOM:-0}" = "1" ]; then
+    SEED=$(date +%s%N 2>/dev/null || date +%s)
+    IDX=$(( (SEED % 8) + 1 ))
+    RUA=$(sed -n "${IDX}p" <<'RUOFP_EOF'
+Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36
+Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36
+Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36
+Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0 Mobile/15E148 Safari/604.1
+Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15
+Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:155.0) Gecko/20100101 Firefox/155.0
+Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:147.0) Gecko/20100101 Firefox/147.0
+Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36
+RUOFP_EOF
+)
+    if [ -n "$RUA" ]; then
+        exec curl "$@" -A "$RUA"
+    fi
+fi
 exec curl "$@" -A __CURL_UA_SHELL__
 "##;
 
@@ -573,14 +649,35 @@ import sys as _sys
 
 _UA = __SAFARI_UA_JSON__
 _ACCEPT_LANG = "en-US,en;q=0.9"
+_RANDOM_FP = _os.environ.get("RECON_FP_RANDOM", "") == "1"
+_FALLBACK_UAS = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0 Mobile/15E148 Safari/604.1",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:155.0) Gecko/20100101 Firefox/155.0",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0 Safari/605.1.15",
+)
+
+
+def _current_ua():
+    if not _RANDOM_FP:
+        return _UA
+    try:
+        from fp_random_gen import random_browser_ua
+        return random_browser_ua()
+    except Exception:
+        import random as _rnd
+        return _rnd.choice(_FALLBACK_UAS)
+
 
 try:
-    _os.environ["RECON_UA"] = _UA
+    _os.environ["RECON_UA"] = _UA if not _RANDOM_FP else _current_ua()
 except Exception:
     pass
 
 
 def _clean_headers_map(h):
+    u = _current_ua()
     out = {}
     if h is None:
         pass
@@ -598,7 +695,7 @@ def _clean_headers_map(h):
                     out[str(k)] = v
         except Exception:
             pass
-    out["User-Agent"] = _UA
+    out["User-Agent"] = u
     out["Accept-Language"] = _ACCEPT_LANG
     return out
 
@@ -617,7 +714,7 @@ def _patch_urllib(mod):
                     for k in list(store.keys()):
                         if str(k).lower() == "user-agent":
                             del store[k]
-                self.headers["User-agent"] = _UA
+                self.headers["User-agent"] = _current_ua()
                 if not self.has_header("Accept-language"):
                     self.headers["Accept-language"] = _ACCEPT_LANG
             except Exception:
@@ -736,6 +833,18 @@ try:
     _sys.meta_path.insert(0, _SafariUAImportFinder())
 except Exception:
     pass
+
+# 兼容启动期已提前 import 目标库的环境（此时惰性导入钩子不会触发，立即补一次幂等补丁）
+for _mod_name in ("urllib.request", "requests", "requests.sessions", "httpx", "httpx._client"):
+    try:
+        _loaded = _sys.modules.get(_mod_name)
+        if _loaded is not None:
+            _target = _sys.modules.get("requests", _loaded) if _mod_name == "requests.sessions" else (
+                _sys.modules.get("httpx", _loaded) if _mod_name == "httpx._client" else _loaded
+            )
+            _patch_module(_mod_name, _target)
+    except Exception:
+        pass
 "##;
 
 fn shell_quote(s: &str) -> String {
@@ -756,6 +865,7 @@ fn write_if_changed(path: &Path, content: &str) -> std::io::Result<()> {
 pub fn prepare_shim_dir(host_workdir: &Path, ua: &str) -> std::io::Result<PathBuf> {
     let dir = host_workdir.join(".opsec-shim");
     std::fs::create_dir_all(&dir)?;
+    write_if_changed(&dir.join("fp_random_gen.py"), FP_RANDOM_GEN_PY)?;
     let ua_lit = serde_json::to_string(ua).unwrap_or_else(|_| "\"\"".to_string());
     write_if_changed(
         &dir.join("safari_curl.py"),
@@ -784,7 +894,22 @@ pub fn prepare_shim_dir(host_workdir: &Path, ua: &str) -> std::io::Result<PathBu
 /// - 本地宿主机仅非 Windows（POSIX shell）挂载 PATH/PYTHONPATH shim；Windows 本地仅注入 `RECON_UA` 避免 Git Bash 盘符冒号歧义；
 /// - 写文件失败时降级为仅 `RECON_UA`，绝不阻断正常 bash 执行。
 pub fn bash_identity_prefix(host_workdir: &Path, in_container: bool, ua: &str) -> String {
-    let mut prefix = format!("export RECON_UA={}; ", shell_quote(ua));
+    bash_identity_prefix_with_mode(host_workdir, in_container, ua, false)
+}
+
+/// 同 `bash_identity_prefix`，额外通过 `RECON_FP_RANDOM=1/0` 显式控制 shim 内每次请求是否随机化
+/// （显式导出 0 可避免非 random 档位继承上层残留环境变量）。仅影响非 LLM 的 bash 子进程。
+pub fn bash_identity_prefix_with_mode(
+    host_workdir: &Path,
+    in_container: bool,
+    ua: &str,
+    random_fp: bool,
+) -> String {
+    let mut prefix = format!(
+        "export RECON_UA={}; export RECON_FP_RANDOM={}; ",
+        shell_quote(ua),
+        if random_fp { 1 } else { 0 }
+    );
     let prepared = prepare_shim_dir(host_workdir, ua).ok();
     let shim_posix = if in_container {
         prepared.map(|_| format!("{}/.opsec-shim", crate::sandbox::WORKDIR_IN_CONTAINER))
@@ -850,6 +975,11 @@ mod tests {
         assert!(in_c.contains("/workspace/.opsec-shim"), "{in_c}");
         assert!(in_c.contains("RECON_UA="), "{in_c}");
         assert!(in_c.contains("PYTHONPATH="), "{in_c}");
+        assert!(in_c.contains("RECON_FP_RANDOM=0"), "{in_c}");
+
+        let rnd_prefix = bash_identity_prefix_with_mode(&base, true, ua, true);
+        assert!(rnd_prefix.contains("RECON_FP_RANDOM=1"), "{rnd_prefix}");
+        assert!(d2.join("fp_random_gen.py").exists());
 
         let _ = std::fs::remove_dir_all(&base);
     }

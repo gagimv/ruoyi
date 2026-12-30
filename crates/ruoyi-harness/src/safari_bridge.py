@@ -301,23 +301,46 @@ def main() -> None:
     url = str(spec["url"])
     body = spec.get("body")
     data = body.encode("utf-8") if body is not None else None
-    impersonate = _impersonate_target(spec.get("impersonate"))
-    ua = spec.get("ua")
-    ua = str(ua) if ua else None
+    raw_imp = str(spec.get("impersonate") or "safari270_ios").strip()
+    # random 档：每次子进程调用独立生成一套 TLS/JA3/JA4/Akamai/UA，UA 与浏览器族请求头严格对齐。
+    is_random_fp = bool(spec.get("random_fp")) or raw_imp in ("random", "random_browser")
+    ja3_override = None
+    akamai_override = None
+    random_extra_fp = None
+    if is_random_fp:
+        fp_spec = gen_random_fp_profile()
+        impersonate = fp_spec["impersonate"]
+        ua = fp_spec["ua"]
+        ja3_override = fp_spec["ja3"]
+        # akamai 会把 CurlOpt.HTTP_VERSION 强制改成 V2_0（h2c 风险），因此明文 HTTP 绝不传 akamai。
+        akamai_override = fp_spec["akamai"] if url.lower().startswith("https://") else None
+        random_extra_fp = dict(fp_spec["extra_fp"])
+    else:
+        impersonate = _impersonate_target(raw_imp)
+        ua = spec.get("ua")
+        ua = str(ua) if ua else None
     headers = build_profile_headers(impersonate, url, method, spec.get("headers"), body, ua=ua)
 
     proxy = (spec.get("proxy") or "").strip() or None
     timeout = max(1, min(int(spec.get("timeout") or 15), 120))
 
+    firefox_header_order = (
+        "user-agent,accept,accept-language,accept-encoding,content-type,cookie,origin,referer,"
+        "upgrade-insecure-requests,sec-fetch-dest,sec-fetch-mode,sec-fetch-site,sec-fetch-user,priority,te"
+    )
     kwargs = {}
-    if profile_family(impersonate) == "firefox":
+    if is_random_fp:
+        kwargs["extra_fp"] = random_extra_fp
+        if profile_family(impersonate) == "firefox":
+            # 合并 Firefox 原生头序，不能整体覆盖 random_extra_fp 中的签名算法/GREASE 配置
+            kwargs["extra_fp"]["header_order"] = firefox_header_order
+        if ja3_override:
+            kwargs["ja3"] = ja3_override
+        if akamai_override:
+            kwargs["akamai"] = akamai_override
+    elif profile_family(impersonate) == "firefox":
         # curl_cffi firefox 原生档案部分头在 Python 侧补尾；显式 header_order 锁定真实 Firefox 线上头序。
-        kwargs["extra_fp"] = {
-            "header_order": (
-                "user-agent,accept,accept-language,accept-encoding,content-type,cookie,origin,referer,"
-                "upgrade-insecure-requests,sec-fetch-dest,sec-fetch-mode,sec-fetch-site,sec-fetch-user,priority,te"
-            )
-        }
+        kwargs["extra_fp"] = {"header_order": firefox_header_order}
     resp = requests.request(
         method=method,
         url=url,
@@ -335,8 +358,15 @@ def main() -> None:
     )
     headers_out = [[k, v] for k, v in resp.headers.multi_items()]
     hv = int(getattr(resp, "http_version", 0) or 0)
+    actual_ua = next((v for k, v in headers.items() if str(k).lower() == "user-agent"), ua)
     meta = json.dumps(
-        {"status": int(resp.status_code), "headers": headers_out, "http_version": hv, "impersonate": impersonate},
+        {
+            "status": int(resp.status_code),
+            "headers": headers_out,
+            "http_version": hv,
+            "impersonate": impersonate,
+            "ua": actual_ua,
+        },
         separators=(",", ":"),
     ).encode("utf-8")
     out = sys.stdout.buffer

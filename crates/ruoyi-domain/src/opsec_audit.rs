@@ -6,7 +6,9 @@
 //! 因此伪造 UA 必须与底层传输栈一致；需要真浏览器身份时优先走平台沙箱 Chromium `browser_render`。
 
 use serde_json::{Value, json};
+use std::hash::{Hash, Hasher};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// 全平台统一的 iPhone Safari 27 User-Agent（与 curl_cffi `safari270_ios` 默认 UA 逐字一致）。
 pub const IPHONE_SAFARI_UA: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0 Mobile/15E148 Safari/604.1";
@@ -17,6 +19,57 @@ pub const IPHONE_SAFARI_ACCEPT_LANGUAGE: &str = "en-US,en;q=0.9";
 pub const SAFARI_TLS_IMPERSONATE: &str = "safari270_ios";
 /// 实测 `safari270_ios` 的 JA4 指纹（tls.peet.ws 验证）。
 pub const SAFARI_270_IOS_JA4: &str = "t13d2013h2_a09f3c656075_7f0f34a4126d";
+
+/// 是否为随机浏览器指纹档位（每次请求随机 TLS/JA3/JA4/Akamai/UA，LLM 渠道不使用此档位）。
+pub fn is_random_fp_profile(profile: &str) -> bool {
+    let p = profile.trim();
+    p.eq_ignore_ascii_case("random") || p.eq_ignore_ascii_case("random_browser")
+}
+
+/// 与 `fp_random_gen.py` 的 `RANDOM_UA_POOL` 一致的 25 个真实浏览器 UA（Chrome/Safari/Firefox 桌面与移动）。
+pub const RANDOM_UA_POOL: &[&str] = &[
+    "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:147.0) Gecko/20100101 Firefox/147.0",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0 Safari/605.1.15",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 15.0; rv:155.0) Gecko/20100101 Firefox/155.0",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 15.0; rv:160.0) Gecko/20100101 Firefox/160.0",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:147.0) Gecko/20100101 Firefox/147.0",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:155.0) Gecko/20100101 Firefox/155.0",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:160.0) Gecko/20100101 Firefox/160.0",
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (X11; Linux x86_64; rv:147.0) Gecko/20100101 Firefox/147.0",
+    "Mozilla/5.0 (X11; Linux x86_64; rv:155.0) Gecko/20100101 Firefox/155.0",
+    "Mozilla/5.0 (X11; Linux x86_64; rv:160.0) Gecko/20100101 Firefox/160.0",
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0 Mobile/15E148 Safari/604.1",
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0 Mobile/15E148 Safari/604.1",
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1",
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 26_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1",
+];
+
+/// 纯 Rust 随机浏览器 UA（零新 crate 依赖；纳秒时间 + 原子序号 + 线程 ID 混合哈希取模）。
+pub fn random_browser_ua() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    nanos.hash(&mut h);
+    seq.hash(&mut h);
+    std::thread::current().id().hash(&mut h);
+    let idx = (h.finish() % RANDOM_UA_POOL.len() as u64) as usize;
+    RANDOM_UA_POOL[idx].to_string()
+}
 
 fn is_chromium_client_hint(name: &str) -> bool {
     name.to_ascii_lowercase().starts_with("sec-ch-ua")
@@ -183,6 +236,118 @@ pub fn apply_http_profile(
             ));
         }
         return Some(IPHONE_SAFARI_UA.to_string());
+    }
+    if is_random_fp_profile(profile) {
+        // random 档：强制覆盖所有调用方/配置 UA 为随机真实浏览器 UA，并清理跨族头（供 reqwest 兜底与直连 reqwest 点使用）。
+        // 走 curl_cffi 桥时 Python 侧还会再独立随机一套完整 TLS/JA3/JA4/Akamai/UA 并覆盖这里的头。
+        let ua = random_browser_ua();
+        let ul = ua.to_ascii_lowercase();
+        let is_ff = ul.contains("firefox/");
+        let is_chrome = !is_ff && ul.contains("chrome/");
+        let content_type = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("Content-Type"))
+            .map(|(_, v)| {
+                v.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase()
+            })
+            .unwrap_or_default();
+        let is_xrw = has_header(headers, "X-Requested-With");
+        let is_fetch = (headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("Content-Type"))
+            && content_type != "application/x-www-form-urlencoded")
+            || is_xrw;
+        headers.retain(|(k, _)| {
+            let lk = k.to_ascii_lowercase();
+            lk != "user-agent"
+                && !is_chromium_client_hint(k)
+                && !lk.starts_with("sec-fetch-")
+                && lk != "upgrade-insecure-requests"
+                && lk != "priority"
+                && lk != "connection"
+                && lk != "keep-alive"
+                && lk != "proxy-connection"
+                && lk != "upgrade"
+                && lk != "http2-settings"
+        });
+        headers.push(("User-Agent".to_string(), ua.clone()));
+        let generic_accept = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("Accept"))
+            .map(|(_, v)| v.trim() == "*/*")
+            .unwrap_or(true);
+        if is_fetch {
+            headers.push(("Sec-Fetch-Dest".to_string(), "empty".to_string()));
+            headers.push(("Sec-Fetch-Mode".to_string(), "cors".to_string()));
+            headers.push(("Sec-Fetch-Site".to_string(), "same-origin".to_string()));
+            if generic_accept {
+                headers.retain(|(k, _)| !k.eq_ignore_ascii_case("Accept"));
+                headers.push(("Accept".to_string(), "*/*".to_string()));
+            }
+        } else {
+            headers.push(("Sec-Fetch-Dest".to_string(), "document".to_string()));
+            headers.push(("Sec-Fetch-Mode".to_string(), "navigate".to_string()));
+            headers.push((
+                "Sec-Fetch-Site".to_string(),
+                if has_header(headers, "Referer") {
+                    "same-origin".to_string()
+                } else {
+                    "none".to_string()
+                },
+            ));
+            headers.push(("Upgrade-Insecure-Requests".to_string(), "1".to_string()));
+            if generic_accept {
+                headers.retain(|(k, _)| !k.eq_ignore_ascii_case("Accept"));
+                let nav_accept = if is_ff {
+                    "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
+                } else {
+                    IPHONE_SAFARI_ACCEPT
+                };
+                headers.push(("Accept".to_string(), nav_accept.to_string()));
+            }
+        }
+        if !has_header(headers, "Accept-Language") {
+            headers.push((
+                "Accept-Language".to_string(),
+                if is_ff {
+                    "en-US,en;q=0.5".to_string()
+                } else {
+                    IPHONE_SAFARI_ACCEPT_LANGUAGE.to_string()
+                },
+            ));
+        }
+        if is_chrome {
+            let ver = ua
+                .split("Chrome/")
+                .nth(1)
+                .and_then(|s| s.split('.').next())
+                .unwrap_or("142");
+            let plat = if ul.contains("windows") {
+                "\"Windows\""
+            } else if ul.contains("mac os") || ul.contains("macintosh") {
+                "\"macOS\""
+            } else if ul.contains("android") {
+                "\"Android\""
+            } else {
+                "\"Linux\""
+            };
+            let mob = if ul.contains("android") || ul.contains("mobile") {
+                "?1"
+            } else {
+                "?0"
+            };
+            headers.push((
+                "sec-ch-ua".to_string(),
+                format!("\"Chromium\";v=\"{ver}\", \"Google Chrome\";v=\"{ver}\", \"Not_A Brand\";v=\"99\""),
+            ));
+            headers.push(("sec-ch-ua-mobile".to_string(), mob.to_string()));
+            headers.push(("sec-ch-ua-platform".to_string(), plat.to_string()));
+        }
+        return Some(ua);
     }
     let strict = profile.eq_ignore_ascii_case("browser_coherent_strict");
     let browser_mode = strict || profile.eq_ignore_ascii_case("browser_coherent");
@@ -576,6 +741,85 @@ mod tests {
             &mut h2,
         );
         assert_eq!(ua2.as_deref(), Some(IPHONE_SAFARI_UA));
+    }
+
+    #[test]
+    fn random_profile_randomizes_ua_and_keeps_family_headers_coherent() {
+        assert!(is_random_fp_profile("random"));
+        assert!(is_random_fp_profile("RANDOM_BROWSER"));
+        assert!(!is_random_fp_profile("iphone_safari"));
+        assert!(!is_random_fp_profile("randomX"));
+
+        let mut seen_uas = std::collections::HashSet::new();
+        for _ in 0..50 {
+            let mut h = vec![
+                ("User-Agent".to_string(), "sqlmap/1.9".to_string()),
+                (
+                    "sec-ch-ua".to_string(),
+                    "\"Chromium\";v=\"126\"".to_string(),
+                ),
+                ("Content-Type".to_string(), "application/json".to_string()),
+            ];
+            let ua = apply_http_profile("random", "ConfiguredBot/9.0", &mut h).expect("random ua");
+            assert!(RANDOM_UA_POOL.contains(&ua.as_str()), "pool ua: {ua}");
+            assert_ne!(ua, "ConfiguredBot/9.0");
+            assert!(!is_agentic_fingerprint_ua(&ua));
+            let wire_ua = h
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("User-Agent"))
+                .map(|(_, v)| v.clone())
+                .expect("single UA header");
+            assert_eq!(wire_ua, ua);
+            assert_eq!(
+                h.iter()
+                    .filter(|(k, _)| k.eq_ignore_ascii_case("User-Agent"))
+                    .count(),
+                1
+            );
+            assert!(h.iter().all(|(_, v)| !v.contains("sqlmap")));
+            assert_eq!(
+                h.iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("Sec-Fetch-Dest"))
+                    .map(|(_, v)| v.as_str()),
+                Some("empty")
+            );
+            assert!(
+                h.iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("Accept-Language"))
+            );
+
+            let ul = ua.to_ascii_lowercase();
+            if ul.contains("firefox/") {
+                assert!(
+                    h.iter()
+                        .all(|(k, _)| !k.to_ascii_lowercase().starts_with("sec-ch-ua"))
+                );
+            } else if ul.contains("chrome/") {
+                let hint = h
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("sec-ch-ua"))
+                    .map(|(_, v)| v.as_str())
+                    .expect("chrome UA must carry matching sec-ch-ua");
+                assert!(hint.contains("\"Chromium\";v=\""), "{hint}");
+            } else {
+                assert!(
+                    h.iter()
+                        .all(|(k, _)| !k.to_ascii_lowercase().starts_with("sec-ch-ua"))
+                );
+            }
+            seen_uas.insert(ua);
+        }
+        assert!(
+            seen_uas.len() >= 5,
+            "expected diverse random UAs, got {seen_uas:?}"
+        );
+
+        // iphone_safari / custom 行为完全不受 random 影响
+        let mut fixed = vec![("User-Agent".to_string(), "Other/1".to_string())];
+        assert_eq!(
+            apply_http_profile("iphone_safari", "", &mut fixed).as_deref(),
+            Some(IPHONE_SAFARI_UA)
+        );
     }
 
     #[test]

@@ -21,9 +21,8 @@ static HTTP_IDENTITY_RUNTIME: std::sync::OnceLock<std::sync::RwLock<(String, Str
     std::sync::OnceLock::new();
 
 fn http_identity_runtime() -> &'static std::sync::RwLock<(String, String)> {
-    HTTP_IDENTITY_RUNTIME.get_or_init(|| {
-        std::sync::RwLock::new(("iphone_safari".to_string(), DEFAULT_USER_AGENT.to_string()))
-    })
+    HTTP_IDENTITY_RUNTIME
+        .get_or_init(|| std::sync::RwLock::new(("random".to_string(), String::new())))
 }
 
 /// 在正式服务端启动时后台预热 curl_cffi `safari270_ios` Python venv（避免首个请求承担 pip 安装耗时）。
@@ -34,14 +33,27 @@ pub fn spawn_safari_runtime_warmup() {
     });
 }
 
+/// 纯映射：HTTP 身份档位 -> `(是否启用 curl_cffi TLS 桥, 是否启用每请求随机指纹)`。
+pub fn bridge_flags_for_profile(profile: &str) -> (bool, bool) {
+    let is_random = ruoyi_domain::opsec_audit::is_random_fp_profile(profile);
+    (
+        profile.eq_ignore_ascii_case("iphone_safari") || is_random,
+        is_random,
+    )
+}
+
 /// 从 settings 快照同步 HTTP 身份档位、统一 UA 与限速抖动到全局运行时。
+/// 注意：`random` 仅作用于非 LLM 目标出向请求（http_request / session_login / 重放 / bash shim）；
+/// LLM 渠道（`llm.rs`）使用渠道自带 client/UA，绝不读取这里的随机 UA 或指纹开关。
 pub fn sync_http_identity_from_map(map: &std::collections::HashMap<String, String>) {
     let profile = map
         .get("biz.opsec.http_profile")
         .cloned()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "iphone_safari".to_string());
-    ruoyi_harness::http::set_safari_tls_enabled(profile.eq_ignore_ascii_case("iphone_safari"));
+        .unwrap_or_else(|| "random".to_string());
+    let (bridge_tls, random_fp) = bridge_flags_for_profile(&profile);
+    ruoyi_harness::http::set_random_fp_enabled(random_fp);
+    ruoyi_harness::http::set_safari_tls_enabled(bridge_tls);
     let ua = map.get("biz.opsec.user_agent").cloned().unwrap_or_default();
     if let Ok(mut g) = http_identity_runtime().write() {
         *g = (profile, ua);
@@ -69,9 +81,12 @@ pub fn unified_user_agent(settings: &std::collections::HashMap<String, String>) 
         .get("biz.opsec.http_profile")
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
-        .unwrap_or("iphone_safari");
+        .unwrap_or("random");
     if profile.eq_ignore_ascii_case("iphone_safari") {
         return DEFAULT_USER_AGENT.to_string();
+    }
+    if ruoyi_domain::opsec_audit::is_random_fp_profile(profile) {
+        return ruoyi_domain::opsec_audit::random_browser_ua();
     }
     let cfg = settings
         .get("biz.opsec.user_agent")
@@ -104,7 +119,7 @@ pub fn current_profile_header_map() -> reqwest::header::HeaderMap {
     let cfg = http_identity_runtime()
         .read()
         .map(|g| g.clone())
-        .unwrap_or_else(|_| ("iphone_safari".to_string(), DEFAULT_USER_AGENT.to_string()));
+        .unwrap_or_else(|_| ("random".to_string(), String::new()));
     let mut headers: Vec<(String, String)> = Vec::new();
     ruoyi_domain::opsec_audit::apply_http_profile(&cfg.0, &cfg.1, &mut headers);
     if !headers
@@ -629,5 +644,34 @@ mod tests {
 
         // 还原默认运行时状态
         sync_http_identity_from_map(&std::collections::HashMap::new());
+    }
+
+    #[test]
+    fn random_profile_bridge_flags_and_randomizes_unified_ua() {
+        assert_eq!(bridge_flags_for_profile("random"), (true, true));
+        assert_eq!(bridge_flags_for_profile("RANDOM_BROWSER"), (true, true));
+        assert_eq!(bridge_flags_for_profile("iphone_safari"), (true, false));
+        assert_eq!(bridge_flags_for_profile("inherit"), (false, false));
+        assert_eq!(
+            bridge_flags_for_profile("browser_coherent_strict"),
+            (false, false)
+        );
+
+        // unified_user_agent 只依赖入参 map（纯函数，不写全局状态），可在多线程单测中安全断言
+        let mut m = std::collections::HashMap::new();
+        m.insert("biz.opsec.http_profile".into(), "random".to_string());
+        m.insert("biz.opsec.user_agent".into(), "OtherAgent/9".to_string());
+        assert_ne!(unified_user_agent(&m), "OtherAgent/9");
+        let mut uas = std::collections::HashSet::new();
+        for _ in 0..30 {
+            let ua = unified_user_agent(&m);
+            assert!(ruoyi_domain::opsec_audit::RANDOM_UA_POOL.contains(&ua.as_str()));
+            uas.insert(ua);
+        }
+        assert!(
+            uas.len() >= 4,
+            "random unified UA should vary, got {}",
+            uas.len()
+        );
     }
 }

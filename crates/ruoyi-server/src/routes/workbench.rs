@@ -2613,7 +2613,7 @@ const EDITABLE_KEYS: &[(&str, &str)] = &[
     ),
     (
         "biz.opsec.http_profile",
-        "原生 HTTP 身份档位（默认 iphone_safari：全部 UA 强制为 iPhone Safari 27 并走 curl_cffi Safari TLS/JA4+HTTP2 栈；另支持 inherit/browser_coherent/browser_coherent_strict/custom:<UA>）",
+        "原生 HTTP 身份档位（默认 random：每次请求随机 TLS/JA3/JA4/Akamai/UA 并保证 UA 与浏览器族一致，仅作用于非 LLM 出向流量；另支持 iphone_safari/inherit/browser_coherent/browser_coherent_strict/custom:<UA>）",
     ),
     (
         "biz.opsec.http_jitter_pct",
@@ -2755,7 +2755,7 @@ pub async fn settings_full(
         let default_val = if *key == "biz.backup.plaintext" || *key == "biz.hf.enabled" {
             "true"
         } else if *key == "biz.opsec.http_profile" {
-            "iphone_safari"
+            "random"
         } else {
             ""
         };
@@ -2940,6 +2940,7 @@ pub async fn settings_put(
         }
         if key == "biz.opsec.http_profile" {
             let ok = sval == "inherit"
+                || sval == "random"
                 || sval == "iphone_safari"
                 || sval == "browser_coherent"
                 || sval == "browser_coherent_strict"
@@ -2954,7 +2955,7 @@ pub async fn settings_put(
                     .unwrap_or(false);
             if !ok {
                 return Err(ApiError::bad_request(
-                    "biz.opsec.http_profile 仅支持 iphone_safari / inherit / browser_coherent / browser_coherent_strict / custom:<UA>",
+                    "biz.opsec.http_profile 仅支持 random / iphone_safari / inherit / browser_coherent / browser_coherent_strict / custom:<UA>",
                 ));
             }
         }
