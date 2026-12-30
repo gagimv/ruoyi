@@ -2537,14 +2537,15 @@ pub async fn test_conn(
 ) -> ApiResp {
     require(&user, "business:task:edit")?;
     let cfg = HfConfig::from_state(&state);
-    if cfg.token.trim().is_empty() {
-        return Err(ApiError::bad_request(
-            "未配置 HuggingFace Token：请设置 biz.hf.token 或环境变量 HF_TOKEN",
-        ));
-    }
+    let has_token = !cfg.token.trim().is_empty();
     let http = HfHttp::new(&cfg).map_err(ApiError::error)?;
     let v = http.test_connection().await.map_err(ApiError::error)?;
-    json_ok(RuoYi::ok_msg_data("HuggingFace 连接与公开仓库检查成功", v))
+    let msg = if has_token {
+        "HuggingFace 连接与公开仓库检查成功"
+    } else {
+        "HuggingFace 端点连通性测试完成（未配置 Token）"
+    };
+    json_ok(RuoYi::ok_msg_data(msg, v))
 }
 
 pub async fn sync_now(
