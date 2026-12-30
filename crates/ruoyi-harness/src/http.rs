@@ -1085,6 +1085,10 @@ pub fn clearance_vault_get(url: &str) -> Option<ClearanceEntry> {
     }
     let mut out = e.clone();
     out.cookies = only_cf_edge_cookies(&out.cookies);
+    // 不含任何 CF 边缘 Cookie 的条目没有 Clearance 价值，不能用来绑定/锁定指纹档案
+    if out.cookies.is_empty() {
+        return None;
+    }
     Some(out)
 }
 
@@ -1099,6 +1103,10 @@ pub fn clearance_vault_record(
         return;
     };
     let cf_only = only_cf_edge_cookies(cookies);
+    // 无 CF 边缘 Cookie 时不建条目也不刷新绑定：否则普通站点一次 200 就会把 random 档锁死在固定 UA/档案上
+    if cf_only.is_empty() {
+        return;
+    }
     if let Ok(mut g) = vault_map().lock() {
         let now = safari_now_ms();
         let entry = g.entry(key).or_insert_with(|| ClearanceEntry {
@@ -1531,5 +1539,15 @@ mod tests {
 
         clearance_vault_clear(u);
         assert!(clearance_vault_get(u).is_none());
+
+        // 仅业务 Cookie 或无 Cookie 的响应不得写入保险库（防止 random 档被普通站点锁死固定指纹）
+        let plain = "https://plain-non-cf.example.com/";
+        clearance_vault_clear(plain);
+        clearance_vault_record(
+            plain,
+            &[("biz_sid".into(), "abc".into())],
+            Some(("chrome142", Some("FixedUA"))),
+        );
+        assert!(clearance_vault_get(plain).is_none());
     }
 }

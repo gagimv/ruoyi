@@ -5,7 +5,9 @@
 //! - 验证 `iphone_safari` 固定档行为不受 random 开关影响。
 
 use ruoyi_domain::opsec_audit::IPHONE_SAFARI_UA;
-use ruoyi_harness::http::{HttpRequestSpec, send_http};
+use ruoyi_harness::http::{
+    AdaptiveHttpOptions, HttpRequestSpec, clearance_vault_get, send_http, send_http_adaptive,
+};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -46,7 +48,7 @@ async fn start_capture_server(n: usize) -> (String, mpsc::UnboundedReceiver<Stri
                 let raw = String::from_utf8_lossy(&buf).to_string();
                 let body = b"{\"ok\":true}";
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: biz_sid=non-cf-session; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
                 let _ = sock.write_all(resp.as_bytes()).await;
@@ -84,8 +86,11 @@ fn fam_of_transport(t: &str) -> &'static str {
     }
 }
 
+static TEST_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn random_profile_changes_ua_transport_and_keeps_headers_coherent() {
+    let _guard = TEST_SERIAL.lock().await;
     let mut m = HashMap::new();
     m.insert("biz.opsec.http_profile".to_string(), "random".to_string());
     m.insert(
@@ -216,6 +221,63 @@ async fn random_profile_changes_ua_transport_and_keeps_headers_coherent() {
     let mut fixed_h = Vec::new();
     let fixed_ua = ruoyi_domain::opsec_audit::apply_http_profile("iphone_safari", "", &mut fixed_h);
     assert_eq!(fixed_ua.as_deref(), Some(IPHONE_SAFARI_UA));
+
+    ruoyi_harness::http::set_http_identity_hook(None);
+    let mut reset = HashMap::new();
+    reset.insert("biz.opsec.http_profile".to_string(), "inherit".to_string());
+    ruoyi_server::opsec::sync_http_identity_from_map(&reset);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn random_adaptive_does_not_lock_ua_via_vault_on_plain_origin() {
+    let _guard = TEST_SERIAL.lock().await;
+    let mut m = HashMap::new();
+    m.insert("biz.opsec.http_profile".to_string(), "random".to_string());
+    ruoyi_server::opsec::sync_http_identity_from_map(&m);
+    ruoyi_harness::http::set_http_identity_hook(Some(ruoyi_server::opsec::http_identity_hook));
+    assert!(ruoyi_harness::http::random_fp_enabled());
+
+    const N: usize = 10;
+    let (base, mut rx) = start_capture_server(N).await;
+    let opts = AdaptiveHttpOptions {
+        enabled: true,
+        ..AdaptiveHttpOptions::default()
+    };
+    let mut uas = HashSet::new();
+    let mut transports = HashSet::new();
+    for i in 0..N {
+        // 故意 10 次打同一个 origin，且服务端下发非 CF 的 Set-Cookie：不得被 Clearance 保险库锁死身份
+        let spec = HttpRequestSpec::new("GET", &format!("{base}/adaptive/same"));
+        let r = send_http_adaptive(&spec, None, None, &opts)
+            .await
+            .expect("send_http_adaptive");
+        assert_eq!(r.receipt.status_code, 200);
+        assert!(!r.used_vault, "plain non-CF origin must not hit vault");
+        assert!(
+            clearance_vault_get(&spec.url).is_none(),
+            "non-CF Set-Cookie must not create vault entry"
+        );
+        assert!(
+            r.profiles_tried.iter().any(|s| s.starts_with("random(")),
+            "profilesTried should label random candidates: {:?}",
+            r.profiles_tried
+        );
+        let raw = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("capture timeout")
+            .expect("capture channel");
+        uas.insert(header(&raw, "User-Agent").unwrap_or("").to_string());
+        transports.insert(r.receipt.transport.clone());
+        let _ = i;
+    }
+    assert!(
+        uas.len() >= 3,
+        "expected random UAs across same origin, got {uas:?}"
+    );
+    assert!(
+        transports.len() >= 2,
+        "expected varying transports, got {transports:?}"
+    );
 
     ruoyi_harness::http::set_http_identity_hook(None);
     let mut reset = HashMap::new();
