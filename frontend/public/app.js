@@ -30,6 +30,7 @@ import { registerDetectionViews } from "./views-detection.js";
 import { registerExpertCenterViews } from "./views-experts.js";
 import { registerRsiViews } from "./views-rsi.js";
 import { registerAdminViews } from "./views-admin.js";
+import { createPojunShell, DOMAINS } from "./pojun-shell.js";
 import { CHAT_SEND_MODE_OPTIONS, chatSendModeHint, getChatSendMode, setChatSendMode, shouldSubmitOnKey, subscribeChatSendMode } from "./chat-prefs.js";
 
 // API 基址：默认同源 /api（dev-server 反代到后端）；/runtime-config.js 可注入
@@ -320,6 +321,7 @@ async function downloadWithAuth(path, fallbackName) {
 }
 
 function clearSession() {
+  if (typeof teardownPojunShell === "function") teardownPojunShell();
   state.token = "";
   state.user = null;
   state.roles = [];
@@ -329,6 +331,7 @@ function clearSession() {
 
 // ---------------- 登录 / 初始化 / MFA ----------------
 function showLogin(msg = "") {
+  if (typeof teardownPojunShell === "function") teardownPojunShell();
   state.user = null;
   $("#modal-root").innerHTML = "";
   $("#app").innerHTML =
@@ -622,122 +625,68 @@ const NAV = [
   },
 ];
 
+let pjShell = null;
+
+function getPojunShell() {
+  if (!pjShell) {
+    pjShell = createPojunShell({
+      state,
+      api,
+      hasPerm,
+      esc,
+      t,
+      toast,
+      openModal,
+      navItems: NAV,
+      locales: LOCALES,
+    });
+  }
+  return pjShell;
+}
+
+function teardownPojunShell() {
+  document.body.classList.remove("pj-admin");
+  if (pjShell) pjShell.cleanup();
+}
+
 function renderShell() {
-  const groupsHtml = NAV.map((g) => {
-    const items = g.items.filter((it) => hasPerm(it.perm));
-    if (!items.length) return "";
-    return (
-      '<div class="nav-group"><div class="nav-group-title">' + esc(g.group) + "</div>" +
-      items.map((it) => '<a class="nav-item" href="#/' + it.key + '" data-key="' + it.key + '"><span class="nav-icon">' + it.icon + '</span><span class="nav-text">' + esc(t("nav." + it.key, it.title)) + '</span><span class="nav-badge" data-badge="' + it.key + '"></span></a>').join("") +
-      "</div>"
-    );
-  }).join("");
   const displayName = state.user.nickName || state.user.userName;
-  $("#app").innerHTML =
-    '<div class="layout' + (state.sidebarCollapsed ? " collapsed" : "") + '">' +
-    '<aside class="sidebar"><div class="brand"><img class="brand-logo-img" src="/ruoyi.png" alt="若依"/><div class="brand-text"><div class="brand-name">若依</div></div>' +
-    '<button class="icon-btn sidebar-collapse" id="btn-collapse" title="折叠侧边栏" aria-label="折叠或展开侧边栏" aria-expanded="true">☰</button></div>' +
-    '<nav class="nav" aria-label="主导航">' + groupsHtml + "</nav>" +
-    '<div class="side-user-wrap"><button class="side-user" id="btn-user" aria-haspopup="menu" aria-expanded="false"><span class="side-avatar">' + esc(String(displayName || "R").slice(0, 1).toUpperCase()) + '</span><span class="side-uname">' + esc(displayName) + '</span><span class="side-more">⋮</span></button>' +
-    '<div class="user-menu" id="user-menu" role="menu" style="display:none">' +
-    '<div class="user-menu-head"><b>' + esc(displayName) + "</b><span>" + esc(state.user.userName) + "</span></div>" +
-    '<button data-act="profile">个人资料</button><button data-act="pwd">修改密码</button><button data-act="mfa">MFA 与恢复码</button><button data-act="revoke">吊销登录会话</button>' +
-    '<button id="btn-logout" data-act="logout" class="danger">退出登录</button></div></div></aside>' +
-    '<div class="main"><header class="topbar"><div class="topbar-left"><span class="crumb" id="crumb">仪表盘</span></div>' +
-    '<div class="topbar-search"><span class="search-ico">⌕</span><input id="global-search" placeholder="搜索任务 / 问题 / 资源 / 会话…（Ctrl+K）" aria-label="全局搜索" autocomplete="off"/></div>' +
-    '<div class="topbar-right">' +
-    '<span class="ver-tag">版本 · dev</span>' +
-    '<button class="icon-btn" id="btn-update" title="检查更新" aria-label="检查更新" style="display:none">↻<span class="dot"></span></button>' +
-    '<select id="lang-select" class="lang-select" title="界面语言">' + LOCALES.map((l) => '<option value="' + l + '"' + (state.lang === l ? " selected" : "") + ">" + l + "</option>").join("") + "</select>" +
-    '<button class="icon-btn" id="btn-theme" title="切换主题" aria-label="切换明暗主题">' + (state.theme === "dark" ? "☀" : "☾") + "</button>" +
-    "</div></header>" +
-    '<main class="content" id="content" role="main" tabindex="-1"></main></div></div>';
-  const langSel = $("#lang-select");
-  if (langSel) {
-    langSel.onchange = async () => {
-      state.lang = langSel.value;
+  const shell = getPojunShell();
+  document.body.classList.add("pj-admin");
+  $("#app").innerHTML = shell.shellHTML(NAV, displayName);
+  shell.bindShellEvents({
+    onLang: async (lang) => {
+      state.lang = lang;
       localStorage.setItem("ruoyi_lang", state.lang);
       await loadMessages(state.lang);
       renderShell();
       navigate(state.page || "dashboard");
-    };
-  }
-  $("#btn-collapse").onclick = () => {
-    state.sidebarCollapsed = !state.sidebarCollapsed;
-    localStorage.setItem("ruoyi_sidebar", state.sidebarCollapsed ? "1" : "0");
-    $("#btn-collapse").setAttribute("aria-expanded", String(!state.sidebarCollapsed));
-    renderShell();
-    navigate(state.page || "dashboard");
-    $("#btn-collapse").focus();
-  };
-  document.addEventListener("keydown", (ev) => {
-    if (ev.key === "Escape" && window.innerWidth <= 960 && !state.sidebarCollapsed) {
-      state.sidebarCollapsed = true;
-      localStorage.setItem("ruoyi_sidebar", "1");
+    },
+    onTheme: () => {
+      state.theme = state.theme === "dark" ? "light" : "dark";
+      localStorage.setItem("ruoyi_theme", state.theme);
+      applyTheme();
       renderShell();
       navigate(state.page || "dashboard");
-      const trigger = $("#btn-collapse");
-      if (trigger) trigger.focus();
-    }
+    },
+    onOpenSearch: (q) => openSearchModal(q || ""),
+    onLogout: async () => {
+      try {
+        await api("/logout", { method: "POST" });
+      } catch {}
+      clearSession();
+      showLogin("已退出登录");
+    },
+    onProfile: () => openProfileModal(),
+    onPwd: () => openChangePasswordModal(),
+    onMfa: () => openMfaModal(),
+    onRevoke: () => openRevokeModal(),
   });
-  $("#btn-theme").onclick = () => {
-    state.theme = state.theme === "dark" ? "light" : "dark";
-    localStorage.setItem("ruoyi_theme", state.theme);
-    applyTheme();
-    renderShell();
-    navigate(state.page || "dashboard");
-  };
-  const searchInput = $("#global-search");
-  if (searchInput) {
-    searchInput.onfocus = () => openSearchModal();
-    searchInput.onkeydown = (ev) => {
-      if (ev.key === "Enter") openSearchModal(searchInput.value.trim());
-      if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "k") {
-        ev.preventDefault();
-        searchInput.focus();
-      }
-    };
-  }
-  const userBtn = $("#btn-user");
-  const userMenu = $("#user-menu");
-  if (userBtn && userMenu) {
-    userBtn.onclick = (ev) => {
-      ev.stopPropagation();
-      userMenu.style.display = userMenu.style.display === "none" ? "block" : "none";
-      userBtn.setAttribute("aria-expanded", userMenu.style.display === "block" ? "true" : "false");
-    };
-    document.addEventListener("click", () => {
-      if (userMenu) userMenu.style.display = "none";
-      if (userBtn) userBtn.setAttribute("aria-expanded", "false");
-    });
-    userMenu.onclick = async (ev) => {
-      const btn = ev.target.closest("button");
-      if (!btn) return;
-      const act = btn.dataset.act;
-      userMenu.style.display = "none";
-      if (act === "logout") {
-        try {
-          await api("/logout", { method: "POST" });
-        } catch {}
-        clearSession();
-        showLogin("已退出登录");
-      } else if (act === "profile") openProfileModal();
-      else if (act === "pwd") openChangePasswordModal();
-      else if (act === "mfa") openMfaModal();
-      else if (act === "revoke") openRevokeModal();
-    };
-  }
-  // 侧边栏计数与更新徽标
-  api("/business/sidebar-status")
-    .then((r) => {
-      const d = r.data || {};
-      const map = { tasks: d.tasksRunning ? String(d.tasksRunning) : "", findings: d.findingsHigh ? String(d.findingsHigh) : "", approvals: d.approvalsPending ? String(d.approvalsPending) : "", workbench: d.engineRunning ? String(d.engineRunning) : "", chat: d.conversationsTotal ? "" : "" };
-      Object.keys(map).forEach((k) => {
-        const el = document.querySelector('[data-badge="' + k + '"]');
-        if (el) el.textContent = map[k] || "";
-      });
-    })
-    .catch(() => {});
+  const initialPage = (location.hash || "#/dashboard").replace(/^#\//, "").split("?")[0] || "dashboard";
+  shell.syncNav(initialPage);
+  shell.bootChrome();
+
+  // 版本更新徽标（沿用原有逻辑与 #btn-update 行为）
   api("/business/update/check")
     .then((r) => {
       if (r.data && r.data.updateAvailable) {
@@ -754,48 +703,121 @@ function renderShell() {
 }
 
 function openSearchModal(initial = "") {
+  const allPages = NAV.flatMap((g) => g.items.map((it) => ({ ...it, group: g.group }))).filter((it) => hasPerm(it.perm));
+  const domLabelByKey = {};
+  DOMAINS.forEach((d) => d.items.forEach((k) => { domLabelByKey[k] = t("pj.dom." + d.id, d.label); }));
+  const quickKeys = ["tasks", "chat", "findings", "approvals", "assets", "llm", "workbench", "traffic", "settings", "reports"];
+  let searchSeq = 0;
+  let selIdx = -1;
+
   openModal(
-    "全局搜索",
-    '<div class="search-modal"><input id="gs-input" placeholder="输入关键词：任务 / 问题 / 资源 / 会话 / 报告" value="' + esc(initial) + '" autofocus/><div id="gs-results" class="search-results"></div></div>',
+    "全局搜索 · 页面与业务直达",
+    '<div class="search-modal"><input id="gs-input" placeholder="搜索页面 / 任务 / 问题 / 资产 / 会话 / 报告…" value="' + esc(initial) + '" autocomplete="off" autofocus/>' +
+      '<div id="gs-results" class="search-results"></div>' +
+      '<div class="search-foot-hint"><span><kbd>↑</kbd> <kbd>↓</kbd> 选择</span><span><kbd>Enter</kbd> 打开</span><span><kbd>Esc</kbd> 关闭</span></div></div>',
     true,
   );
+  // 搜索输入不视为「未保存表单」，避免 Esc/点遮罩弹确认框
+  const mask = $("#modal-mask");
+  if (mask) mask.__dirty = () => false;
+
+  const applySel = (next) => {
+    const box = $("#gs-results");
+    if (!box) return;
+    const items = [...box.querySelectorAll(".search-item")];
+    if (!items.length) { selIdx = -1; return; }
+    selIdx = ((next % items.length) + items.length) % items.length;
+    items.forEach((el, i) => el.classList.toggle("is-sel", i === selIdx));
+    try { items[selIdx].scrollIntoView({ block: "nearest" }); } catch {}
+  };
+
+  const resultsBox = $("#gs-results");
+  if (resultsBox) {
+    resultsBox.onclick = (ev) => {
+      const item = ev.target.closest(".search-item");
+      if (!item || !item.dataset.go) return;
+      closeModal();
+      location.hash = "#/" + item.dataset.go;
+    };
+  }
+
+  const pageItemsHtml = (q) => {
+    const kw = q.toLowerCase();
+    let matched;
+    if (!kw) {
+      matched = quickKeys.map((k) => allPages.find((it) => it.key === k)).filter(Boolean);
+    } else {
+      matched = allPages.filter((it) => {
+        const label = t("nav." + it.key, it.title);
+        const domLabel = domLabelByKey[it.key] || "";
+        return (label + " " + it.title + " " + it.key + " " + it.group + " " + domLabel).toLowerCase().includes(kw);
+      });
+    }
+    matched = matched.slice(0, 8);
+    if (!matched.length) return "";
+    return '<div class="search-sec"><div class="search-sec-title">' + (kw ? "页面导航（" + matched.length + "）" : "快速跳转") + "</div>" +
+      matched.map((it) => {
+        const label = t("nav." + it.key, it.title);
+        return '<div class="search-item search-pitem" data-go="' + esc(it.key) + '"><b>' + esc(label) + '</b><span class="pj-sp-dom">' + esc(domLabelByKey[it.key] || it.group) + "</span></div>";
+      }).join("") + "</div>";
+  };
+
   const run = async (q) => {
-    if (!q || !q.trim()) {
-      $("#gs-results").innerHTML = '<div class="empty">输入关键词开始搜索</div>';
+    const mySeq = ++searchSeq;
+    const kw = (q || "").trim();
+    const pHtml = pageItemsHtml(kw);
+    const box = $("#gs-results");
+    if (!box) return;
+    if (!kw) {
+      box.innerHTML = pHtml || '<div class="empty">没有可访问的页面</div>';
+      applySel(0);
       return;
     }
-    $("#gs-results").innerHTML = '<div class="loading">搜索中…</div>';
+    box.innerHTML = pHtml + '<div class="loading" style="padding:10px 8px">正在检索业务数据…</div>';
     try {
-      const r = await api("/business/search?q=" + encodeURIComponent(q.trim()) + "&limit=6");
+      const r = await api("/business/search?q=" + encodeURIComponent(kw) + "&limit=6");
+      if (mySeq !== searchSeq) return;
+      const boxNow = $("#gs-results");
+      if (!boxNow) return;
       const d = r.data || {};
       const sec = (title, rows, render) => (rows && rows.length ? '<div class="search-sec"><div class="search-sec-title">' + title + "（" + rows.length + '）</div>' + rows.map(render).join("") + "</div>" : "");
-      const html =
+      const bizHtml =
         sec("任务", d.tasks, (x) => '<div class="search-item" data-go="workbench?task=' + x.id + '"><b>' + esc(x.title) + "</b><span>" + esc(x.subtitle || "") + " · " + esc(x.extra || "") + "</span></div>") +
         sec("问题", d.findings, (x) => '<div class="search-item" data-go="findings?finding=' + x.id + '"><b>' + sevBadge(x.subtitle || "info") + " " + esc(x.title) + "</b><span>任务 #" + esc(x.extra) + "</span></div>") +
         sec("资产", d.assets, (x) => '<div class="search-item" data-go="assets?q=asset_id%3D' + x.id + '"><b class="mono">' + esc(x.title) + "</b><span>" + esc(x.subtitle || "") + " · 任务 #" + esc(x.extra) + "</span></div>") +
         sec("会话", d.conversations, (x) => '<div class="search-item" data-go="chat?conv=' + x.id + '"><b>' + esc(x.title) + "</b><span>" + esc(x.extra || "") + "</span></div>") +
         sec("报告", d.reports, (x) => '<div class="search-item" data-go="reports"><b>' + esc(x.title) + "</b><span>" + esc(x.subtitle || "") + "</span></div>");
-      $("#gs-results").innerHTML = html || '<div class="empty">未找到匹配结果</div>';
-      $("#gs-results").onclick = (ev) => {
-        const item = ev.target.closest(".search-item");
-        if (!item) return;
-        closeModal();
-        location.hash = "#/" + item.dataset.go;
-      };
+      boxNow.innerHTML = pHtml + (bizHtml || (pHtml ? "" : '<div class="empty">未找到匹配结果</div>'));
+      applySel(pHtml ? 0 : (bizHtml ? 0 : -1));
     } catch (e) {
-      $("#gs-results").innerHTML = '<div class="empty">' + esc(e.message) + "</div>";
+      if (mySeq !== searchSeq) return;
+      box.innerHTML = pHtml + '<div class="empty">' + esc(e.message) + "</div>";
     }
   };
+
   const inp = $("#gs-input");
   if (inp) {
     inp.oninput = () => {
       clearTimeout(state.searchTimer);
-      state.searchTimer = setTimeout(() => run(inp.value), 220);
+      state.searchTimer = setTimeout(() => run(inp.value), 200);
     };
     inp.onkeydown = (ev) => {
-      if (ev.key === "Enter") run(inp.value);
+      if (ev.key === "ArrowDown") {
+        ev.preventDefault();
+        applySel(selIdx < 0 ? 0 : selIdx + 1);
+      } else if (ev.key === "ArrowUp") {
+        ev.preventDefault();
+        applySel(selIdx < 0 ? 0 : selIdx - 1);
+      } else if (ev.key === "Enter") {
+        ev.preventDefault();
+        clearTimeout(state.searchTimer);
+        const box = $("#gs-results");
+        const items = box ? [...box.querySelectorAll(".search-item")] : [];
+        if (selIdx >= 0 && items[selIdx]) items[selIdx].click();
+        else run(inp.value);
+      }
     };
-    if (initial) run(initial);
+    run(initial);
     inp.focus();
   }
 }
@@ -929,11 +951,16 @@ window.addEventListener("beforeunload", (ev) => {
   }
 });
 window.addEventListener("keydown", (ev) => {
-  if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "k") {
+  if ((ev.ctrlKey || ev.metaKey) && (ev.key.toLowerCase() === "k" || ev.key.toLowerCase() === "j")) {
+    if (!state.user) return;
     ev.preventDefault();
-    const inp = $("#global-search");
-    if (inp) inp.focus();
-    else if (state.user) openSearchModal();
+    const existing = document.getElementById("gs-input");
+    if (existing) {
+      existing.focus();
+      existing.select();
+    } else {
+      openSearchModal();
+    }
   }
 });
 
@@ -977,6 +1004,7 @@ async function navigate(raw) {
   const known = new Set([...NAV.flatMap((g) => g.items.map((it) => it.key)), "workbench", "chat", "commands", "logs", "notfound"]);
   if (!known.has(page)) {
     state.page = "notfound";
+    if (pjShell) { pjShell.syncNav("notfound"); pjShell.clearHero(); }
     if (views.notfound) await views.notfound(content, { path: "#/" + page });
     return;
   }
@@ -990,11 +1018,14 @@ async function navigate(raw) {
   const item = NAV.flatMap((g) => g.items).find((it) => it.key === page);
   const crumb = $("#crumb");
   if (crumb) crumb.textContent = item ? t("nav." + page, item.title) : page;
+  if (pjShell) pjShell.syncNav(page);
   content.innerHTML = '<div class="loading">加载中…</div>';
   const view = views[page] || views.dashboard;
   try {
     await view(content, params);
+    if (pjShell && state.page === page) pjShell.afterView(page);
   } catch (e) {
+    if (pjShell) pjShell.clearHero();
     if (state.token) content.innerHTML = '<div class="card error-card"><div class="card-body"><b>加载失败：</b>' + esc(e.message) + "</div></div>";
   }
 }

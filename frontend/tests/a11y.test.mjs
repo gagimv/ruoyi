@@ -15,11 +15,13 @@ test("index.html provides skip link, live region and noscript fallback", () => {
 
 test("app.js adds dialog semantics, focus management and aria-current", () => {
   const app = fs.readFileSync(path.join(pub, "app.js"), "utf8");
+  const shell = fs.readFileSync(path.join(pub, "pojun-shell.js"), "utf8");
   assert.match(app, /role="dialog" aria-modal="true" aria-labelledby="modal-title"/);
   assert.match(app, /Escape.*closeModal|ev\.key === "Escape"/);
-  assert.match(app, /setAttribute\("aria-current", "page"\)/);
-  assert.match(app, /aria-label="主导航"/);
-  assert.match(app, /role="main" tabindex="-1"/);
+  assert.match(shell, /setAttribute\("aria-current", "page"\)/);
+  assert.match(shell, /aria-label="主导航/);
+  assert.match(shell, /aria-label="作战域导航"/);
+  assert.match(shell, /role="main" tabindex="-1"/);
 });
 
 test("CSS honours prefers-reduced-motion and provides focus-visible styles", () => {

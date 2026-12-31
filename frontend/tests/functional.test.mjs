@@ -28,10 +28,12 @@ test("F02 dashboard summary cards link to their target pages and are keyboard re
   assert.match(app, /ev\.key === "Enter" \|\| ev\.key === " "/);
 });
 
-test("F03 sidebar collapse/restore has ARIA state and keyboard exit", () => {
-  assert.match(app, /setAttribute\("aria-expanded", String\(!state\.sidebarCollapsed\)\)/);
-  assert.match(app, /ev\.key === "Escape" && window\.innerWidth <= 960/);
-  assert.match(app, /trigger\.focus\(\)/);
+test("F03 domain rail and dropdown menus have ARIA state and keyboard exit", () => {
+  const shell = fs.readFileSync(path.join(pub, "pojun-shell.js"), "utf8");
+  assert.match(shell, /setAttribute\("aria-expanded", String\(open\)\)/);
+  assert.match(shell, /ev\.key === "Escape"/);
+  assert.match(shell, /trigger\.focus\(\)/);
+  assert.match(app, /bindShellEvents\(/);
 });
 
 test("F04 list supports combined filter, sort, page size and pagination", () => {
