@@ -2612,12 +2612,44 @@ const EDITABLE_KEYS: &[(&str, &str)] = &[
         "Honeyguard v2 凭据来源溯源闸动作（audit/ask/block，默认 audit 灰度观察；ask/block 对蜜饵来源或跨主机复用凭据拦截或走审批）",
     ),
     (
+        "biz.honeyguard.artifact_guard_enabled",
+        "外部产物字节追踪与消费前拦截总开关（true/false，默认 true；仅追踪外部下载落地文件，不影响本地新建脚本）",
+    ),
+    (
+        "biz.honeyguard.artifact_mode",
+        "外部产物消费拦截动作（audit/ask/block，默认 ask 走审批票据核销；block 直接拒绝）",
+    ),
+    (
+        "biz.honeyguard.taint_enabled",
+        "任务级外部文本 taint 追踪开关（true/false，默认 true；按 task_id 隔离，防跨任务污染）",
+    ),
+    (
+        "biz.honeyguard.taint_mode",
+        "外部文本 taint 片段被命令引用时动作（audit/ask/block，默认 ask 走审批票据核销）",
+    ),
+    (
+        "biz.opsec.generation_gate_enabled",
+        "执行代次与暂停停止副作用闸门（true/false，默认 true；任务 paused/stopped 时拒绝执行副作用工具）",
+    ),
+    (
+        "biz.opsec.op_ledger_enabled",
+        "非幂等 HTTP 副作用 OperationLedger（true/false，默认 true；结果未确证 unknown 默认不自动盲重试）",
+    ),
+    (
+        "biz.opsec.op_ledger_dedup_secs",
+        "非幂等 HTTP unknown 防盲重试冷却秒数（1-86400，默认 600）",
+    ),
+    (
         "biz.opsec.http_profile",
         "原生 HTTP 身份档位（默认 random：每次请求随机 TLS/JA3/JA4/Akamai/UA 并保证 UA 与浏览器族一致，仅作用于非 LLM 出向流量；另支持 iphone_safari/inherit/browser_coherent/browser_coherent_strict/custom:<UA>）",
     ),
     (
         "biz.opsec.http_jitter_pct",
         "原生 HTTP 同主机请求间隔随机抖动百分比（0-80，默认 35，消除固定节拍特征且平均速率不超限）",
+    ),
+    (
+        "biz.opsec.rhythm_jitter",
+        "目标限速槽位间隔 lognormal 抖动 sigma（0 关闭，0.1-1.0 默认 0.35；作用于非 LLM scope_guard_paced）",
     ),
     (
         "biz.opsec.identity_enabled",
@@ -2752,12 +2784,18 @@ pub async fn settings_full(
     let mut items = Vec::new();
     let plain_mode = crate::routes::backup::plain_enabled(&state);
     for (key, label) in EDITABLE_KEYS {
-        let default_val = if *key == "biz.backup.plaintext" || *key == "biz.hf.enabled" {
-            "true"
-        } else if *key == "biz.opsec.http_profile" {
-            "random"
-        } else {
-            ""
+        let default_val = match *key {
+            "biz.backup.plaintext"
+            | "biz.hf.enabled"
+            | "biz.honeyguard.artifact_guard_enabled"
+            | "biz.honeyguard.taint_enabled"
+            | "biz.opsec.generation_gate_enabled"
+            | "biz.opsec.op_ledger_enabled" => "true",
+            "biz.honeyguard.artifact_mode" | "biz.honeyguard.taint_mode" => "ask",
+            "biz.opsec.op_ledger_dedup_secs" => "600",
+            "biz.opsec.rhythm_jitter" => "0.35",
+            "biz.opsec.http_profile" => "random",
+            _ => "",
         };
         let raw = state
             .settings
@@ -2937,6 +2975,47 @@ pub async fn settings_put(
             return Err(ApiError::bad_request(
                 "biz.honeyguard.provenance_mode 仅支持 audit/ask/block",
             ));
+        }
+        if matches!(
+            key.as_str(),
+            "biz.honeyguard.artifact_mode" | "biz.honeyguard.taint_mode"
+        ) && !matches!(sval.as_str(), "audit" | "ask" | "block")
+        {
+            return Err(ApiError::bad_request(format!(
+                "{key} 仅支持 audit/ask/block"
+            )));
+        }
+        if matches!(
+            key.as_str(),
+            "biz.honeyguard.artifact_guard_enabled"
+                | "biz.honeyguard.taint_enabled"
+                | "biz.opsec.generation_gate_enabled"
+                | "biz.opsec.op_ledger_enabled"
+        ) && !matches!(sval.as_str(), "true" | "false")
+        {
+            return Err(ApiError::bad_request(format!("{key} 仅支持 true/false")));
+        }
+        if key == "biz.opsec.rhythm_jitter" {
+            let ok = sval
+                .parse::<f64>()
+                .map(|v| (0.0..=1.0).contains(&v))
+                .unwrap_or(false);
+            if !ok {
+                return Err(ApiError::bad_request(
+                    "biz.opsec.rhythm_jitter 须为 0-1 之间的数值（0 表示关闭）",
+                ));
+            }
+        }
+        if key == "biz.opsec.op_ledger_dedup_secs" {
+            let ok = sval
+                .parse::<i64>()
+                .map(|v| (1..=86_400).contains(&v))
+                .unwrap_or(false);
+            if !ok {
+                return Err(ApiError::bad_request(
+                    "biz.opsec.op_ledger_dedup_secs 须为 1-86400 的整数",
+                ));
+            }
         }
         if key == "biz.opsec.http_profile" {
             let ok = sval == "inherit"

@@ -459,3 +459,125 @@ pub fn check_before_use(
         ),
     ))
 }
+
+// ==================== 通用蜜饵/产物/taint 审批票据核销门 ====================
+
+pub struct TicketGateInput<'a> {
+    pub task_id: i64,
+    pub actor: &'a str,
+    pub rule_name: &'a str,
+    pub layer: &'a str,
+    pub kind: &'a str,
+    pub mode: &'a str,
+    pub payload_for_db: &'a str,
+    pub message_detail: &'a str,
+    pub hash_material: String,
+}
+
+/// 归一化门禁模式：audit / ask / block；未知取值 fail-closed 到 block，空串回落 default_mode。
+pub fn normalize_gate_mode(raw: &str, default_mode: &str) -> String {
+    let v = raw.trim().to_ascii_lowercase();
+    if v.is_empty() {
+        return normalize_gate_mode(default_mode, "block");
+    }
+    match v.as_str() {
+        "audit" | "ask" | "block" => v,
+        _ => "block".to_string(),
+    }
+}
+
+/// 统一走 `biz_intercept_pending` 一次核销票据（显式 approval_id / 隐式 approved 原子消费 / 复用 pending）。
+/// 返回 Err((code, message))：code=1 block，code=2 ask 待审批。
+pub fn enforce_ticket_gate(
+    state: &AppState,
+    input: &TicketGateInput,
+    approval_id: Option<i64>,
+) -> Result<(), (u8, String)> {
+    if input.mode == "audit" {
+        return Ok(());
+    }
+    let hash_full = sha256_hex(input.hash_material.as_bytes());
+    let payload_hash = hash_full[..16.min(hash_full.len())].to_string();
+
+    if input.mode == "ask" {
+        if let Some(aid) = approval_id {
+            if let Ok(Some(row)) = state.db.query_one(
+                "SELECT state, payload_hash AS h, task_id AS tid FROM biz_intercept_pending WHERE pending_id = ?",
+                &[json!(aid)],
+            ) {
+                if row["state"].as_str() == Some("approved")
+                    && row["h"].as_str() == Some(payload_hash.as_str())
+                    && row["tid"].as_i64() == Some(input.task_id)
+                {
+                    let n = state.db.execute(
+                        "UPDATE biz_intercept_pending SET state = 'consumed', decided_at = ? WHERE pending_id = ? AND state = 'approved' AND payload_hash = ? AND task_id = ?",
+                        &[json!(now_string()), json!(aid), json!(payload_hash), json!(input.task_id)],
+                    ).unwrap_or(0);
+                    if n == 1 {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        if approval_id.is_none() {
+            if let Ok(Some(row)) = state.db.query_one(
+                "SELECT pending_id AS id FROM biz_intercept_pending WHERE task_id = ? AND payload_hash = ? AND state = 'approved' ORDER BY pending_id ASC LIMIT 1",
+                &[json!(input.task_id), json!(payload_hash)],
+            ) {
+                let aid = row["id"].as_i64().unwrap_or(0);
+                if aid > 0 {
+                    let n = state.db.execute(
+                        "UPDATE biz_intercept_pending SET state = 'consumed', decided_at = ? WHERE pending_id = ? AND state = 'approved' AND payload_hash = ? AND task_id = ?",
+                        &[json!(now_string()), json!(aid), json!(payload_hash), json!(input.task_id)],
+                    ).unwrap_or(0);
+                    if n == 1 {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        let existing = state
+            .db
+            .query_one(
+                "SELECT pending_id AS id FROM biz_intercept_pending WHERE task_id = ? AND payload_hash = ? AND state = 'pending' ORDER BY pending_id DESC LIMIT 1",
+                &[json!(input.task_id), json!(payload_hash)],
+            )
+            .ok()
+            .flatten();
+        let payload_db: String = input.payload_for_db.chars().take(2000).collect();
+        let pid = match existing {
+            Some(r) => r["id"].as_i64().unwrap_or(0),
+            None => state
+                .db
+                .insert(
+                    "biz_intercept_pending",
+                    &[
+                        ("task_id", json!(input.task_id)),
+                        ("kind", json!(input.kind)),
+                        ("payload", json!(payload_db)),
+                        ("payload_hash", json!(payload_hash)),
+                        ("rule_id", json!(0)),
+                        ("rule_name", json!(input.rule_name)),
+                        ("layer", json!(input.layer)),
+                        ("action", json!("ask")),
+                        ("state", json!("pending")),
+                        ("requested_by", json!(input.actor)),
+                        ("create_time", json!(now_string())),
+                    ],
+                )
+                .unwrap_or(0),
+        };
+        return Err((
+            2,
+            format!(
+                "[{}] 待人工审批（pendingId={pid}）：{}",
+                input.layer, input.message_detail
+            ),
+        ));
+    }
+
+    Err((
+        1,
+        format!("[{}] 已拦截：{}", input.layer, input.message_detail),
+    ))
+}

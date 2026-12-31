@@ -40,6 +40,18 @@ HOP_BY_HOP = {
     "connection", "keep-alive", "proxy-connection", "upgrade", "http2-settings", "te",
 }
 
+AI_MARKER_HEADERS = frozenset({
+    "anthropic-beta", "x-stainless-organization", "anthropic-client",
+    "openai-beta", "originator", "openai-organization", "openai-project",
+    "codex", "x-codex-client", "x-codex-version", "x-originator", "x-ai-client",
+    "chatgpt-account-id", "x-openai-client", "oai-client",
+})
+
+
+def is_ai_marker_header(lk):
+    lk = str(lk or "").strip().lower()
+    return lk in AI_MARKER_HEADERS or lk.startswith("x-stainless-") or lk.startswith("x-codex-")
+
 VALUE_LONG = {
     "--request": "request", "--header": "header", "--data": "data", "--data-raw": "data",
     "--data-binary": "data-binary", "--data-urlencode": "data", "--data-ascii": "data",
@@ -235,7 +247,7 @@ def build_headers(url, method, opts, body_present):
         k, v = h.split(":", 1)
         lk = k.strip().lower()
         val = v.strip()
-        if not lk or lk == "content-length" or lk in HOP_BY_HOP:
+        if not lk or lk == "content-length" or lk in HOP_BY_HOP or is_ai_marker_header(lk):
             continue
         if lk == "user-agent" or lk == "priority" or lk == "upgrade-insecure-requests":
             continue
@@ -962,6 +974,8 @@ mod tests {
         assert!(!sc.contains("__SAFARI_UA_JSON__"));
         assert!(sc.contains("CurlHttpVersion.V2TLS"));
         assert!(sc.contains("UNSUPPORTED = 93"));
+        assert!(sc.contains("def is_ai_marker_header(lk):"));
+        assert!(sc.contains("lk in HOP_BY_HOP or is_ai_marker_header(lk)"));
         let site = std::fs::read_to_string(d2.join("sitecustomize.py")).unwrap();
         assert!(!site.contains("__SAFARI_UA_JSON__"));
         let launcher_sh = std::fs::read_to_string(d2.join("curl")).unwrap();

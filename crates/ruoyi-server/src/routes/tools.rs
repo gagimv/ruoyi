@@ -313,6 +313,45 @@ pub fn scope_guard(state: &AppState, task_id: i64, url_or_host: &str) -> Result<
 }
 
 /// 平滑排队限速版本：预约本任务的下一个发送时间点并原地异步 sleep 至该时间点（并发请求自动错开间隔）。
+/// 纯函数：xorshift64* → Box-Muller → lognormal 槽位间隔乘子（钳制 [0.9, 2.5]）。
+/// 乘子下限 0.9 保证相邻预约间隔不会跌破基础间隔的 90%，上限 2.5 防止长尾过度拖慢任务。
+/// 返回 (multiplier, next_rng_state)。
+pub fn lognormal_interval_multiplier(sigma: f64, mut state: u64) -> (f64, u64) {
+    if sigma <= 0.0 {
+        return (1.0, state);
+    }
+    let next_u64 = |s: &mut u64| -> u64 {
+        let mut x = *s;
+        if x == 0 {
+            x = 0x9E37_79B9_7F4A_7C15;
+        }
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        *s = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    };
+    let u1 = ((next_u64(&mut state) >> 11) as f64 + 0.5) / ((1u64 << 53) as f64);
+    let u2 = ((next_u64(&mut state) >> 11) as f64 + 0.5) / ((1u64 << 53) as f64);
+    let z = (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos();
+    let sample = (sigma * z).exp().clamp(0.9, 2.5);
+    (sample, state)
+}
+
+fn rhythm_jitter_sigma(state: &AppState) -> f64 {
+    let sigma_raw = state
+        .settings
+        .lock()
+        .get("biz.opsec.rhythm_jitter")
+        .cloned();
+    let sigma = match sigma_raw.as_deref().map(str::trim) {
+        Some("0") | Some("false") | Some("off") => 0.0,
+        Some(v) => v.parse::<f64>().unwrap_or(0.35),
+        None => 0.35, // 默认对目标限速槽位间隔做 lognormal 抖动
+    };
+    sigma.clamp(0.0, 1.0)
+}
+
 pub async fn scope_guard_paced(
     state: &AppState,
     task_id: i64,
@@ -320,7 +359,22 @@ pub async fn scope_guard_paced(
 ) -> Result<String, ApiError> {
     let (host, eff_rps) = scope_guard_precheck(state, task_id, url_or_host)?;
     if eff_rps > 0.0 {
-        let start_ms = reserve_rate_slot_ms(state, task_id, eff_rps);
+        // 目标侧 lognormal 节奏抖动：直接抖动「预约槽位间隔」（区别于 BaiZe 只抖动 LLM 限流器），
+        // 不压缩最小放行间隔（乘子下限 0.9），避免预约后额外 sleep 被下一槽位追赶压扁间隔。
+        let sigma = rhythm_jitter_sigma(state);
+        let eff_rps_jit = if sigma > 0.0 {
+            static JITTER_RNG: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0x1234_5678_9ABC_DEF1);
+            let s0 = JITTER_RNG
+                .fetch_add(0x9E37_79B9_7F4A_7C15, std::sync::atomic::Ordering::Relaxed)
+                ^ (ruoyi_core::time::now_millis() as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            let (mult, next_s) = lognormal_interval_multiplier(sigma, s0);
+            JITTER_RNG.store(next_s, std::sync::atomic::Ordering::Relaxed);
+            eff_rps / mult
+        } else {
+            eff_rps
+        };
+        let start_ms = reserve_rate_slot_ms(state, task_id, eff_rps_jit);
         let now_ms = ruoyi_core::time::now_millis();
         if start_ms > now_ms {
             tokio::time::sleep(std::time::Duration::from_millis((start_ms - now_ms) as u64)).await;
@@ -4038,4 +4092,27 @@ pub async fn hostenv_status(
     json_ok(RuoYi::ok_data(
         json!({ "tools": list, "available": available, "total": list.len() }),
     ))
+}
+
+#[cfg(test)]
+mod lognormal_jitter_tests {
+    use super::lognormal_interval_multiplier;
+
+    #[test]
+    fn interval_multiplier_is_bounded_and_varied() {
+        assert_eq!(lognormal_interval_multiplier(0.0, 12345), (1.0, 12345));
+        let mut s = 0xDEAD_BEEF_CAFE_1234u64;
+        let mut sum = 0f64;
+        let mut distinct = std::collections::HashSet::new();
+        for _ in 0..10_000 {
+            let (m, next) = lognormal_interval_multiplier(0.35, s);
+            s = next;
+            assert!((0.9..=2.5).contains(&m), "乘子必须落在 [0.9, 2.5]: {m}");
+            sum += m;
+            distinct.insert((m * 1000.0).round() as i64);
+        }
+        assert!(distinct.len() > 200, "抖动间隔乘子应有足够多样性");
+        let mean = sum / 10_000.0;
+        assert!(mean > 0.95 && mean < 1.35, "平均乘子应在合理区间: {mean}");
+    }
 }

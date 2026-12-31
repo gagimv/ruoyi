@@ -882,6 +882,13 @@ pub async fn task_control(
         .db
         .set_task_status(task_id, status, progress)
         .map_err(db_err)?;
+    if matches!(status, "paused" | "stopped" | "completed") {
+        crate::taint_ledger::bump_generation(
+            &state,
+            task_id,
+            &format!("task control action={action}"),
+        );
+    }
     if action == "stop" || action == "pause" || action == "complete" {
         crate::engine::cancel_task_running_intents(&state, task_id);
         state.wake_task(task_id);

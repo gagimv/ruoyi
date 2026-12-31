@@ -11,6 +11,7 @@
 pub mod agent_contract;
 pub mod agent_tools;
 pub mod artifact_data;
+pub mod artifact_guard;
 pub mod asset_guard;
 pub mod audit;
 pub mod auth;
@@ -57,6 +58,7 @@ pub mod sliver;
 pub mod state;
 pub mod state_md;
 pub mod storage;
+pub mod taint_ledger;
 pub mod telemetry;
 pub mod util;
 pub mod vulnintel;
@@ -2633,13 +2635,11 @@ fn cors_layer(origins_cfg: &str) -> CorsLayer {
 }
 
 async fn health() -> Json<serde_json::Value> {
+    // 未认证健康检查最小化暴露：不对外泄露具体框架重构标识与版本号（血统指纹收敛）。
     Json(json!({
         "msg": "操作成功",
         "code": code::SUCCESS,
-        "status": "UP",
-        "service": "ruoyi",
-        "framework": "ruoyi（若依）Rust 重构版",
-        "version": env!("CARGO_PKG_VERSION")
+        "status": "UP"
     }))
 }
 

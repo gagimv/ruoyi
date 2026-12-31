@@ -280,7 +280,39 @@ def build_firefox_headers(url, method, headers, body=None, ua=None):
     return custom
 
 
+_AI_MARKER_EXACT = frozenset({
+    "anthropic-beta", "x-stainless-organization", "anthropic-client",
+    "openai-beta", "originator", "openai-organization", "openai-project",
+    "codex", "x-codex-client", "x-codex-version", "x-originator", "x-ai-client",
+    "chatgpt-account-id", "x-openai-client", "oai-client",
+})
+
+
+def _is_ai_marker_header(name):
+    lk = str(name or "").strip().lower()
+    if lk in _AI_MARKER_EXACT:
+        return True
+    return lk.startswith("x-stainless-") or lk.startswith("x-codex-")
+
+
+def _strip_ai_marker_headers(headers):
+    """非 LLM 目标流量默认剥离 AI 客户端/SDK 私有标记头，避免暴露 Agent 血统（不影响 LLM 直连通道）。"""
+    if not headers:
+        return headers
+    out = []
+    for kv in headers:
+        try:
+            k, _v = kv
+        except Exception:
+            out.append(kv)
+            continue
+        if not _is_ai_marker_header(k):
+            out.append(kv)
+    return out
+
+
 def build_profile_headers(impersonate, url, method, headers, body=None, ua=None):
+    headers = _strip_ai_marker_headers(headers)
     fam = profile_family(impersonate)
     if fam == "chrome":
         return build_chrome_headers(url, method, headers, body, ua=ua)

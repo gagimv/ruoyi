@@ -943,6 +943,76 @@ impl AgentToolExecutor {
         command: &str,
         timeout_s: u64,
     ) -> Receipt {
+        // 所有 shell 执行（bash / run_tool / run_script / 自定义 command 工具）唯一收口：
+        // 代次与 taint 闸 + 外部产物消费前字节闸只在此处执行一次，票据核销不被重复检查干扰。
+        if let Err((code, msg)) = crate::taint_ledger::before_command(
+            &self.state,
+            self.task_id,
+            &self.actor,
+            command,
+            args.get("approval_id").and_then(|v| v.as_i64()),
+        ) {
+            self.audit(
+                tool,
+                args,
+                &msg,
+                if code == 1 { "blocked" } else { "ask" },
+                0,
+            );
+            return Receipt::new(call_id, tool, args, code as i32, "", &msg, 0);
+        }
+        let art_tok = match crate::artifact_guard::shell_before(
+            &self.state,
+            self.task_id,
+            &self.actor,
+            tool,
+            command,
+            args.get("approval_id").and_then(|v| v.as_i64()),
+            &self.workdir,
+        ) {
+            Ok(t) => t,
+            Err((code, msg)) => {
+                self.audit(
+                    tool,
+                    args,
+                    &msg,
+                    if code == 1 { "blocked" } else { "ask" },
+                    0,
+                );
+                return Receipt::new(call_id, tool, args, code as i32, "", &msg, 0);
+            }
+        };
+        let receipt = self
+            .run_bash_inner(call_id, tool, args, command, timeout_s)
+            .await;
+        if receipt.return_code == 0 {
+            crate::artifact_guard::shell_after(
+                &self.state,
+                self.task_id,
+                &self.actor,
+                tool,
+                command,
+                &self.workdir,
+                &art_tok,
+            );
+        }
+        crate::taint_ledger::observe_output(
+            &self.state,
+            self.task_id,
+            "bash",
+            &format!("{}\n{}", receipt.stdout, receipt.stderr),
+        );
+        receipt
+    }
+
+    async fn run_bash_inner(
+        &self,
+        call_id: &str,
+        tool: &str,
+        args: &Value,
+        command: &str,
+        timeout_s: u64,
+    ) -> Receipt {
         // 与 http_request 同源的 Scope / Program Profile / RoE 时间窗 / 云元数据直连硬闸（所有调用 run_bash 的
         // bash、run_script、自定义 shell 工具统一在此收口，绝不绕过 scope_guard）。
         if let Err(e) =
@@ -5625,7 +5695,42 @@ impl AgentToolExecutor {
 #[async_trait]
 impl ToolExecutor for AgentToolExecutor {
     async fn execute(&self, call_id: &str, tool: &str, arguments: &Value) -> Receipt {
-        let mut receipt = self.execute_raw(call_id, tool, arguments).await;
+        // 非 shell 工具的外层安全门（shell 命令统一在 run_bash 收口过代次/taint/产物闸，不重复检查以免二次消耗票据）：
+        // 非 shell 副作用工具的代次门 + http_request 非幂等写请求的 OperationLedger 防盲重试。
+        let (mut receipt, ledger_tok) = match crate::taint_ledger::before_tool(
+            &self.state,
+            self.task_id,
+            &self.actor,
+            tool,
+            arguments,
+        ) {
+            Ok(lt) => (self.execute_raw(call_id, tool, arguments).await, Some(lt)),
+            Err((code, msg)) => {
+                self.audit(
+                    tool,
+                    arguments,
+                    &msg,
+                    if code == 1 { "blocked" } else { "ask" },
+                    0,
+                );
+                (
+                    Receipt::new(call_id, tool, arguments, code as i32, "", &msg, 0),
+                    None,
+                )
+            }
+        };
+        if let Some(lt) = &ledger_tok {
+            crate::taint_ledger::after_tool(
+                &self.state,
+                self.task_id,
+                &self.actor,
+                tool,
+                &receipt.stdout,
+                receipt.return_code,
+                &receipt.stderr,
+                lt,
+            );
+        }
         let n = self
             .tool_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
@@ -5815,7 +5920,8 @@ impl AgentToolExecutor {
             );
         }
         // bash 也经过规则层与安全裁判；被拦截时返回错误回执（不真正执行）
-        if let Ok(outcome) = self
+        // fail-closed：guard_eval 返回 Err（评估/存储异常）时拒绝执行，不再静默放行。
+        match self
             .guard_eval(
                 "bash",
                 "command",
@@ -5825,8 +5931,55 @@ impl AgentToolExecutor {
             )
             .await
         {
-            if outcome.action == "block" {
-                let msg = format!("[intercept] 命令被拦截：{}", outcome.reason);
+            Ok(outcome) => {
+                if outcome.action == "block" {
+                    let msg = format!("[intercept] 命令被拦截：{}", outcome.reason);
+                    self.audit(
+                        tool,
+                        arguments,
+                        &msg,
+                        "blocked",
+                        started.elapsed().as_millis() as u64,
+                    );
+                    return Receipt::new(
+                        call_id,
+                        tool,
+                        arguments,
+                        1,
+                        "",
+                        &msg,
+                        started.elapsed().as_millis() as u64,
+                    );
+                }
+                if outcome.action == "ask" {
+                    let msg = format!(
+                        "[intercept] 命令待人工审批（pendingId={}）：{}",
+                        outcome.pending_id.unwrap_or(0),
+                        outcome.reason
+                    );
+                    self.audit(
+                        tool,
+                        arguments,
+                        &msg,
+                        "ask",
+                        started.elapsed().as_millis() as u64,
+                    );
+                    return Receipt::new(
+                        call_id,
+                        tool,
+                        arguments,
+                        2,
+                        "",
+                        &msg,
+                        started.elapsed().as_millis() as u64,
+                    );
+                }
+            }
+            Err(e) => {
+                let msg = format!(
+                    "[intercept_error] 命令拦截/审批评估异常，按 fail-closed 拒绝执行：{}",
+                    crate::context::truncate_bytes(&e, 400)
+                );
                 self.audit(
                     tool,
                     arguments,
@@ -5839,29 +5992,6 @@ impl AgentToolExecutor {
                     tool,
                     arguments,
                     1,
-                    "",
-                    &msg,
-                    started.elapsed().as_millis() as u64,
-                );
-            }
-            if outcome.action == "ask" {
-                let msg = format!(
-                    "[intercept] 命令待人工审批（pendingId={}）：{}",
-                    outcome.pending_id.unwrap_or(0),
-                    outcome.reason
-                );
-                self.audit(
-                    tool,
-                    arguments,
-                    &msg,
-                    "ask",
-                    started.elapsed().as_millis() as u64,
-                );
-                return Receipt::new(
-                    call_id,
-                    tool,
-                    arguments,
-                    2,
                     "",
                     &msg,
                     started.elapsed().as_millis() as u64,

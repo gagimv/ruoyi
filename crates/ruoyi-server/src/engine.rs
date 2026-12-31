@@ -1447,6 +1447,7 @@ async fn wait_if_paused(state: &AppState, task_id: i64, handle: &EngineHandle) -
             in_pause = true;
             *handle.phase.lock() = "paused".into();
             let _ = state.db.set_task_status(task_id, "paused", None);
+            crate::taint_ledger::bump_generation(state, task_id, "engine paused");
             if peak && !manual {
                 record_activity(
                     state,
