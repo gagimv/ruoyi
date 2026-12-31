@@ -15,6 +15,7 @@ pub mod artifact_guard;
 pub mod asset_guard;
 pub mod audit;
 pub mod auth;
+pub mod babel_layer;
 pub mod c2_relay;
 pub mod capabilities;
 pub mod cf_bypass;
@@ -26,6 +27,7 @@ pub mod det_sync;
 pub mod engine;
 pub mod enterprise_auth;
 pub mod expert;
+pub mod fingerprint;
 pub mod gateway;
 pub mod hexbrain_sync;
 pub mod hf_persist;
@@ -742,6 +744,38 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::babel::babel_messages),
         )
         .route("/business/babel/stats", get(routes::babel::babel_stats))
+        .route(
+            "/business/fingerprint/status",
+            get(routes::fingerprint::status),
+        )
+        .route(
+            "/business/fingerprint/rules",
+            get(routes::fingerprint::rules),
+        )
+        .route(
+            "/business/fingerprint/results",
+            get(routes::fingerprint::results),
+        )
+        .route(
+            "/business/fingerprint/exp-queue",
+            get(routes::fingerprint::exp_queue),
+        )
+        .route(
+            "/business/fingerprint/update",
+            post(routes::fingerprint::update),
+        )
+        .route(
+            "/business/fingerprint/scan",
+            post(routes::fingerprint::scan),
+        )
+        .route(
+            "/business/fingerprint/learn",
+            post(routes::fingerprint::learn),
+        )
+        .route(
+            "/business/fingerprint/lookup-external",
+            post(routes::fingerprint::lookup_external),
+        )
         .route("/business/babel/lexicon", get(routes::babel::babel_lexicon))
         // ---------- 业务扩展：仪表盘与 Token ----------
         .route(

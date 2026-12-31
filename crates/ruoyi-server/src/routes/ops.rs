@@ -170,7 +170,10 @@ pub async fn task_chat(
             .map_err(db_err)?
     };
     // 用户消息：优先经 BabelTele 通道封缄；若为纯中文自然语言（协议要求压缩表达）则回退为人类侧普通消息
-    let user_msg_id = match state.bus.send_agent(&user.user_name, "mainagent", &message, Some(tier)) {
+    let user_msg_id = match state
+        .bus
+        .send_agent(&user.user_name, "mainagent", &message, Some(tier))
+    {
         Ok(user_rec) => {
             let id = state
                 .db
@@ -181,7 +184,11 @@ pub async fn task_chat(
                     channel: user_rec.channel.clone(),
                     tier: user_rec.tier.clone(),
                     envelope: user_rec.envelope.to_value(),
-                    content: user_rec.opened.as_ref().map(|o| o.text.clone()).unwrap_or_else(|| message.clone()),
+                    content: user_rec
+                        .opened
+                        .as_ref()
+                        .map(|o| o.text.clone())
+                        .unwrap_or_else(|| message.clone()),
                     create_time: user_rec.created_at.clone(),
                     ..Default::default()
                 })
@@ -197,7 +204,12 @@ pub async fn task_chat(
                 receiver: "mainagent".into(),
                 channel: "chat".into(),
                 tier: tier.as_str().into(),
-                envelope: json!({ "schema": "human-chat/1.0", "note": "人类侧消息（非 Agent 间通信），原文直存" }),
+                envelope: crate::babel_layer::human_display_envelope(
+                    "人类侧消息（附 BabelTele 表示）",
+                    &crate::babel_layer::encode_text(&message, tier),
+                    tier,
+                    json!({}),
+                ),
                 content: message.clone(),
                 create_time: now_string(),
                 ..Default::default()
@@ -218,10 +230,25 @@ pub async fn task_chat(
             "你是 ruoyi 主智能体（MainAgent）。可调用只读查询工具与任务编排工具（add_intent/steer_work/add_hint/add_task_hint/set_goals/send_agent_message）辅助回答与纠偏；不能发包、不能执行 bash、不能直接写回资产/事实/漏洞。用简洁中文回答运营者的问题，结合任务图谱索引说明当前进展、未达成目标与下一步建议；必要时指出需要运营者审批的动作。\n{}",
             crate::routes::p1::agent_tool_note_for_mode(&state, "mainagent", false)
         );
-        let user_prompt = format!(
-            "任务目标：{}\n{}\n运营者消息：{}\n请回复。",
-            task.goal, index, message
+        let (bg, _bd, babel_on) = crate::babel_layer::prompt_goal_desc(&state, &task);
+        let msg_for_llm = if babel_on {
+            crate::babel_layer::operator_directive(&state, &message, tier)
+        } else {
+            message.clone()
+        };
+        let goal_for_llm = if babel_on { bg } else { task.goal.clone() };
+        let mut user_prompt = format!(
+            "任务目标{}：{}\n{}\n运营者消息{}：{}\n请回复。",
+            if babel_on { "（BabelTele）" } else { "" },
+            goal_for_llm,
+            index,
+            if babel_on { "（BabelTele）" } else { "" },
+            msg_for_llm,
         );
+        let inbox_block = crate::babel_layer::inbox_babel_block(&state, task_id, "mainagent");
+        if !inbox_block.is_empty() {
+            user_prompt.push_str(&inbox_block);
+        }
         let tag = format!(
             "mainagent-taskchat-{}-{}",
             task_id,
@@ -274,7 +301,12 @@ pub async fn task_chat(
             receiver: user.user_name.clone(),
             channel: "chat".into(),
             tier: tier.as_str().into(),
-            envelope: json!({ "schema": "human-chat/1.0", "note": "主智能体面向人类运营者的回复（自然语言）" }),
+            envelope: crate::babel_layer::human_display_envelope(
+                "主智能体面向人类运营者的回复（附 BabelTele 表示）",
+                &crate::babel_layer::encode_text(&reply, tier),
+                tier,
+                json!({}),
+            ),
             content: reply.clone(),
             create_time: now_string(),
             ..Default::default()
@@ -491,7 +523,16 @@ pub async fn task_side_question(
             "你是 ruoyi 主智能体的侧问助手。只允许调用只读查询工具，只回答运营者的问题，不改变任务计划；用中文简洁回答。\n{}",
             crate::routes::p1::agent_tool_note_for_mode(&state, "mainagent", false)
         );
-        let user_prompt = format!("{}\n侧问：{}", index, question);
+        let q_for_llm = if crate::babel_layer::prompt_enabled(&state) {
+            crate::babel_layer::encode_text(&question, crate::babel_layer::task_tier(&state, &task))
+        } else {
+            question.clone()
+        };
+        let mut user_prompt = format!("{}\n侧问：{}", index, q_for_llm);
+        let inbox_block = crate::babel_layer::inbox_babel_block(&state, task_id, "mainagent");
+        if !inbox_block.is_empty() {
+            user_prompt.push_str(&inbox_block);
+        }
         let tag = format!(
             "mainagent-side-{}-{}",
             task_id,

@@ -449,6 +449,7 @@ pub async fn gateway_llm_profile(
         vision_mode: String::new(),
         vision: false,
         vision_source: String::new(),
+        ..Default::default()
     };
     let profile_id = state.db.create_llm_profile(&p).map_err(db_err)?;
     crate::audit::record(

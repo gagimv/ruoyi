@@ -5,6 +5,7 @@ import { registerArtifactViewer, classifyArtifact } from "./artifact-viewer.js";
 import { esc, fmtTime, fmtSizeBytes, mdLite } from "./ui-utils.js";
 import { createHumanUI } from "./human-ui.js";
 import { registerLlmViews } from "./llm-workbench.js";
+import { registerFingerprintViews } from "./fingerprint-view.js";
 import { createTaskWizard } from "./task-wizard.js";
 import { createLlmChain } from "./llm-chain.js";
 import { registerAgentViews } from "./agent-workbench.js";
@@ -560,6 +561,7 @@ const NAV = [
       { key: "commands", title: "工具执行", icon: "≡", perm: "business:task:query" },
       { key: "llmrecords", title: "LLM 录制", icon: "◫", perm: "business:task:query" },
       { key: "assets", title: "资产", icon: "▤", perm: "business:asset:list" },
+      { key: "fingerprint", title: "指纹库", icon: "⌖", perm: "business:task:query" },
       { key: "sync", title: "资产同步", icon: "⇅", perm: "business:task:query" },
       { key: "workspace", title: "工作空间", icon: "▢", perm: "business:task:query" },
     ],
@@ -3335,7 +3337,8 @@ registerAdminViews({ views, api, esc, dataTable, badge, toast, openModal, closeM
   registerRsiViews(ctx); // Agent RSI Harness 自进化工作台
   registerIntelViews(ctx);
   enhanceIntel(ctx); // 知识库编辑改抽屉（对齐原版）
-  registerLlmViews(ctx); // views.llm：卡片网格 + 三步向导（对齐原版）
+  registerLlmViews(ctx); // views.llm：卡片网格 + 三步新建/单页编辑（对齐参考实现）
+  registerFingerprintViews(ctx); // views.fingerprint：指纹库规则、结果统计、上游更新与反查
   registerFindingsViews(ctx);
   enhanceAssets(ctx); // 资产页企业卡片网格 + 抽屉（对齐原版）
   enhanceScopes(ctx); // 范围页卡片网格 + 新增抽屉

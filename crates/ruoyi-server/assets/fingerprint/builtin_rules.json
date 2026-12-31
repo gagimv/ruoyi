@@ -1,0 +1,444 @@
+[
+  {
+    "name": "WordPress",
+    "product": "wordpress",
+    "vendor": "wordpress",
+    "category": "cms",
+    "body": ["wp-content/", "wp-includes/"],
+    "bodyRegex": ["(?i)<meta[^>]+name=[\"']generator[\"'][^>]+WordPress\\s*([0-9.]+)"],
+    "versionRegex": "(?i)WordPress\\s*([0-9.]+)"
+  },
+  {
+    "name": "Joomla",
+    "product": "joomla",
+    "vendor": "joomla",
+    "category": "cms",
+    "body": ["/components/com_", "/media/system/js/"],
+    "bodyRegex": ["(?i)content=[\"']Joomla!?\\s*([0-9.]+)"],
+    "versionRegex": "(?i)Joomla!?\\s*([0-9.]+)"
+  },
+  {
+    "name": "Drupal",
+    "product": "drupal",
+    "vendor": "drupal",
+    "category": "cms",
+    "body": ["Drupal.settings", "/sites/default/files/"],
+    "headers": { "X-Generator": "Drupal" },
+    "versionRegex": "(?i)Drupal\\s*([0-9.]+)"
+  },
+  {
+    "name": "Discuz!",
+    "product": "discuz",
+    "vendor": "tencent",
+    "category": "cms",
+    "body": ["Discuz! Board", "static/image/common/logo.png", "discuz_uid"],
+    "versionRegex": "(?i)Discuz!\\s*([0-9A-Z.]+)"
+  },
+  {
+    "name": "phpMyAdmin",
+    "product": "phpmyadmin",
+    "vendor": "phpmyadmin",
+    "category": "tool",
+    "title": "phpMyAdmin",
+    "body": ["phpmyadmin", "pma_username"],
+    "versionRegex": "(?i)phpMyAdmin\\s*([0-9.]+)"
+  },
+  {
+    "name": "nginx",
+    "product": "nginx",
+    "vendor": "f5",
+    "category": "middleware",
+    "headers": { "Server": "nginx(/[0-9.]+)?" },
+    "versionRegex": "(?i)nginx/([0-9.]+)"
+  },
+  {
+    "name": "Apache HTTP Server",
+    "product": "httpd",
+    "vendor": "apache",
+    "category": "middleware",
+    "headers": { "Server": "Apache(/[0-9.]+)?" },
+    "versionRegex": "(?i)Apache/([0-9.]+)"
+  },
+  {
+    "name": "Microsoft IIS",
+    "product": "iis",
+    "vendor": "microsoft",
+    "category": "middleware",
+    "headers": { "Server": "Microsoft-IIS/[0-9.]+" },
+    "versionRegex": "(?i)Microsoft-IIS/([0-9.]+)"
+  },
+  {
+    "name": "Caddy",
+    "product": "caddy",
+    "vendor": "stackhero",
+    "category": "middleware",
+    "headers": { "Server": "Caddy" }
+  },
+  {
+    "name": "Tengine",
+    "product": "tengine",
+    "vendor": "alibaba",
+    "category": "middleware",
+    "headers": { "Server": "Tengine(/[0-9.]+)?" },
+    "versionRegex": "(?i)Tengine/([0-9.]+)"
+  },
+  {
+    "name": "openresty",
+    "product": "openresty",
+    "vendor": "openresty",
+    "category": "middleware",
+    "headers": { "Server": "openresty(/[0-9.]+)?" },
+    "versionRegex": "(?i)openresty/([0-9.]+)"
+  },
+  {
+    "name": "Apache Tomcat",
+    "product": "tomcat",
+    "vendor": "apache",
+    "category": "middleware",
+    "body": ["Apache Tomcat"],
+    "title": "Apache Tomcat",
+    "versionRegex": "(?i)Apache Tomcat/?\\s*([0-9.]+)"
+  },
+  {
+    "name": "Jetty",
+    "product": "jetty",
+    "vendor": "eclipse",
+    "category": "middleware",
+    "headers": { "Server": "Jetty\\([0-9.]+" },
+    "versionRegex": "(?i)Jetty\\(([0-9.]+)"
+  },
+  {
+    "name": "Undertow",
+    "product": "undertow",
+    "vendor": "redhat",
+    "category": "middleware",
+    "headers": { "Server": "Undertow(/[0-9.]+)?", "X-Powered-By": "Undertow" }
+  },
+  {
+    "name": "Oracle WebLogic",
+    "product": "weblogic",
+    "vendor": "oracle",
+    "category": "middleware",
+    "body": ["WebLogic", "Error 404--Not Found", "bea_wls"],
+    "headers": { "Server": "WebLogic" }
+  },
+  {
+    "name": "JBoss EAP / WildFly",
+    "product": "jboss",
+    "vendor": "redhat",
+    "category": "middleware",
+    "headers": { "X-Powered-By": "JBoss|WildFly" },
+    "body": ["JBossWeb", "WildFly"]
+  },
+  {
+    "name": "PHP",
+    "product": "php",
+    "vendor": "php",
+    "category": "language",
+    "headers": { "X-Powered-By": "PHP/[0-9.]+" },
+    "versionRegex": "(?i)PHP/([0-9.]+)"
+  },
+  {
+    "name": "ASP.NET",
+    "product": "asp.net",
+    "vendor": "microsoft",
+    "category": "framework",
+    "headers": { "X-AspNet-Version": "[0-9.]+", "X-Powered-By": "ASP.NET" },
+    "versionRegex": "(?i)X-AspNet-Version:?\\s*([0-9.]+)"
+  },
+  {
+    "name": "Microsoft ASP.NET Core",
+    "product": "asp.net-core",
+    "vendor": "microsoft",
+    "category": "framework",
+    "headers": { "X-Powered-By": "ASP.NET", "Server": "Kestrel" },
+    "body": ["Microsoft.AspNetCore"]
+  },
+  {
+    "name": "Spring Boot",
+    "product": "spring-boot",
+    "vendor": "vmware",
+    "category": "framework",
+    "body": ["Whitelabel Error Page"],
+    "bodyRegex": ["(?i)\"timestamp\".*\"status\".*\"error\".*\"path\""]
+  },
+  {
+    "name": "Spring Cloud",
+    "product": "spring-cloud",
+    "vendor": "vmware",
+    "category": "framework",
+    "headers": { "Spring-Cloud-Bus-Id": ".*" },
+    "body": ["/actuator/health", "spring-cloud"]
+  },
+  {
+    "name": "ThinkPHP",
+    "product": "thinkphp",
+    "vendor": "thinkphp",
+    "category": "framework",
+    "body": ["ThinkPHP"],
+    "headers": { "X-Powered-By": "ThinkPHP" },
+    "versionRegex": "(?i)ThinkPHP\\s*([0-9.]+)?"
+  },
+  {
+    "name": "Laravel",
+    "product": "laravel",
+    "vendor": "laravel",
+    "category": "framework",
+    "body": ["laravel_session", "/vendor/laravel"],
+    "headers": { "Set-Cookie": "laravel_session=" }
+  },
+  {
+    "name": "Express",
+    "product": "express",
+    "vendor": "expressjs",
+    "category": "framework",
+    "headers": { "X-Powered-By": "^Express$" }
+  },
+  {
+    "name": "Next.js",
+    "product": "nextjs",
+    "vendor": "vercel",
+    "category": "framework",
+    "headers": { "X-Powered-By": "Next.js" },
+    "body": ["/_next/static/", "__NEXT_DATA__"]
+  },
+  {
+    "name": "Vue.js",
+    "product": "vue",
+    "vendor": "vuejs",
+    "category": "framework",
+    "body": ["data-v-", "__vue_app__"]
+  },
+  {
+    "name": "jQuery",
+    "product": "jquery",
+    "vendor": "jquery",
+    "category": "framework",
+    "bodyRegex": ["(?i)jquery[-.]([0-9.]+)(?:\\.min)?\\.js"],
+    "versionRegex": "(?i)jquery[-.]([0-9.]+)(?:\\.min)?\\.js"
+  },
+  {
+    "name": "Bootstrap",
+    "product": "bootstrap",
+    "vendor": "twbs",
+    "category": "framework",
+    "bodyRegex": ["(?i)bootstrap(?:\\.bundle)?(?:\\.min)?\\.css|class=[\"'][^\"']*btn btn-primary"]
+  },
+  {
+    "name": "Nginx Proxy Manager",
+    "product": "nginx-proxy-manager",
+    "vendor": "npm",
+    "category": "middleware",
+    "title": "Nginx Proxy Manager"
+  },
+  {
+    "name": "Swagger UI",
+    "product": "swagger-ui",
+    "vendor": "smartbear",
+    "category": "doc",
+    "body": ["swagger-ui", "SwaggerUIBundle"],
+    "title": "Swagger UI"
+  },
+  {
+    "name": "Knife4j",
+    "product": "knife4j",
+    "vendor": "xiaoymin",
+    "category": "doc",
+    "body": ["knife4j", "swagger-bootstrap-ui"],
+    "title": "Knife4j"
+  },
+  {
+    "name": "Alibaba Druid Monitor",
+    "product": "druid",
+    "vendor": "alibaba",
+    "category": "middleware",
+    "body": ["Druid Stat Index", "druid.sql", "druid monitor"],
+    "title": "Druid Stat Index"
+  },
+  {
+    "name": "Nacos",
+    "product": "nacos",
+    "vendor": "alibaba",
+    "category": "middleware",
+    "body": ["Nacos"],
+    "bodyRegex": ["(?i)/nacos/|console-ui"],
+    "title": "Nacos"
+  },
+  {
+    "name": "Apache Shiro",
+    "product": "shiro",
+    "vendor": "apache",
+    "category": "framework",
+    "headers": { "Set-Cookie": "rememberMe=" },
+    "body": ["rememberMe=deleteMe"]
+  },
+  {
+    "name": "RuoYi",
+    "product": "ruoyi",
+    "vendor": "ruoyi",
+    "category": "oa",
+    "body": ["若依", "ruoyi"],
+    "bodyRegex": ["(?i)/prod-api/|/dev-api/"],
+    "title": "若依"
+  },
+  {
+    "name": "JeecgBoot",
+    "product": "jeecgboot",
+    "vendor": "jeecg",
+    "category": "oa",
+    "body": ["jeecg"],
+    "bodyRegex": ["(?i)/jeecg-boot/|_t=.*jeecg"]
+  },
+  {
+    "name": "泛微 e-cology",
+    "product": "ecology",
+    "vendor": "weaver",
+    "category": "oa",
+    "body": ["/wui/", "ecology"],
+    "bodyRegex": ["(?i)/wui/index\\.html|/spa/portal"]
+  },
+  {
+    "name": "致远互联 Seeyon",
+    "product": "seeyon",
+    "vendor": "seeyon",
+    "category": "oa",
+    "body": ["seeyon", "致远"]
+  },
+  {
+    "name": "通达 OA",
+    "product": "tongda-oa",
+    "vendor": "tongda",
+    "category": "oa",
+    "body": ["Office Anywhere", "general/"]
+  },
+  {
+    "name": "蓝凌 EKP",
+    "product": "landray-ekp",
+    "vendor": "landray",
+    "category": "oa",
+    "body": ["landray", "EKP", "/sys/portal/"]
+  },
+  {
+    "name": "用友 NC",
+    "product": "yonyou-nc",
+    "vendor": "yonyou",
+    "category": "oa",
+    "body": ["yonyou", "用友"],
+    "bodyRegex": ["(?i)/nc/|nccloud"]
+  },
+  {
+    "name": "金蝶 EAS",
+    "product": "kingdee-eas",
+    "vendor": "kingdee",
+    "category": "oa",
+    "body": ["kingdee", "金蝶", "easportal"]
+  },
+  {
+    "name": "帆软 FineReport",
+    "product": "finereport",
+    "vendor": "fanruan",
+    "category": "report",
+    "body": ["FineReport"],
+    "bodyRegex": ["(?i)/webroot/decision"]
+  },
+  {
+    "name": "Jenkins",
+    "product": "jenkins",
+    "vendor": "jenkins",
+    "category": "cicd",
+    "headers": { "X-Jenkins": "[0-9.]+" },
+    "body": ["Jenkins"],
+    "versionRegex": "(?i)X-Jenkins:?\\s*([0-9.]+)"
+  },
+  {
+    "name": "GitLab",
+    "product": "gitlab",
+    "vendor": "gitlab",
+    "category": "cicd",
+    "body": ["GitLab"],
+    "headers": { "Set-Cookie": "_gitlab_session=" }
+  },
+  {
+    "name": "Gitea",
+    "product": "gitea",
+    "vendor": "gitea",
+    "category": "cicd",
+    "body": ["Powered by Gitea", "gitea.com"],
+    "title": "Gitea"
+  },
+  {
+    "name": "Harbor",
+    "product": "harbor",
+    "vendor": "vmware",
+    "category": "cicd",
+    "body": ["harbor", "Harbor"],
+    "title": "Harbor",
+    "headers": { "X-Harbor-Reload": ".*" }
+  },
+  {
+    "name": "Grafana",
+    "product": "grafana",
+    "vendor": "grafana",
+    "category": "monitor",
+    "body": ["public/build/", "grafana-app"],
+    "title": "Grafana",
+    "versionRegex": "(?i)\"version\":\"([0-9.]+)\""
+  },
+  {
+    "name": "Kibana",
+    "product": "kibana",
+    "vendor": "elastic",
+    "category": "monitor",
+    "body": ["kibanaWelcomeView", "kibana-logo", "kbn-injected-metadata"],
+    "headers": { "kbn-name": ".*" }
+  },
+  {
+    "name": "Prometheus",
+    "product": "prometheus",
+    "vendor": "prometheus",
+    "category": "monitor",
+    "title": "Prometheus Time Series Collection and Processing Server",
+    "body": ["Prometheus"]
+  },
+  {
+    "name": "Zabbix",
+    "product": "zabbix",
+    "vendor": "zabbix",
+    "category": "monitor",
+    "body": ["Zabbix"],
+    "bodyRegex": ["(?i)/zabbix\\.php|\"zbx_session\""]
+  },
+  {
+    "name": "Elasticsearch",
+    "product": "elasticsearch",
+    "vendor": "elastic",
+    "category": "database",
+    "body": ["You Know, for Search", "\"tagline\" : \"You Know, for Search\""]
+  },
+  {
+    "name": "MinIO Console",
+    "product": "minio",
+    "vendor": "minio",
+    "category": "storage",
+    "headers": { "Server": "MinIO" },
+    "body": ["MinIO Console"]
+  },
+  {
+    "name": "Atlassian Confluence",
+    "product": "confluence",
+    "vendor": "atlassian",
+    "category": "wiki",
+    "body": ["confluence"],
+    "headers": { "X-Confluence-Request-Time": ".*" },
+    "versionRegex": "(?i)ajs-version-number[\"'] content=[\"']([0-9.]+)"
+  },
+  {
+    "name": "Microsoft Exchange OWA",
+    "product": "exchange",
+    "vendor": "microsoft",
+    "category": "mail",
+    "body": ["/owa/auth/logon.aspx", "Outlook Web App"],
+    "title": "Outlook Web App",
+    "versionRegex": "(?i)15\\.0\\.[0-9]+"
+  }
+]

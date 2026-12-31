@@ -122,6 +122,30 @@ pub fn compile(text: &str, tier: Tier) -> String {
     out_lines.join("\n")
 }
 
+/// 带保真兜底的巴别语编译：优先请求档位；若极短文本在该档位压缩后丢失硬锚点，
+/// 依次尝试 L2/L1/L0，始终返回实体保留率 100% 的结果及实际使用的档位。
+pub fn compile_with_fallback(text: &str, preferred: Tier) -> (String, Tier) {
+    let mut candidates = vec![preferred, Tier::L2, Tier::L1, Tier::L0];
+    let mut seen: Vec<Tier> = Vec::new();
+    candidates.retain(|t| {
+        if seen.contains(t) {
+            false
+        } else {
+            seen.push(*t);
+            true
+        }
+    });
+    let mut last = compile(text, preferred);
+    for t in candidates {
+        let body = compile(text, t);
+        if crate::fidelity::fidelity_check(text, &body).passed {
+            return (body, t);
+        }
+        last = body;
+    }
+    (last, preferred)
+}
+
 fn split_tree_prefix(line: &str) -> (String, &str) {
     if let Some(m) = TREE_PREFIX.find(line) {
         let lead = m.as_str().replace('*', "·");

@@ -1167,11 +1167,11 @@ pub fn agent_prompt_for(state: &AppState, key: &str, vars: &HashMap<String, Stri
     if base.trim().is_empty() {
         base = render_template(default_prompt(key), &merged);
     }
-    if !base.contains("BabelTele") {
+    if !base.contains("【BabelTele 通信纪律】") {
         if key == "reporter" || key == "reporter_finding" {
-            base.push_str("\n\n【BabelTele 通信纪律】报告正文与漏洞详情使用中文自然语言（natural_language_exempt=report/finding_detail，NATURAL-ZH）；除此之外与其他 Agent/主控/运营者的通信仍必须使用 BabelTele 协议（content_encoding=babeltele/1.0），通过 send_agent_message 发送。");
+            base.push_str("\n\n【BabelTele 通信纪律】报告正文与漏洞详情使用中文自然语言（natural_language_exempt=report/finding_detail，NATURAL-ZH）；除此之外的所有 Agent 间对话必须使用 BabelTele 协议（content_encoding=babeltele/1.0），通过 send_agent_message 发送（平台强制封缄、审计、投递到接收方收件箱并落库）。提示词中的任务目标/描述、人工纠偏与 `<BabelTele>` 收件箱块均为巴别语中间表示，请直接按巴别语语义理解，不要把 Agent 间通信改写为未封缄的自然语言。");
         } else {
-            base.push_str("\n\n【BabelTele 通信纪律】除漏洞详情与报告撰写外，你与其他 Agent/主控/运营者的所有对话必须使用 BabelTele 协议（content_encoding=babeltele/1.0），通过 send_agent_message 发送（平台强制封缄并落库）；不得发送未封缄的自然语言 Agent 间消息。");
+            base.push_str("\n\n【BabelTele 通信纪律】除漏洞详情字段与报告正文外，你与其他 Agent/主控的所有对话必须使用 BabelTele 协议（content_encoding=babeltele/1.0），通过 send_agent_message 发送（平台强制封缄、审计并投递到接收方收件箱）；不得发送未封缄的自然语言 Agent 间消息。提示词中的任务目标/描述、意图指令、人工纠偏与 `<BabelTele>` 收件箱块均为巴别语中间表示，请直接按巴别语语义理解与执行。");
         }
     }
     base

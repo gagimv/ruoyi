@@ -2628,6 +2628,26 @@ const EDITABLE_KEYS: &[(&str, &str)] = &[
         "外部文本 taint 片段被命令引用时动作（audit/ask/block，默认 ask 走审批票据核销）",
     ),
     (
+        "biz.babel.prompt_enabled",
+        "巴别语翻译层：进入 LLM 的任务目标/描述、纠偏与对话指令编码为 BabelTele 中间表示（true/false，默认 true）",
+    ),
+    (
+        "biz.babel.conversation_enforce",
+        "强制会话链路使用 BabelTele：Agent 间消息经 BabelTele 总线封缄审计并注入接收方收件箱（true/false，默认 true）",
+    ),
+    (
+        "biz.fingerprint.fofa_email",
+        "FOFA 反查账号 Email（用于指纹库 FOFA/Quake 反查）",
+    ),
+    (
+        "biz.fingerprint.fofa_api_key",
+        "FOFA 反查 API Key（敏感，加密落库，留空或掩码不变）",
+    ),
+    (
+        "biz.fingerprint.quake_token",
+        "Quake 反查 API Token（敏感，加密落库，留空或掩码不变）",
+    ),
+    (
         "biz.opsec.generation_gate_enabled",
         "执行代次与暂停停止副作用闸门（true/false，默认 true；任务 paused/stopped 时拒绝执行副作用工具）",
     ),
@@ -2790,7 +2810,9 @@ pub async fn settings_full(
             | "biz.honeyguard.artifact_guard_enabled"
             | "biz.honeyguard.taint_enabled"
             | "biz.opsec.generation_gate_enabled"
-            | "biz.opsec.op_ledger_enabled" => "true",
+            | "biz.opsec.op_ledger_enabled"
+            | "biz.babel.prompt_enabled"
+            | "biz.babel.conversation_enforce" => "true",
             "biz.honeyguard.artifact_mode" | "biz.honeyguard.taint_mode" => "ask",
             "biz.opsec.op_ledger_dedup_secs" => "600",
             "biz.opsec.rhythm_jitter" => "0.35",
@@ -2991,6 +3013,8 @@ pub async fn settings_put(
                 | "biz.honeyguard.taint_enabled"
                 | "biz.opsec.generation_gate_enabled"
                 | "biz.opsec.op_ledger_enabled"
+                | "biz.babel.prompt_enabled"
+                | "biz.babel.conversation_enforce"
         ) && !matches!(sval.as_str(), "true" | "false")
         {
             return Err(ApiError::bad_request(format!("{key} 仅支持 true/false")));

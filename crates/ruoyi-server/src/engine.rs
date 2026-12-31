@@ -445,6 +445,7 @@ async fn start_engine_inner(
         "UPDATE biz_task SET progress = GREATEST(progress, 5) WHERE task_id = ?",
         &[json!(task_id)],
     );
+    let _ = crate::babel_layer::ensure_task_babel(&state, &task, true);
     record_activity(
         &state,
         task_id,
@@ -1030,16 +1031,48 @@ async fn plan_round(
         .collect::<Vec<_>>()
         .join("；");
     let index = build_index(state, task_id);
-    let mut goal_text = if constraints.is_empty() {
-        task.goal.clone()
+    let (babel_goal, babel_desc, babel_on) = crate::babel_layer::prompt_goal_desc(state, task);
+    let base_goal_src = if babel_on {
+        babel_goal.clone()
     } else {
-        format!("{}；操作约束：{}", task.goal, constraints.join("；"))
+        task.goal.clone()
+    };
+    let mut goal_text = if constraints.is_empty() {
+        base_goal_src
+    } else {
+        let c_txt = if babel_on {
+            crate::babel_layer::operator_directive(
+                state,
+                &constraints.join("；"),
+                crate::babel_layer::task_tier(state, task),
+            )
+        } else {
+            constraints.join("；")
+        };
+        format!("{base_goal_src}；操作约束：{c_txt}")
     };
     if !hint_text.is_empty() {
-        goal_text = format!("{goal_text}；人工纠偏：{hint_text}");
+        let ht = if babel_on {
+            crate::babel_layer::operator_directive(
+                state,
+                &hint_text,
+                crate::babel_layer::task_tier(state, task),
+            )
+        } else {
+            hint_text.clone()
+        };
+        goal_text = format!("{goal_text}；人工纠偏：{ht}");
     }
-    if !task.description.trim().is_empty() {
+    if babel_on && !babel_desc.trim().is_empty() {
+        goal_text = format!(
+            "{goal_text}\n任务描述（BabelTele）：\n{}",
+            babel_desc.trim()
+        );
+    } else if !babel_on && !task.description.trim().is_empty() {
         goal_text = format!("{goal_text}\n任务描述：\n{}", task.description.trim());
+    }
+    if babel_on {
+        goal_text = format!("[BabelTele content_encoding=babeltele/1.0]\n{goal_text}");
     }
     let use_llm = task.mode == "llm" && has_real_llm_for_task(state, task.task_id);
     let facts_txt = facts_block(state, task_id, 12, 240);
@@ -1056,9 +1089,23 @@ async fn plan_round(
             .collect();
         let mut vars = std::collections::HashMap::new();
         vars.insert("task_name".to_string(), task.task_name.clone());
-        vars.insert("task_goal".to_string(), task.goal.clone());
+        vars.insert(
+            "task_goal".to_string(),
+            if babel_on {
+                babel_goal.clone()
+            } else {
+                task.goal.clone()
+            },
+        );
         vars.insert("task_target".to_string(), task.target.clone());
-        vars.insert("task_description".to_string(), task.description.clone());
+        vars.insert(
+            "task_description".to_string(),
+            if babel_on {
+                babel_desc.clone()
+            } else {
+                task.description.clone()
+            },
+        );
         vars.insert("date".to_string(), ruoyi_core::time::today_string());
         // 预热本机宿主可用工具缓存，供 planner 参考可派单手段。
         crate::hostenv::warm_cache(state).await;
@@ -1092,7 +1139,7 @@ async fn plan_round(
         let planner_system = format!(
             "{planner_prompt}\n基于任务图谱索引、已登记事实与未达成目标，输出 1-4 条新的中文探索意图，每行一条，不要编号与多余解释。不要重复已完成的意图。即使目标闸门已达成，只要还有未覆盖的攻击面（越权/IDOR、支付与资金逻辑、验证码/密码重置、文件上传/读取、注入、SSRF、配置泄露等）或已登记事实指向的深挖方向，必须继续输出新意图；只有在所有可测方向都已 exhausted 且无新线索时才停止产出。{wildcard_note}\n{PLANNER_EASY_FIRST_RULE}\n{PLANNER_QUALITY_RULE}\n{COVERAGE_RULE}\n{PLANNER_DELEGATE_RULE}{dag_rule}"
         );
-        let planner_user = format!(
+        let mut planner_user = format!(
             "任务目标：{}\n授权目标：{}\n{}\n{}\n{}\n{}\n未达成目标：{}\n已有意图：{}\n请输出下一轮意图（每行一条，必须具体到接口/账号/验证方法与成功判据）。
 {todo_txt}",
             goal_text,
@@ -1129,6 +1176,10 @@ async fn plan_round(
                 .collect::<Vec<_>>()
                 .join(" | ")
         );
+        let inbox_block = crate::babel_layer::inbox_babel_block(state, task_id, "planner");
+        if !inbox_block.is_empty() {
+            planner_user.push_str(&inbox_block);
+        }
         let plan_rev_before: i64 = state
             .db
             .query_i64(
@@ -2000,7 +2051,7 @@ pub fn intent_stopped_in_db(state: &AppState, intent_id: i64) -> bool {
 
 /// 取消任务下所有正在执行（claimed/running）的子意图（任务停止 / 引擎停止时调用）。
 pub fn cancel_task_running_intents(state: &AppState, task_id: i64) -> usize {
-    // 对齐 Pojun HandleAsk 取消语义：任务停止/暂停/完成时同步把未处理的审批请求收口为拒绝，
+    // 对齐参考实现 HandleAsk 取消语义：任务停止/暂停/完成时同步把未处理的审批请求收口为拒绝，
     // 避免停止后残留 pending 被超时自动批准或后续重跑消费。
     crate::routes::tools::cancel_pending_intercepts_for_task(
         state,
@@ -2068,14 +2119,26 @@ async fn execute_intent(
         .collect();
     let ctx_index = build_index(state, task_id);
     let ctx_summary = build_summary(state, task_id);
+    let (babel_goal, babel_desc, babel_on) = crate::babel_layer::prompt_goal_desc(state, task);
+    let task_t = crate::babel_layer::task_tier(state, task);
+    let w_goal = if babel_on {
+        babel_goal.clone()
+    } else {
+        task.goal.clone()
+    };
+    let w_summary = if babel_on {
+        crate::babel_layer::encode_text(&intent.summary, task_t)
+    } else {
+        intent.summary.clone()
+    };
     let mut goal_text = format!(
         "{}（意图：{}；目标：{}）\n{}",
         if constraints.is_empty() {
-            task.goal.clone()
+            w_goal.clone()
         } else {
-            format!("{}；操作约束：{}", task.goal, constraints.join("；"))
+            format!("{}；操作约束：{}", w_goal, constraints.join("；"))
         },
-        intent.summary,
+        w_summary,
         task.target,
         if ctx_summary.len() > 6000 {
             ctx_index
@@ -2083,8 +2146,16 @@ async fn execute_intent(
             format!("{ctx_index}\n{ctx_summary}")
         }
     );
-    if !task.description.trim().is_empty() {
+    if babel_on && !babel_desc.trim().is_empty() {
+        goal_text = format!(
+            "{goal_text}\n任务描述（BabelTele）：\n{}",
+            babel_desc.trim()
+        );
+    } else if !babel_on && !task.description.trim().is_empty() {
         goal_text = format!("{goal_text}\n任务描述：\n{}", task.description.trim());
+    }
+    if babel_on {
+        goal_text = format!("[BabelTele content_encoding=babeltele/1.0]\n{goal_text}");
     }
     // 前序意图登记的事实（record_fact）：让 worker 站在已有结论/接口/账号上继续推进
     let facts_txt = facts_block(state, task_id, 12, 300);
@@ -2137,7 +2208,11 @@ async fn execute_intent(
         );
     }
     let worker_prompt = crate::routes::p1::agent_prompt_for(state, &agent_key, &vars);
-    let goal_with_role = format!("{worker_prompt}\n\n{goal_text}");
+    let mut goal_with_role = format!("{worker_prompt}\n\n{goal_text}");
+    let inbox_block = crate::babel_layer::inbox_babel_block(state, task_id, &agent_key);
+    if !inbox_block.is_empty() {
+        goal_with_role.push_str(&inbox_block);
+    }
     let agent_cfg = state
         .db
         .query_one(

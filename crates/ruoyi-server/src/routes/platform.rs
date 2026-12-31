@@ -162,6 +162,7 @@ pub async fn llm_add(
             "Base URL 不能为空：平台已停用离线 Mock 通道，请填写真实 OpenAI 兼容接口地址",
         ));
     }
+    p.role = normalize_llm_role(&p.role)?;
     // Key 末四位提示（不明文），供列表卡片展示
     p.api_key_hint = key_hint(&p.api_key);
     p.api_key = crate::secret::encrypt(&state.config, &p.api_key);
@@ -181,12 +182,25 @@ pub async fn llm_edit(
     Extension(user): Extension<CurrentUser>,
     Json(body): Json<Value>,
 ) -> ApiResp {
-    let mut p: LlmProfile = serde_json::from_value(body)
+    let mut p: LlmProfile = serde_json::from_value(body.clone())
         .map_err(|e| ApiError::bad_request(format!("LLM 通道参数格式错误: {e}")))?;
     if p.base_url.trim().is_empty() && !state.config.allow_mock_execution {
         return Err(ApiError::bad_request(
             "Base URL 不能为空：平台已停用离线 Mock 通道，请填写真实 OpenAI 兼容接口地址",
         ));
+    }
+    p.role = normalize_llm_role(&p.role)?;
+    // 未传 role/priority/contextWindow 时保留库内原值，避免旧客户端局部更新清空角色与窗口
+    if let Some(old) = state.db.get_llm_profile(p.profile_id).map_err(db_err)? {
+        if body.get("role").is_none() {
+            p.role = old.role;
+        }
+        if body.get("priority").is_none() {
+            p.priority = old.priority;
+        }
+        if body.get("contextWindow").is_none() {
+            p.context_window = old.context_window;
+        }
     }
     // 脱敏占位符回传：保留原 api_key；否则加密新值
     if mask_key_placeholder(&p.api_key) {
@@ -211,6 +225,19 @@ pub async fn llm_edit(
         json!({ "profileName": p.profile_name, "model": p.model }),
     );
     json_ok(RuoYi::ok_msg("修改成功"))
+}
+
+fn normalize_llm_role(raw: &str) -> Result<String, ApiError> {
+    let r = raw.trim().to_lowercase();
+    if !matches!(
+        r.as_str(),
+        "" | "planner" | "worker" | "mainagent" | "judge" | "reporter" | "vision" | "default"
+    ) {
+        return Err(ApiError::bad_request(
+            "role 仅支持 planner/worker/mainagent/judge/reporter/vision/空",
+        ));
+    }
+    Ok(if r == "default" { String::new() } else { r })
 }
 
 /// Key 提示：末四位，绝不返回明文

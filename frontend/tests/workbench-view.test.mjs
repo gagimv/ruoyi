@@ -87,8 +87,8 @@ test("WB-05 app.js delegates workbench to modular view and styles/version are wi
   assert.doesNotMatch(app, /views\.workbench = async/);
   assert.match(css, /body\.oc-admin \.wb-sess-layout/);
   assert.match(css, /table\.data\.wb-fixed-table/);
-  assert.ok(html.includes("console-theme.css?v=20261231-oc3"));
-  assert.ok(html.includes("app.js?v=20261231-oc3"));
+  assert.ok(html.includes("console-theme.css?v=20261231-oc4"));
+  assert.ok(html.includes("app.js?v=20261231-oc4"));
   assert.ok(pkg.scripts.check.includes("public/workbench-view.js"));
   assert.equal(typeof createWorkbenchView({}), "function");
 });

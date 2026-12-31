@@ -136,6 +136,8 @@ pub async fn execute_task_pipeline(
         ));
     }
     let _ = state.db.set_task_status(task_id, "running", Some(10));
+    // 巴别语翻译层：计算/缓存任务的巴别语提示词并落横幅活动（不改变 harness goal_text 与既有总线统计口径）
+    let _ = crate::babel_layer::ensure_task_babel(state, task, true);
     let mut babel_messages = 0usize;
 
     // ---------- 1. Planner → Worker：BabelTele 强制压缩通道 ----------

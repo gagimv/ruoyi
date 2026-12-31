@@ -39,7 +39,7 @@ const VIOLATION_COLS: &str =
     "violation_id AS violationId, task_id AS taskId, host, reason, create_time AS createTime";
 const RULE_COLS: &str = "rule_id AS ruleId, task_id AS taskId, rule_name AS ruleName, rule_kind AS ruleKind, pattern, action, enabled, builtin, remark, match_type AS matchType, priority, timeout_seconds AS timeoutSeconds, create_time AS createTime, update_time AS updateTime";
 const AGENT_COLS: &str = "agent_id AS agentId, agent_key AS agentKey, agent_name AS agentName, role, model, babel_tier AS babelTier, tools, prompt, enabled, description, create_time AS createTime, update_time AS updateTime";
-const LLM_COLS: &str = "profile_id AS profileId, profile_name AS profileName, base_url AS baseUrl, api_key AS apiKey, model, is_default AS isDefault, status, remark, create_time AS createTime, format, preset_id AS presetId, proxy, max_tokens AS maxTokens, max_tokens_field AS maxTokensField, thinking_type AS thinkingType, reasoning_effort AS reasoningEffort, session_header_key AS sessionHeaderKey, user_agent AS userAgent, (strip_history_thinking <> 0) AS stripHistoryThinking, api_key_hint AS apiKeyHint, vision_mode AS visionMode, (vision <> 0) AS vision, vision_source AS visionSource";
+const LLM_COLS: &str = "profile_id AS profileId, profile_name AS profileName, base_url AS baseUrl, api_key AS apiKey, model, is_default AS isDefault, status, remark, create_time AS createTime, format, preset_id AS presetId, proxy, max_tokens AS maxTokens, max_tokens_field AS maxTokensField, thinking_type AS thinkingType, reasoning_effort AS reasoningEffort, session_header_key AS sessionHeaderKey, user_agent AS userAgent, (strip_history_thinking <> 0) AS stripHistoryThinking, api_key_hint AS apiKeyHint, vision_mode AS visionMode, (vision <> 0) AS vision, vision_source AS visionSource, role, priority, context_window AS contextWindow";
 const CONV_COLS: &str = "conversation_id AS conversationId, task_id AS taskId, title, (pinned <> 0) AS pinned, create_by AS createBy, create_time AS createTime, update_time AS updateTime";
 const CONVMSG_COLS: &str = "message_id AS messageId, conversation_id AS conversationId, sender, receiver, channel, tier, envelope, content, create_time AS createTime";
 const HARNESS_COLS: &str = "run_id AS runId, task_id AS taskId, status, turns, slow_model_calls AS slowModelCalls, fast_substitutions AS fastSubstitutions, saved_tokens AS savedTokens, baseline_tokens AS baselineTokens, actual_tokens AS actualTokens, saving_ratio AS savingRatio, model, transcript_path AS transcriptPath, report_json AS reportJson, create_time AS createTime";
@@ -228,7 +228,7 @@ impl Db {
         if ids.is_empty() {
             return Ok(());
         }
-        // 对齐 Pojun DeleteTaskCascade：在单事务内删除任务及其全部从属子表数据。
+        // 对齐参考实现 DeleteTaskCascade：在单事务内删除任务及其全部从属子表数据。
         // 旧实现漏删 biz_intercept_pending / biz_task_hint / biz_program_profile 等子表，
         // 一旦旧任务删除后 task_id 被新任务复用，旧审批单/提示 steer/约束/凭据会串入新任务。
         // 注：biz_knowledge 可跨任务共享，不随单个任务删除。
@@ -1282,6 +1282,9 @@ impl Db {
                 ("vision_mode", json!(p.vision_mode)),
                 ("vision", json!(p.vision)),
                 ("vision_source", json!(p.vision_source)),
+                ("role", json!(p.role)),
+                ("priority", json!(p.priority)),
+                ("context_window", json!(p.context_window)),
             ],
         )?;
         if p.is_default {
@@ -1318,6 +1321,9 @@ impl Db {
             ("vision_mode", json!(p.vision_mode)),
             ("vision", json!(p.vision)),
             ("vision_source", json!(p.vision_source)),
+            ("role", json!(p.role)),
+            ("priority", json!(p.priority)),
+            ("context_window", json!(p.context_window)),
         ];
         // 空 api_key 表示不修改
         if !p.api_key.is_empty() && !p.api_key.contains("****") {

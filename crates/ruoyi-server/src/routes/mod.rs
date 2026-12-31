@@ -12,6 +12,7 @@ pub mod common;
 pub mod det;
 pub mod engine;
 pub mod expert;
+pub mod fingerprint;
 pub mod gateway;
 pub mod hexbrain;
 pub mod lateral;

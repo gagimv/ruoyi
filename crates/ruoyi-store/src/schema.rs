@@ -781,6 +781,45 @@ CREATE INDEX IF NOT EXISTS idx_biz_artifact_task ON biz_artifact(task_id);
 CREATE INDEX IF NOT EXISTS idx_biz_activity_task ON biz_activity(task_id);
 CREATE INDEX IF NOT EXISTS idx_biz_pending_task ON biz_intercept_pending(task_id);
 CREATE INDEX IF NOT EXISTS idx_biz_llm_call_task ON biz_llm_call(task_id);
+
+CREATE TABLE IF NOT EXISTS biz_task_babel (
+  task_id BIGINT PRIMARY KEY,
+  src_sha TEXT NOT NULL DEFAULT '',
+  babel_goal TEXT NOT NULL DEFAULT '',
+  babel_desc TEXT NOT NULL DEFAULT '',
+  tier TEXT NOT NULL DEFAULT 'BT-L2',
+  tokens_src BIGINT NOT NULL DEFAULT 0,
+  tokens_dst BIGINT NOT NULL DEFAULT 0,
+  banner_emitted BIGINT NOT NULL DEFAULT 0,
+  update_time TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS biz_fp_rule (
+  rule_id BIGSERIAL PRIMARY KEY,
+  name TEXT NOT NULL DEFAULT '',
+  source TEXT NOT NULL DEFAULT 'default',
+  payload TEXT NOT NULL DEFAULT '{}',
+  enabled BIGINT NOT NULL DEFAULT 1,
+  update_time TEXT NOT NULL DEFAULT ''
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_biz_fp_rule_name_src ON biz_fp_rule(name, source);
+
+CREATE TABLE IF NOT EXISTS biz_fp_result (
+  result_id BIGSERIAL PRIMARY KEY,
+  task_id BIGINT NOT NULL DEFAULT 0,
+  target TEXT NOT NULL DEFAULT '',
+  component TEXT NOT NULL DEFAULT '',
+  vendor TEXT NOT NULL DEFAULT '',
+  category TEXT NOT NULL DEFAULT '',
+  version TEXT NOT NULL DEFAULT '',
+  confidence TEXT NOT NULL DEFAULT 'low',
+  evidence TEXT NOT NULL DEFAULT '[]',
+  source TEXT NOT NULL DEFAULT 'default',
+  create_time TEXT NOT NULL DEFAULT ''
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_biz_fp_result_key ON biz_fp_result(task_id, target, component, version);
+CREATE INDEX IF NOT EXISTS idx_biz_fp_result_task ON biz_fp_result(task_id);
+CREATE INDEX IF NOT EXISTS idx_biz_fp_result_comp ON biz_fp_result(component);
 "#;
 
 /// 幂等列迁移（针对已存在的旧库补充新列）。

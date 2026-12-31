@@ -1456,6 +1456,7 @@ impl AgentToolExecutor {
             "channel": rec.channel,
             "tier": rec.tier,
             "contentEncoding": rec.envelope.metadata().content_encoding,
+            "babel": rec.envelope.joined_text(),
             "decoded": opened.as_ref().map(|o| o.text.clone()).unwrap_or_default(),
             "auditPassed": opened.as_ref().map(|o| o.audit.passed).unwrap_or(true),
         })
@@ -3323,6 +3324,25 @@ impl AgentToolExecutor {
             "diagnosis": if diagnosis.is_empty() { Value::Null } else { json!(diagnosis) }
         });
         let mut out = out;
+        {
+            let snap = crate::fingerprint::Snapshot {
+                target: &receipt.url,
+                status: receipt.status_code,
+                headers: &receipt.headers,
+                set_cookies: &receipt.set_cookies,
+                body: &receipt.body,
+                favicon: None,
+            };
+            let fp = crate::fingerprint::observe_http(&self.state.db, self.task_id, &snap);
+            if !fp.is_empty() {
+                let summary: Vec<Value> = fp
+                    .iter()
+                    .take(12)
+                    .map(|m| json!({ "component": m.component, "version": m.version, "confidence": m.confidence, "source": m.source }))
+                    .collect();
+                out["fingerprints"] = json!(summary);
+            }
+        }
         if !cf_bypass_meta.is_null() {
             out["cfBypass"] = cf_bypass_meta;
         }
@@ -4265,7 +4285,7 @@ impl AgentToolExecutor {
                         .ok()
                         .and_then(|re| re.captures(&r.body).and_then(|c| c.get(1)).map(|m| m.as_str().trim().to_string()))
                         .unwrap_or_default();
-                    results.push(json!({
+                    let mut item = json!({
                         "url": u,
                         "ok": t.challenge.is_none(),
                         "statusCode": r.status_code,
@@ -4276,7 +4296,28 @@ impl AgentToolExecutor {
                         "transport": r.transport,
                         "cfChallenged": t.challenge.is_some(),
                         "cfChallengeKind": t.challenge,
-                    }));
+                    });
+                    let snap = crate::fingerprint::Snapshot {
+                        target: &r.url,
+                        status: r.status_code,
+                        headers: &r.headers,
+                        set_cookies: &r.set_cookies,
+                        body: &r.body,
+                        favicon: None,
+                    };
+                    let fp = crate::fingerprint::observe_http(&self.state.db, self.task_id, &snap);
+                    if !fp.is_empty() {
+                        let hm: Vec<Value> = fp
+                            .iter()
+                            .filter(|m| m.confidence == "high" || m.confidence == "medium")
+                            .take(12)
+                            .map(|m| json!({ "component": m.component, "version": m.version, "confidence": m.confidence, "source": m.source }))
+                            .collect();
+                        if !hm.is_empty() {
+                            item["fingerprints"] = json!(hm);
+                        }
+                    }
+                    results.push(item);
                 }
                 Err(e) => results.push(json!({ "url": u, "ok": false, "error": e, "elapsedMs": started.elapsed().as_millis() as i64 })),
             }

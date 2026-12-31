@@ -430,7 +430,10 @@ pub async fn task_chat_stream(
             .map_err(db_err)?
     };
     // 用户消息（人类侧；优先 BabelTele 封缄）
-    let user_msg_id = match state.bus.send_agent(&user.user_name, "mainagent", &message, Some(tier)) {
+    let user_msg_id = match state
+        .bus
+        .send_agent(&user.user_name, "mainagent", &message, Some(tier))
+    {
         Ok(rec) => {
             let id = state
                 .db
@@ -441,7 +444,11 @@ pub async fn task_chat_stream(
                     channel: rec.channel.clone(),
                     tier: rec.tier.clone(),
                     envelope: rec.envelope.to_value(),
-                    content: rec.opened.as_ref().map(|o| o.text.clone()).unwrap_or_else(|| message.clone()),
+                    content: rec
+                        .opened
+                        .as_ref()
+                        .map(|o| o.text.clone())
+                        .unwrap_or_else(|| message.clone()),
                     create_time: rec.created_at.clone(),
                     ..Default::default()
                 })
@@ -457,7 +464,12 @@ pub async fn task_chat_stream(
                 receiver: "mainagent".into(),
                 channel: "chat".into(),
                 tier: tier.as_str().into(),
-                envelope: json!({ "schema": "human-chat/1.0", "note": "人类侧消息（非 Agent 间通信），原文直存" }),
+                envelope: crate::babel_layer::human_display_envelope(
+                    "人类侧消息（附 BabelTele 表示）",
+                    &crate::babel_layer::encode_text(&message, tier),
+                    tier,
+                    json!({}),
+                ),
                 content: message.clone(),
                 create_time: now_string(),
                 ..Default::default()
@@ -521,10 +533,25 @@ pub async fn task_chat_stream(
             let system = format!(
                 "{sys_prompt}\n你是 ruoyi 主智能体（MainAgent）。可调用只读查询工具与任务编排工具（add_intent/steer_work/add_hint/add_task_hint/set_goals/send_agent_message）辅助回答与纠偏；不能发包、不能执行 bash、不能直接写回资产/事实/漏洞。用简洁中文回答运营者，结合任务图谱索引说明当前进展、未达成目标与下一步建议。"
             );
-            let user_prompt = format!(
-                "任务目标：{}\n{}\n运营者消息：{}\n请回复。",
-                task.goal, index, message
+            let (bg, _bd, babel_on) = crate::babel_layer::prompt_goal_desc(&st, &task);
+            let msg_for_llm = if babel_on {
+                crate::babel_layer::operator_directive(&st, &message, tier)
+            } else {
+                message.clone()
+            };
+            let goal_for_llm = if babel_on { bg } else { task.goal.clone() };
+            let mut user_prompt = format!(
+                "任务目标{}：{}\n{}\n运营者消息{}：{}\n请回复。",
+                if babel_on { "（BabelTele）" } else { "" },
+                goal_for_llm,
+                index,
+                if babel_on { "（BabelTele）" } else { "" },
+                msg_for_llm,
             );
+            let inbox_block = crate::babel_layer::inbox_babel_block(&st, task_id, "mainagent");
+            if !inbox_block.is_empty() {
+                user_prompt.push_str(&inbox_block);
+            }
             let tag = format!(
                 "mainagent-chat-{}-{}",
                 conv_id,
@@ -598,7 +625,12 @@ pub async fn task_chat_stream(
                 receiver: actor.clone(),
                 channel: "chat".into(),
                 tier: tier.as_str().into(),
-                envelope: json!({ "schema": "human-chat/1.0", "note": "主智能体面向人类运营者的回复（自然语言）", "stopped": stopped }),
+                envelope: crate::babel_layer::human_display_envelope(
+                    "主智能体面向人类运营者的回复（附 BabelTele 表示）",
+                    &crate::babel_layer::encode_text(&full, tier),
+                    tier,
+                    json!({ "stopped": stopped }),
+                ),
                 content: full.clone(),
                 create_time: now_string(),
                 ..Default::default()

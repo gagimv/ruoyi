@@ -236,6 +236,9 @@ pub struct LlmProfile {
     pub vision_mode: String,
     pub vision: bool,
     pub vision_source: String,
+    pub role: String,
+    pub priority: i64,
+    pub context_window: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

@@ -113,6 +113,35 @@ function parsePayload(a) {
   try { return JSON.parse(p); } catch { return {}; }
 }
 
+export const BABEL_PROMPT_BANNER_TITLE = "巴别语翻译层已启用：任务提示词已重编码为 BabelTele 中间表示";
+
+export function isBabelPromptActivity(a) {
+  if (!a) return false;
+  return String(a.kind || "").toLowerCase() === "babel_prompt" || String(a.message || "").includes("巴别语翻译层已启用");
+}
+
+export function babelPromptDetail(a) {
+  const p = parsePayload(a);
+  if (typeof p.detail === "string" && p.detail.trim()) return p.detail;
+  const bg = typeof p.babelGoal === "string" ? p.babelGoal.trim() : "";
+  const bd = typeof p.babelDesc === "string" ? p.babelDesc.trim() : "";
+  if (!bg && !bd) return String(a?.message || BABEL_PROMPT_BANNER_TITLE);
+  let out = "【说明】\n";
+  if (bg) out += `目标（巴别语）：\n${bg}\n`;
+  if (bg && bd) out += "\n";
+  if (bd) out += `描述（巴别语）：\n${bd}`;
+  return out;
+}
+
+export function babelPromptCardHtml(a, esc, fmtTime, open = true) {
+  const title = String(a?.message || BABEL_PROMPT_BANNER_TITLE) || BABEL_PROMPT_BANNER_TITLE;
+  const detail = babelPromptDetail(a);
+  const p = parsePayload(a);
+  const tier = p.tier ? `<span class="wb-babel-tier">${esc(String(p.tier))}</span>` : "";
+  const ts = a && a.createTime && fmtTime ? `<span class="wb-babel-ts">${esc(fmtTime(a.createTime))}</span>` : "";
+  return `<div class="wb-babel-item"><details class="wb-babel-card"${open ? " open" : ""}><summary class="wb-babel-sum"><span class="wb-babel-ico">💬</span><span class="wb-babel-title">${esc(title)}</span>${tier}</summary><div class="wb-babel-detail">${esc(detail)}</div></details><div class="wb-babel-meta">${ts}</div></div>`;
+}
+
 export function activityMatchesSession(sessionKey, a) {
   if (!sessionKey || sessionKey === "main" || sessionKey.startsWith("conv:")) return false;
   const p = parsePayload(a);
@@ -127,7 +156,7 @@ export function activityMatchesSession(sessionKey, a) {
   const kind = String((a && a.kind) || "").toLowerCase();
   const actor = String((a && a.actor) || "").toLowerCase();
   if (sessionKey === "planner") {
-    return actor.includes("planner") || /^(plan|goal|steer|autopilot|round)/.test(kind);
+    return actor.includes("planner") || kind === "babel_prompt" || /^(plan|goal|steer|autopilot|round)/.test(kind);
   }
   if (sessionKey === "system") {
     return actor === "system" || actor === "engine" || /^(engine_|llm_|task_|intercept_|scope_|approval_|credential_|config_)/.test(kind);
@@ -682,7 +711,7 @@ export function createWorkbenchView(deps) {
 
     const virtualFeedItems = (skey) => {
       const rows = [];
-      const acts = allActs.filter((a) => activityMatchesSession(skey, a));
+      const acts = allActs.filter((a) => activityMatchesSession(skey, a) && !isBabelPromptActivity(a));
       for (const a of acts) {
         const cat = activityCategory(a);
         rows.push({ kind: "act", ts: a.createTime, actor: a.actor || "system", title: KIND_LABELS[cat] || a.kind, text: a.message || "", seq: a.seq, raw: a });
@@ -703,23 +732,35 @@ export function createWorkbenchView(deps) {
       return rows.slice(-ui.sessFeedLimit);
     };
 
-    const virtualFeedHtml = (skey) => {
+    const virtualFeedHtml = (skey, babelOpen = true) => {
       const rows = virtualFeedItems(skey);
-      if (!rows.length) return '<div class="empty wb-sess-empty">暂无该会话的执行记录；任务运行后这里会实时显示动作、思考与指令回执。</div>';
-      return rows.map((r) => {
+      let babelTop = "";
+      if (skey === "planner") {
+        const bActs = allActs.filter((a) => activityMatchesSession("planner", a) && isBabelPromptActivity(a));
+        if (bActs.length) {
+          const latest = bActs[bActs.length - 1];
+          babelTop = babelPromptCardHtml(latest, esc, fmtTime, babelOpen);
+        }
+      }
+      if (!rows.length) {
+        return babelTop + '<div class="empty wb-sess-empty">暂无该会话的执行记录；任务运行后这里会实时显示动作、思考与指令回执。</div>';
+      }
+      const out = rows.map((r) => {
         if (r.kind === "hint") {
           return '<div class="wb-msg mine"><div class="wb-msg-meta"><b>' + esc(r.actor) + '</b> · ' + esc(fmtTime(r.ts)) + '</div><div class="wb-bubble">' + esc(r.text) + "</div></div>";
         }
         const isErr = /fail|error|exhaust|blocked|失败|错误/i.test(r.title + r.text);
         return '<div class="wb-msg bot' + (isErr ? " is-err" : "") + '"><div class="wb-msg-meta"><span class="badge tier">' + esc(r.title) + '</span> <b>' + esc(r.actor) + '</b><span class="mono">' + esc(fmtTime(r.ts)) + "</span></div><div class=\"wb-bubble\">" + esc(r.text) + "</div></div>";
       }).join("");
+      return babelTop + out;
     };
 
     const renderVirtualSessionFeedOnly = (stickBottom = false) => {
       const feed = document.getElementById("wb-virt-feed");
       if (!feed || !wb) return;
       const nearBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 100;
-      feed.innerHTML = virtualFeedHtml(ui.sessionKey);
+      const curCard = feed.querySelector(".wb-babel-card");
+      feed.innerHTML = virtualFeedHtml(ui.sessionKey, curCard ? curCard.open : true);
       if (stickBottom && nearBottom) feed.scrollTop = feed.scrollHeight;
     };
 
@@ -740,7 +781,7 @@ export function createWorkbenchView(deps) {
         subBadges = it ? intBadge(it.state) + badge("Token " + fmtCompactNum(it.tokens || 0), "tier") : badge("意图不存在", "tier");
       } else if (skey === "planner") {
         title = "规划 Planner · 态势研判";
-        subBadges = badge("Planner", "tier");
+        subBadges = badge("Planner", "tier") + (allActs.some((a) => isBabelPromptActivity(a)) ? badge("巴别语已启用", "st-completed") : "");
       } else if (skey === "system") {
         title = "系统审计 · 事件流";
         subBadges = badge("只读审计", "tier");

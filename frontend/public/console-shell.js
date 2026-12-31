@@ -4,7 +4,7 @@
 
 export const DOMAINS = [
   { id: "situation", label: "态势", en: "SITUATION", icon: "dashboard", items: ["dashboard", "chat", "engine", "server", "online"] },
-  { id: "targets", label: "目标", en: "TARGETS", icon: "crosshair", items: ["tasks", "workbench", "templates", "scopes", "assets", "sync", "vulnintel"] },
+  { id: "targets", label: "目标", en: "TARGETS", icon: "crosshair", items: ["tasks", "workbench", "templates", "scopes", "assets", "sync", "vulnintel", "fingerprint"] },
   { id: "results", label: "战果", en: "RESULTS", icon: "bug", items: ["findings", "traffic", "workspace", "reports", "hexbrain", "detection", "harness"] },
   { id: "actions", label: "行动", en: "ACTIONS", icon: "terminal", items: ["c2", "webshells", "payload", "ssh", "commands", "tools", "proxy", "clash", "intercept", "asset-intercept", "approvals", "lateral"] },
   { id: "system", label: "系统", en: "SYSTEM", icon: "sliders", items: ["llm", "gateway", "llmrecords", "agents", "experts", "mcp", "skills", "toolmgr", "knowledge", "notify", "logs", "settings", "help"] },
@@ -55,6 +55,7 @@ export const PAGE_META = {
   toolmgr: { en: "CUSTOM TOOLS", desc: "自定义命令/脚本工具的注册、参数模板与测试。" },
   notify: { en: "NOTIFICATIONS", desc: "通知渠道、消息模板与推送投递记录管理。" },
   vulnintel: { en: "VULN INTEL", desc: "漏洞情报库检索、CVE 详情与受影响资产关联。" },
+  fingerprint: { en: "FINGERPRINT LIBRARY", fullbleed: true, desc: "确定性 Web 指纹规则库、来源与置信度分布、识别结果与 FOFA/Quake 反查。" },
   knowledge: { en: "KNOWLEDGE BASE", desc: "知识库文档与经验条目检索维护。" },
   help: { en: "HELP & DOCS", desc: "控制台使用指南、快捷键与接口说明。" },
   proxy: { en: "PROXY POOL", desc: "代理池节点质量、可用率与轮换策略状态。" },
