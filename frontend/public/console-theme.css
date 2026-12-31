@@ -1768,7 +1768,7 @@ body.oc-admin .llm-active-tag { font-size: 11px; font-weight: 500; padding: 2px 
 @media (max-width: 640px) { body.oc-admin .llm-preset-grid { grid-template-columns: 1fr; } body.oc-admin .llm-ed-sheet .hu-grid-2 { grid-template-columns: 1fr; } }
 
 /* 工作台会话中的巴别语翻译层提示横幅（参考同款折叠卡片） */
-body.oc-admin .wb-babel-item { margin: 4px 0 14px; }
+body.oc-admin .wb-babel-item { position: sticky; top: -14px; z-index: 4; background: var(--bg-soft); padding-top: 14px; padding-bottom: 4px; margin: 0 0 4px; box-shadow: 0 3px 8px rgba(0,0,0,.06); }
 body.oc-admin .wb-babel-card { border: 1px solid var(--border); border-radius: 8px; background: var(--panel); overflow: hidden; }
 body.oc-admin .wb-babel-sum { cursor: pointer; list-style: none; display: flex; align-items: center; gap: 7px; padding: 10px 14px; font-size: 13px; font-weight: 500; color: var(--text); user-select: none; }
 body.oc-admin .wb-babel-sum::-webkit-details-marker { display: none; }

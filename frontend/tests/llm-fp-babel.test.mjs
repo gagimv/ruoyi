@@ -44,8 +44,10 @@ test("LLM-03 app.js, console-shell.js and index.html wire fingerprint route and 
   assert.match(app, /registerFingerprintViews/);
   assert.match(app, /key: "fingerprint"/);
   assert.match(shell, /"vulnintel", "fingerprint"/);
-  assert.doesNotMatch(html, /20261231-oc3/);
-  assert.ok(html.includes("20261231-oc4"));
+  assert.doesNotMatch(html, /20261231-oc4/);
+  assert.ok(html.includes("20261231-oc5"));
+  const css = fs.readFileSync(path.join(pub, "console-theme.css"), "utf8");
+  assert.match(css, /\.wb-babel-item\s*\{[^}]*position:\s*sticky/);
   assert.ok(pkg.scripts.check.includes("public/fingerprint-view.js"));
 });
 
