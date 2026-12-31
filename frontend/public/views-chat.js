@@ -7,12 +7,15 @@ function linkify(text) {
 
 function mountChatPanel(holder, taskId, opts = {}) {
   const compact = !!opts.compact;
-  let convId = compact ? null : state.chatConv || null;
+  let convId = opts.convId ? Number(opts.convId) : (compact ? null : state.chatConv || null);
   let messages = [];
   let streaming = false;
   let convs = [];
+  let disposed = false;
+  let reloadMessagesFn = async () => {};
   let mentions = { agents: [], skills: [], tools: [], special: [] };
   const render = () => {
+    disposed = false;
     if (holder._unsubSendMode) {
       try { holder._unsubSendMode(); } catch (e) {}
       holder._unsubSendMode = null;
@@ -112,6 +115,7 @@ function mountChatPanel(holder, taskId, opts = {}) {
       }
       try {
         const r = await api("/business/conversations/" + convId + "/messages?limit=300");
+        if (disposed) return;
         messages = (r.data && r.data.messages) || [];
         const titleEl = $("#chat-title");
         if (titleEl && r.data.conversation) titleEl.textContent = r.data.conversation.title || "会话 #" + convId;
@@ -344,6 +348,7 @@ function mountChatPanel(holder, taskId, opts = {}) {
         openModal("侧问回复", '<div class="md-body">' + mdLite(r.data.answer) + "</div>");
       } catch (e) { toast(e.message, "err"); }
     };
+    reloadMessagesFn = loadMessages;
     if (!compact) loadConvs();
     if (convId) loadMessages();
     else renderMessages();
@@ -360,6 +365,26 @@ function mountChatPanel(holder, taskId, opts = {}) {
       }
     }).catch(() => {});
   }
+  return {
+    setConv(id) {
+      convId = id ? Number(id) : null;
+      state.chatConv = convId;
+      render();
+    },
+    getConv() {
+      return convId;
+    },
+    reload() {
+      return reloadMessagesFn();
+    },
+    destroy() {
+      disposed = true;
+      if (holder._unsubSendMode) {
+        try { holder._unsubSendMode(); } catch (e) {}
+        holder._unsubSendMode = null;
+      }
+    },
+  };
 }
 
 views.chat = async (el, params = {}) => {

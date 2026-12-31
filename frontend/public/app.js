@@ -30,7 +30,8 @@ import { registerDetectionViews } from "./views-detection.js";
 import { registerExpertCenterViews } from "./views-experts.js";
 import { registerRsiViews } from "./views-rsi.js";
 import { registerAdminViews } from "./views-admin.js";
-import { createPojunShell, DOMAINS } from "./pojun-shell.js";
+import { createConsoleShell, DOMAINS } from "./console-shell.js";
+import { createWorkbenchView } from "./workbench-view.js";
 import { CHAT_SEND_MODE_OPTIONS, chatSendModeHint, getChatSendMode, setChatSendMode, shouldSubmitOnKey, subscribeChatSendMode } from "./chat-prefs.js";
 
 // API 基址：默认同源 /api（dev-server 反代到后端）；/runtime-config.js 可注入
@@ -65,7 +66,7 @@ const state = {
   theme: localStorage.getItem("ruoyi_theme") || (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"),
   sidebarCollapsed: localStorage.getItem("ruoyi_sidebar") === "1",
   workbenchTask: null,
-  workbenchTab: "overview",
+  workbenchTab: "chat",
   chatTask: null,
   chatConv: null,
   chatAbort: null,
@@ -205,39 +206,45 @@ function dataTable(cols, rows, renderRow, empty = "暂无数据") {
 
 
 // ---------------- API ----------------
-async function api(path, { method = "GET", body, raw = false, auth = true } = {}) {
+async function api(path, { method = "GET", body, raw = false, auth = true, timeoutMs } = {}) {
+  const limit = timeoutMs != null ? timeoutMs : (raw ? 0 : 45000);
   const headers = {};
   if (auth && state.token) headers.Authorization = "Bearer " + state.token;
   if (body !== undefined) headers["Content-Type"] = "application/json";
+  const ctrl = limit > 0 ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), limit) : null;
+  const isAbort = (e) => ctrl && ctrl.signal.aborted || (e && e.name === "AbortError");
   let resp;
   try {
     resp = await fetch(API_BASE + path, {
       method,
       headers,
       body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: ctrl ? ctrl.signal : undefined,
     });
+    if (raw) {
+      clearTimeout(timer);
+      if (!resp.ok) throw new Error("HTTP " + resp.status);
+      return resp;
+    }
+    const data = await resp.json();
+    clearTimeout(timer);
+    if (data.code === 401) {
+      clearSession();
+      showLogin(data.msg || "登录已过期，请重新登录");
+      throw new Error(data.msg || "未登录");
+    }
+    if (data.code !== undefined && data.code !== 200) {
+      throw new Error(data.msg || "请求失败 code=" + data.code);
+    }
+    return data;
   } catch (e) {
+    clearTimeout(timer);
+    if (e && e.message && /请求超时|无法连接后端|登录已过期|code=|HTTP \d+/.test(e.message)) throw e;
+    if (isAbort(e)) throw new Error("请求超时（" + Math.round(limit / 1000) + "s 无响应），请检查网络或稍后点击重试");
+    if (e instanceof SyntaxError || String(e).includes("JSON")) throw new Error("后端返回非 JSON，请稍后重试");
     throw new Error("无法连接后端（GitHub Actions / Cloudflare Tunnel 可能未运行）：" + e.message);
   }
-  if (raw) {
-    if (!resp.ok) throw new Error("HTTP " + resp.status);
-    return resp;
-  }
-  let data;
-  try {
-    data = await resp.json();
-  } catch {
-    throw new Error("后端返回非 JSON（HTTP " + resp.status + "）");
-  }
-  if (data.code === 401) {
-    clearSession();
-    showLogin(data.msg || "登录已过期，请重新登录");
-    throw new Error(data.msg || "未登录");
-  }
-  if (data.code !== undefined && data.code !== 200) {
-    throw new Error(data.msg || "请求失败 code=" + data.code);
-  }
-  return data;
 }
 
 async function apiMultipart(path, formData, { method = "POST" } = {}) {
@@ -321,7 +328,7 @@ async function downloadWithAuth(path, fallbackName) {
 }
 
 function clearSession() {
-  if (typeof teardownPojunShell === "function") teardownPojunShell();
+  if (typeof teardownConsoleShell === "function") teardownConsoleShell();
   state.token = "";
   state.user = null;
   state.roles = [];
@@ -331,7 +338,7 @@ function clearSession() {
 
 // ---------------- 登录 / 初始化 / MFA ----------------
 function showLogin(msg = "") {
-  if (typeof teardownPojunShell === "function") teardownPojunShell();
+  if (typeof teardownConsoleShell === "function") teardownConsoleShell();
   state.user = null;
   $("#modal-root").innerHTML = "";
   $("#app").innerHTML =
@@ -625,11 +632,11 @@ const NAV = [
   },
 ];
 
-let pjShell = null;
+let ocShell = null;
 
-function getPojunShell() {
-  if (!pjShell) {
-    pjShell = createPojunShell({
+function getConsoleShell() {
+  if (!ocShell) {
+    ocShell = createConsoleShell({
       state,
       api,
       hasPerm,
@@ -641,18 +648,18 @@ function getPojunShell() {
       locales: LOCALES,
     });
   }
-  return pjShell;
+  return ocShell;
 }
 
-function teardownPojunShell() {
-  document.body.classList.remove("pj-admin");
-  if (pjShell) pjShell.cleanup();
+function teardownConsoleShell() {
+  document.body.classList.remove("oc-admin");
+  if (ocShell) ocShell.cleanup();
 }
 
 function renderShell() {
   const displayName = state.user.nickName || state.user.userName;
-  const shell = getPojunShell();
-  document.body.classList.add("pj-admin");
+  const shell = getConsoleShell();
+  document.body.classList.add("oc-admin");
   $("#app").innerHTML = shell.shellHTML(NAV, displayName);
   shell.bindShellEvents({
     onLang: async (lang) => {
@@ -666,8 +673,7 @@ function renderShell() {
       state.theme = state.theme === "dark" ? "light" : "dark";
       localStorage.setItem("ruoyi_theme", state.theme);
       applyTheme();
-      renderShell();
-      navigate(state.page || "dashboard");
+      if (ocShell && typeof ocShell.setTheme === "function") ocShell.setTheme(state.theme);
     },
     onOpenSearch: (q) => openSearchModal(q || ""),
     onLogout: async () => {
@@ -705,7 +711,7 @@ function renderShell() {
 function openSearchModal(initial = "") {
   const allPages = NAV.flatMap((g) => g.items.map((it) => ({ ...it, group: g.group }))).filter((it) => hasPerm(it.perm));
   const domLabelByKey = {};
-  DOMAINS.forEach((d) => d.items.forEach((k) => { domLabelByKey[k] = t("pj.dom." + d.id, d.label); }));
+  DOMAINS.forEach((d) => d.items.forEach((k) => { domLabelByKey[k] = t("oc.dom." + d.id, d.label); }));
   const quickKeys = ["tasks", "chat", "findings", "approvals", "assets", "llm", "workbench", "traffic", "settings", "reports"];
   let searchSeq = 0;
   let selIdx = -1;
@@ -758,7 +764,7 @@ function openSearchModal(initial = "") {
     return '<div class="search-sec"><div class="search-sec-title">' + (kw ? "页面导航（" + matched.length + "）" : "快速跳转") + "</div>" +
       matched.map((it) => {
         const label = t("nav." + it.key, it.title);
-        return '<div class="search-item search-pitem" data-go="' + esc(it.key) + '"><b>' + esc(label) + '</b><span class="pj-sp-dom">' + esc(domLabelByKey[it.key] || it.group) + "</span></div>";
+        return '<div class="search-item search-pitem" data-go="' + esc(it.key) + '"><b>' + esc(label) + '</b><span class="oc-sp-dom">' + esc(domLabelByKey[it.key] || it.group) + "</span></div>";
       }).join("") + "</div>";
   };
 
@@ -977,6 +983,7 @@ function parseHash(raw) {
 }
 
 async function navigate(raw) {
+  const navSeq = (state._navSeq = (state._navSeq || 0) + 1);
   if (state.pageTimer) {
     clearInterval(state.pageTimer);
     state.pageTimer = null;
@@ -1004,7 +1011,7 @@ async function navigate(raw) {
   const known = new Set([...NAV.flatMap((g) => g.items.map((it) => it.key)), "workbench", "chat", "commands", "logs", "notfound"]);
   if (!known.has(page)) {
     state.page = "notfound";
-    if (pjShell) { pjShell.syncNav("notfound"); pjShell.clearHero(); }
+    if (ocShell) { ocShell.syncNav("notfound"); ocShell.clearHero(); }
     if (views.notfound) await views.notfound(content, { path: "#/" + page });
     return;
   }
@@ -1018,15 +1025,21 @@ async function navigate(raw) {
   const item = NAV.flatMap((g) => g.items).find((it) => it.key === page);
   const crumb = $("#crumb");
   if (crumb) crumb.textContent = item ? t("nav." + page, item.title) : page;
-  if (pjShell) pjShell.syncNav(page);
+  if (ocShell) ocShell.syncNav(page);
   content.innerHTML = '<div class="loading">加载中…</div>';
   const view = views[page] || views.dashboard;
   try {
     await view(content, params);
-    if (pjShell && state.page === page) pjShell.afterView(page);
+    if (navSeq !== state._navSeq) return;
+    if (ocShell && state.page === page) ocShell.afterView(page);
   } catch (e) {
-    if (pjShell) pjShell.clearHero();
-    if (state.token) content.innerHTML = '<div class="card error-card"><div class="card-body"><b>加载失败：</b>' + esc(e.message) + "</div></div>";
+    if (navSeq !== state._navSeq) return;
+    if (ocShell) ocShell.clearHero();
+    if (state.token) {
+      content.innerHTML = '<div class="card error-card"><div class="card-body"><b>加载失败：</b>' + esc(e.message) + '<div class="ops" style="margin-top:10px"><button type="button" class="btn btn-sm btn-primary" id="route-retry-btn">重试加载</button></div></div></div>';
+      const rb = document.getElementById("route-retry-btn");
+      if (rb) rb.onclick = () => navigate(raw || state.page || "dashboard");
+    }
   }
 }
 
@@ -1220,8 +1233,9 @@ views.dashboard = async (el) => {
 // ---------------- 通用工作台辅助 ----------------
 async function openWorkbench(taskId) {
   state.workbenchTask = Number(taskId);
-  location.hash = "#/workbench?task=" + encodeURIComponent(taskId);
-  if (state.page === "workbench") await navigate("workbench?task=" + encodeURIComponent(taskId));
+  const query = "workbench?task=" + encodeURIComponent(taskId) + "&tab=chat";
+  if (location.hash === "#/" + query) await navigate(query);
+  else location.hash = "#/" + query;
 }
 
 function progressBar(pct) {
@@ -1496,642 +1510,20 @@ views.tasks = async (el, params = {}) => {
   state.pageTimer = setInterval(pollTasks, 5000);
 };
 
-// ---------------- 任务工作台（多 Tab） ----------------
-views.workbench = async (el, params = {}) => {
-  if (params.task) state.workbenchTask = Number(params.task);
-  let tid = state.workbenchTask;
-  if (!tid) {
-    const list = await api("/business/task/list?pageSize=1");
-    const first = (list.rows || [])[0];
-    if (!first) {
-      el.innerHTML = '<div class="card"><div class="card-body"><div class="empty">还没有任务，请先到「任务管理」创建一个。</div><button class="btn btn-primary" onclick="location.hash=\'#/tasks\'">前往任务列表</button></div></div>';
-      return;
-    }
-    tid = first.taskId;
-    state.workbenchTask = tid;
-  }
-  const tabs = [
-    ["overview", "概览"],
-    ["assets", "资产与范围"],
-    ["findings", "问题"],
-    ["artifacts", "证据附件"],
-    ["traffic", "流量"],
-    ["coverage", "覆盖图"],
-    ["intercept", "拦截与审批"],
-    ["reports", "报告"],
-    ["chat", "对话"],
-    ["settings", "设置"],
-  ];
-  let wb = null;
-  const load = async () => {
-    wb = (await api("/business/task/" + tid + "/workbench")).data;
-    renderAll();
-  };
-  const refreshLive = async () => {
-    try {
-      const fresh = (await api("/business/task/" + tid + "/workbench")).data;
-      wb = fresh;
-      const active = document.activeElement;
-      if (state.page === "workbench" && state.workbenchTab === "overview" && (!active || !["INPUT", "TEXTAREA", "SELECT"].includes(active.tagName))) {
-        const actEl = $("#wb-activity");
-        if (actEl) actEl.innerHTML = activityHtml(wb);
-        const headEl = $("#wb-head-live");
-        if (headEl) headEl.innerHTML = headerLiveHtml(wb);
-      }
-    } catch {}
-  };
-  const activityHtml = (d) =>
-    (d.activities || []).slice(0, 40).map((a) => '<div class="activity-item"><span class="mono">' + esc(fmtTime(a.createTime)) + "</span> " + badge(a.kind, "tier") + " <b>" + esc(a.actor || "") + "</b> " + esc(a.message) + "</div>").join("") || '<div class="empty">暂无活动</div>';
-  const headerLiveHtml = (d) => {
-    const t = d.task || {};
-    const e = d.engine || {};
-    const b = d.budget || {};
-    return statusBadge(t.status) + badge("进度 " + (t.progress ?? 0) + "%", "tier") + badge("引擎 " + (e.running ? e.phase || "running" : "空闲"), e.running ? "st-completed" : "tier") + badge("轮次 " + (e.round ?? t.engineRounds ?? 0) + " / " + (t.maxRounds ?? 80), "tier") +
-      (e.paused ? badge("已暂停", "tier") : "") +
-      (t.stopReason ? badge("停止原因 " + t.stopReason, "tier") : "") +
-      (b.tokenBudget > 0 ? badge("预算 " + Math.round((b.ratio || 0) * 100) + "%", (b.exceeded ? "st-failed" : "tier")) : "") +
-      (d.llm && d.llm.bound ? badge("LLM " + d.llm.bound.profileName, "tier") : badge("LLM 按角色路由", "tier")) +
-      ((d.sourceTasks && d.sourceTasks.length) ? badge("关联任务 " + d.sourceTasks.map((s) => "#" + s.taskId).join(","), "tier") : "");
-  };
-  const renderAll = () => {
-    if (!wb) return;
-    const t = wb.task || {};
-    el.innerHTML =
-      '<div class="card wb-head"><div class="wb-head-top"><div><button class="btn btn-sm" id="wb-back">← 任务列表</button> <b class="wb-title">#' + t.taskId + " " + esc(t.taskName) + '</b> <span class="sub mono">' + esc(t.target) + "</span></div>" +
-      '<div class="ops"><button class="btn btn-sm btn-primary" id="wb-start">启动引擎</button><button class="btn btn-sm" id="wb-autopilot">autopilot</button><button class="btn btn-sm" id="wb-pause">暂停</button><button class="btn btn-sm" id="wb-resume">恢复</button><button class="btn btn-sm" id="wb-stop">停止</button><button class="btn btn-sm" id="wb-restart">原地重启</button>' +
-      '<button class="btn btn-sm" id="wb-archive">归档</button><button class="btn btn-sm btn-danger" id="wb-delete">删除</button></div></div>' +
-      '<div class="meta-row" id="wb-head-live">' + headerLiveHtml(wb) + '</div>' +
-      '<div class="wb-steer"><input id="wb-steer-input" placeholder="实时纠偏 hint（注入下一轮规划/执行前）"/><button class="btn btn-sm btn-primary" id="wb-steer-btn">注入纠偏</button><button class="btn btn-sm" id="wb-bc-btn">全员广播</button><button class="btn btn-sm" id="wb-refresh">刷新</button></div>' +
-      '<div class="tabs wb-tabs">' + tabs.map(([k, label]) => '<button class="tab' + (state.workbenchTab === k ? " active" : "") + '" data-wbtab="' + k + '">' + label + "</button>").join("") + "</div></div>" +
-      '<div id="wb-tab" class="wb-tab"></div>';
-    $("#wb-back").onclick = () => (location.hash = "#/tasks");
-    const act = async (fn, okMsg) => {
-      try {
-        const r = await fn();
-        toast((r && r.msg) || okMsg || "操作成功");
-        await load();
-      } catch (e) {
-        toast(e.message, "err");
-      }
-    };
-    $("#wb-start").onclick = () => act(() => api("/business/task/" + tid + "/start", { method: "POST" }), "引擎已启动");
-    $("#wb-autopilot").onclick = () => act(() => api("/business/task/" + tid + "/autopilot", { method: "POST" }), "autopilot 已启动");
-    $("#wb-pause").onclick = () => act(() => api("/business/task/" + tid + "/engine/pause", { method: "POST" }), "已暂停");
-    $("#wb-resume").onclick = () => act(() => api("/business/task/" + tid + "/engine/resume", { method: "POST" }), "已恢复");
-    $("#wb-stop").onclick = () => act(() => api("/business/task/" + tid + "/engine/stop", { method: "POST" }), "已发送停止信号");
-    $("#wb-restart").onclick = () => act(() => api("/business/task/" + tid + "/restart", { method: "POST", body: { autopilot: true } }), "已原地重启");
-    $("#wb-archive").onclick = () => act(() => api("/business/task/control/batch", { method: "POST", body: { action: "archive", taskIds: [tid] } }), "已归档");
-    $("#wb-delete").onclick = async () => {
-      if (!confirm("确认删除任务 #" + tid + " 及其关联数据？")) return;
-      try {
-        await api("/business/task/control/batch", { method: "POST", body: { action: "delete", taskIds: [tid] } });
-        toast("已删除");
-        location.hash = "#/tasks";
-      } catch (e) {
-        toast(e.message, "err");
-      }
-    };
-    $("#wb-steer-btn").onclick = () => act(() => api("/business/task/" + tid + "/steer", { method: "POST", body: { content: $("#wb-steer-input").value.trim() } }), "已注入纠偏");
-    $("#wb-bc-btn").onclick = () => act(() => api("/business/task/" + tid + "/broadcast", { method: "POST", body: { content: $("#wb-steer-input").value.trim() } }), "已广播");
-    $("#wb-refresh").onclick = () => load();
-    el.querySelectorAll("[data-wbtab]").forEach((b) => (b.onclick = () => {
-      state.workbenchTab = b.dataset.wbtab;
-      renderAll();
-    }));
-    renderTab();
-  };
-  const renderTab = () => {
-    const box = $("#wb-tab");
-    if (!box) return;
-    const tab = state.workbenchTab;
-    if (tab === "overview") renderWbOverview(box);
-    else if (tab === "assets") renderWbAssets(box);
-    else if (tab === "findings") renderWbFindings(box);
-    else if (tab === "artifacts") renderWbArtifacts(box);
-    else if (tab === "traffic") renderWbTraffic(box);
-    else if (tab === "coverage") renderWbCoverage(box);
-    else if (tab === "intercept") renderWbIntercept(box);
-    else if (tab === "reports") renderWbReports(box);
-    else if (tab === "chat") renderWbChat(box);
-    else if (tab === "settings") renderWbSettings(box);
-  };
-  const reload = () => load();
-
-  const renderWbOverview = (box) => {
-    const d = wb;
-    const counts = (d.engine && d.engine.intentCounts) || {};
-    const goals = d.goals || [];
-    const met = goals.filter((g) => g.goalMet).length;
-    const cov = d.coverage || {};
-    box.innerHTML =
-      '<div class="stat-grid">' +
-      '<div class="stat"><div class="stat-label">意图进度</div><div class="stat-num">' + (counts.done || 0) + " / " + (d.intents || []).length + '</div><div class="stat-sub">open ' + (counts.open || 0) + " · claimed " + (counts.claimed || 0) + " · blocked " + (counts.blocked || 0) + "</div></div>" +
-      '<div class="stat"><div class="stat-label">验收目标</div><div class="stat-num">' + met + " / " + goals.length + '</div><div class="stat-sub">' + (met === goals.length && goals.length ? "全部达成" : "未达成不允许收官") + "</div></div>" +
-      '<div class="stat"><div class="stat-label">资产 / 漏洞</div><div class="stat-num">' + (d.assets || []).length + " / " + (d.findings || []).length + '</div><div class="stat-sub">覆盖 ' + (cov.coveredAssets ?? 0) + " / " + (cov.assetTotal ?? 0) + "</div></div>" +
-      '<div class="stat"><div class="stat-label">流量 / 证据</div><div class="stat-num">' + (d.trafficCount ?? 0) + " / " + (d.evidences || []).length + '</div><div class="stat-sub">报告 ' + (d.reports || []).length + " · 产物 " + (d.artifacts || []).length + "</div></div>" +
-      "</div>" +
-      '<div class="split"><div class="card"><div class="card-head"><b>验收目标（criteria）</b><button class="btn btn-sm btn-primary" id="wb-goal-add">＋ 新增目标</button></div><div class="card-body">' +
-      dataTable(["ID", "目标", "验收标准", "状态", "操作"], goals, (g) =>
-        "<tr><td>" + g.goalId + "</td><td><b>" + esc(g.title) + '</b></td><td class="mono">' + esc(g.acceptance || "-") + "</td><td>" + (g.goalMet ? badge("已达成", "st-completed") : badge(g.status || "未达成", "tier")) +
-        '</td><td class="ops"><button class="btn btn-sm" data-goal-edit="' + g.goalId + '">编辑</button><button class="btn btn-sm btn-danger" data-goal-del="' + g.goalId + '">删除</button></td></tr>') +
-      "</div></div>" +
-      '<div class="card"><div class="card-head"><b>操作约束（纪律字段永不折叠）</b><button class="btn btn-sm btn-primary" id="wb-con-add">＋ 新增约束</button></div><div class="card-body">' +
-      dataTable(["类型", "内容", "启用", "操作"], d.constraints || [], (c) =>
-        "<tr><td>" + badge(c.kind, "tier") + "</td><td>" + esc(c.content) + "</td><td>" + (c.enabled ? "是" : "否") + '</td><td class="ops"><button class="btn btn-sm btn-danger" data-con-del="' + c.constraintId + '">删除</button></td></tr>') +
-      "</div></div></div>" +
-      '<div class="card"><div class="card-head"><b>探索意图（' + (d.intents || []).length + '）</b><button class="btn btn-sm" id="wb-rerun-blocked">重跑 blocked/stopped</button></div><div class="card-body">' +
-      dataTable(["ID", "摘要", "状态", "Worker", "Token", "停止原因", "操作"], d.intents || [], (i) =>
-        "<tr><td>#" + i.intentId + "</td><td>" + esc(i.summary) + "</td><td>" + badge(i.state, i.state === "done" ? "st-completed" : i.state === "blocked" ? "st-failed" : "tier") + "</td><td>" + esc(i.worker || "-") + '</td><td class="mono">' + (i.tokens ?? 0) + '</td><td class="sub">' + esc(i.stopReason || "") +
-        '</td><td class="ops"><button class="btn btn-sm" data-intent-msg="' + i.intentId + '">发指令</button><button class="btn btn-sm" data-intent-rerun="' + i.intentId + '">重跑</button><button class="btn btn-sm" data-intent-cancel="' + i.intentId + '">取消</button></td></tr>') +
-      "</div></div>" +
-      '<div class="split"><div class="card"><div class="card-head"><b>活动流水（实时）</b></div><div class="card-body"><div id="wb-activity" class="activity-list">' + activityHtml(d) + "</div></div></div>" +
-      '<div class="card"><div class="card-head"><b>任务配置与回执</b></div><div class="card-body"><div class="kv">' +
-      "<div><span>目标</span><b>" + esc(t_goal(d)) + "</b></div>" +
-      "<div><span>来源任务（只读继承）</span><b>" + ((d.sourceTasks || []).length
-        ? d.sourceTasks.map((s) => '<button class="btn btn-sm" data-wbsrc="' + s.taskId + '" title="' + esc(s.goal || "") + '">#' + s.taskId + " " + esc(s.taskName || "") + "</button>").join(" ")
-        : "无") + "</b></div>" +
-      "<div><span>操作约束</span><b>" + ((d.constraints || []).length ? (d.constraints || []).map((c) => esc(c.content)).join("；") : "无") + "</b></div>" +
-      "<div><span>Program Profile</span><b>" + esc(d.programProfile ? JSON.stringify({ allowed: d.programProfile.allowedHosts, denied: d.programProfile.deniedHosts, rps: d.programProfile.rps, dryRun: d.programProfile.dryRun }) : "未配置") + "</b></div>" +
-      "<div><span>出口回执</span><b>" + esc(d.egressReceipt ? JSON.stringify(d.egressReceipt.receipt || d.egressReceipt) : "尚未生成（任务首次构建 Agent 时冻结）") + "</b></div>" +
-      "<div><span>最新 Harness</span><b>" + esc(d.latestRun ? JSON.stringify(d.latestRun) : "暂无") + "</b></div>" +
-      "</div></div></div></div>";
-    $("#wb-goal-add").onclick = () => {
-      openModal("新增验收目标", '<div class="form-stack"><input id="g-title" placeholder="目标标题"/><textarea id="g-acc" rows="2" placeholder="验收标准（支持 L3/高危/资产/漏洞>=1/包含:xxx，分号表示 AND）"></textarea><button class="btn btn-primary" id="g-save">保存</button></div>');
-      $("#g-save").onclick = async () => {
-        try {
-          await api("/business/task/" + tid + "/goals", { method: "POST", body: { title: $("#g-title").value.trim(), acceptance: $("#g-acc").value.trim() } });
-          closeModal();
-          reload();
-        } catch (e) { toast(e.message, "err"); }
-      };
-    };
-    $("#wb-con-add").onclick = () => {
-      openModal("新增操作约束", '<div class="form-stack"><select id="c-kind"><option value="forbid">forbid 禁止</option><option value="require">require 必须</option><option value="note">note 说明</option></select><textarea id="c-content" rows="2" placeholder="约束内容"></textarea><button class="btn btn-primary" id="c-save">保存</button></div>');
-      $("#c-save").onclick = async () => {
-        try {
-          await api("/business/task/" + tid + "/constraints", { method: "POST", body: { kind: $("#c-kind").value, content: $("#c-content").value.trim() } });
-          closeModal();
-          reload();
-        } catch (e) { toast(e.message, "err"); }
-      };
-    };
-    $("#wb-rerun-blocked").onclick = async () => {
-      try {
-        const r = await api("/business/task/" + tid + "/intents/rerun-blocked", { method: "POST" });
-        toast(r.msg);
-        reload();
-      } catch (e) { toast(e.message, "err"); }
-    };
-    box.onclick = async (ev) => {
-      const btn = ev.target.closest("button");
-      if (!btn) return;
-      const d2 = btn.dataset;
-      try {
-        if (d2.wbsrc) {
-          await openWorkbench(Number(d2.wbsrc));
-          return;
-        }
-        if (d2.goalEdit) {
-          const g = goals.find((x) => String(x.goalId) === d2.goalEdit);
-          openModal("编辑目标", '<div class="form-stack"><input id="ge-title" value="' + esc(g.title) + '"/><textarea id="ge-acc" rows="2">' + esc(g.acceptance || "") + '</textarea><button class="btn btn-primary" id="ge-save">保存</button></div>');
-          $("#ge-save").onclick = async () => {
-            await api("/business/task/" + tid + "/goals/" + d2.goalEdit, { method: "PUT", body: { title: $("#ge-title").value.trim(), acceptance: $("#ge-acc").value.trim() } });
-            closeModal();
-            reload();
-          };
-        } else if (d2.goalDel) {
-          if (!confirm("删除该目标？")) return;
-          await api("/business/task/" + tid + "/goals/" + d2.goalDel, { method: "DELETE" });
-          reload();
-        } else if (d2.conDel) {
-          await api("/business/task/" + tid + "/constraints/" + d2.conDel, { method: "DELETE" });
-          reload();
-        } else if (d2.intentMsg) {
-          const content = prompt("向意图 #" + d2.intentMsg + " 发送指令（下一轮注入）");
-          if (!content) return;
-          await api("/business/task/" + tid + "/intents/" + d2.intentMsg + "/messages", { method: "POST", body: { content } });
-          toast("指令已发送");
-          reload();
-        } else if (d2.intentRerun) {
-          await api("/business/task/" + tid + "/intents/" + d2.intentRerun + "/control", { method: "POST", body: { action: "rerun" } });
-          toast("已重置为待执行");
-          reload();
-        } else if (d2.intentCancel) {
-          await api("/business/task/" + tid + "/intents/" + d2.intentCancel + "/control", { method: "POST", body: { action: "cancel" } });
-          toast("已取消");
-          reload();
-        }
-      } catch (e) { toast(e.message, "err"); }
-    };
-  };
-  const t_goal = (d) => (d.task && d.task.goal) || "";
-
-  const renderWbAssets = (box) => {
-    const d = wb;
-    box.innerHTML =
-      '<div class="split"><div class="card"><div class="card-head"><b>测试范围（' + (d.scopes || []).length + '）</b></div><div class="card-body">' +
-      '<div class="form-row" style="margin-bottom:8px"><input id="wbs-target" placeholder="目标（域名/IP/CIDR/URL）"/><select id="wbs-type"><option value="domain">domain</option><option value="host">host</option><option value="cidr">cidr</option><option value="url">url</option></select><button class="btn btn-sm btn-primary" id="wbs-add">添加范围</button></div>' +
-      dataTable(["ID", "目标", "类型", "状态", "来源", "操作"], d.scopes || [], (s) =>
-        '<tr><td>' + s.scopeId + '</td><td class="mono">' + esc(s.target) + "</td><td>" + esc(s.scopeType) + "</td><td>" + badge(s.state, s.state === "approved" ? "st-completed" : s.state === "rejected" ? "st-failed" : "tier") + "</td><td>" + esc(s.source) +
-        '</td><td class="ops">' + (s.state === "pending" ? '<button class="btn btn-sm btn-primary" data-sdecide="' + s.scopeId + '" data-d="approve">批准</button><button class="btn btn-sm" data-sdecide="' + s.scopeId + '" data-d="reject">拒绝</button>' : "") + '<button class="btn btn-sm btn-danger" data-sdel="' + s.scopeId + '">删除</button></td></tr>') +
-      "</div></div>" +
-      '<div class="card"><div class="card-head"><b>资产（' + (d.assets || []).length + '）</b></div><div class="card-body">' +
-      '<div class="form-row" style="margin-bottom:8px"><input id="wba-host" placeholder="host"/><input id="wba-port" placeholder="port" style="width:80px"/><input id="wba-proto" placeholder="protocol" value="http" style="width:90px"/><input id="wba-svc" placeholder="service"/><input id="wba-fp" placeholder="fingerprint"/><button class="btn btn-sm btn-primary" id="wba-add">添加资产</button></div>' +
-      dataTable(["ID", "主机", "端口", "协议", "服务", "指纹", "来源", "操作"], d.assets || [], (a) =>
-        "<tr><td>" + a.assetId + '</td><td class="mono">' + esc(a.host) + '</td><td class="mono">' + a.port + "</td><td>" + esc(a.protocol) + "</td><td>" + esc(a.service || "-") + '</td><td class="sub">' + esc(a.fingerprint || "-") + "</td><td>" + esc(a.source) + '</td><td class="ops"><button class="btn btn-sm btn-danger" data-adel="' + a.assetId + '">删除</button></td></tr>') +
-      "</div></div></div>" +
-      '<div class="split"><div class="card"><div class="card-head"><b>越界记录（' + (d.scopeViolations || []).length + '）</b></div><div class="card-body">' +
-      dataTable(["时间", "主机", "原因"], d.scopeViolations || [], (v) => '<tr><td class="mono">' + esc(v.createTime) + '</td><td class="mono">' + esc(v.host) + "</td><td>" + esc(v.reason) + "</td></tr>") +
-      '</div></div><div class="card"><div class="card-head"><b>隔离区（' + (d.quarantine || []).length + '）</b></div><div class="card-body">' +
-      dataTable(["资产", "主机", "原因", "操作"], d.quarantine || [], (q) => '<tr><td class="mono">' + esc(q.asset) + "</td><td>" + esc(q.host) + "</td><td>" + esc(q.reason) + '</td><td class="ops"><button class="btn btn-sm" data-qdel="' + q.quarantineId + '">移出</button></td></tr>') +
-      "</div></div></div>";
-    $("#wbs-add").onclick = async () => {
-      try {
-        await api("/business/task/" + tid + "/scope", { method: "POST", body: { target: $("#wbs-target").value.trim(), scopeType: $("#wbs-type").value } });
-        toast("范围已添加");
-        reload();
-      } catch (e) { toast(e.message, "err"); }
-    };
-    $("#wba-add").onclick = async () => {
-      try {
-        await api("/business/task/" + tid + "/assets", { method: "POST", body: { host: $("#wba-host").value.trim(), port: Number($("#wba-port").value) || 0, protocol: $("#wba-proto").value.trim(), service: $("#wba-svc").value.trim(), fingerprint: $("#wba-fp").value.trim() } });
-        toast("资产已添加");
-        reload();
-      } catch (e) { toast(e.message, "err"); }
-    };
-    box.onclick = async (ev) => {
-      const btn = ev.target.closest("button");
-      if (!btn) return;
-      const d2 = btn.dataset;
-      try {
-        if (d2.sdecide) {
-          await api("/business/task/" + tid + "/scope/" + d2.sdecide + "/" + d2.d, { method: "POST" });
-          toast("已处理");
-          reload();
-        } else if (d2.sdel) {
-          await api("/business/task/" + tid + "/scope/" + d2.sdel, { method: "DELETE" });
-          reload();
-        } else if (d2.adel) {
-          await api("/business/task/" + tid + "/assets/" + d2.adel, { method: "DELETE" });
-          reload();
-        } else if (d2.qdel) {
-          await api("/business/task/" + tid + "/quarantine/" + d2.qdel, { method: "DELETE" });
-          reload();
-        }
-      } catch (e) { toast(e.message, "err"); }
-    };
-  };
-
-  const renderWbFindings = (box) => {
-    const d = wb;
-    box.innerHTML =
-      '<div class="card"><div class="card-head"><b>任务漏洞（' + (d.findings || []).length + '）</b><span><button class="btn btn-sm" id="wbf-export">导出全部 Word zip</button><button class="btn btn-sm" id="wbf-reload">刷新</button></span></div><div class="card-body">' +
-      dataTable(["ID", "标题", "等级", "证据", "状态", "CWE", "操作"], d.findings || [], (f) =>
-        "<tr><td>#" + f.findingId + "</td><td><b>" + esc(f.title) + "</b></td><td>" + sevBadge(f.severity) + "</td><td>" + badge(f.evidenceLevel, "tier") + "</td><td>" + esc(f.status) + "</td><td>" + esc(f.cwe || "-") +
-        '</td><td class="ops"><button class="btn btn-sm btn-primary" data-fdetail="' + f.findingId + '">详情</button><button class="btn btn-sm" data-fdeepen="' + f.findingId + '">深化验证</button></td></tr>') +
-      "</div></div>" +
-      ((d.inheritedFindings || []).length
-        ? (() => {
-            const groups = {};
-            for (const f of d.inheritedFindings) {
-              const k = String(f.sourceTaskId || "");
-              (groups[k] = groups[k] || []).push(f);
-            }
-            return '<div class="card"><div class="card-head"><b>来自关联任务的历史发现（' + d.inheritedFindings.length + ' 条 · 只读）</b></div><div class="card-body">' +
-              Object.keys(groups).map((k) =>
-                '<div class="sub" style="margin:8px 0 4px">来自任务 #' + esc(k) + ' 的历史发现（' + groups[k].length + ' 条 · 只读）</div>' +
-                dataTable(["ID", "标题", "等级", "证据", "状态", "来源"], groups[k], (f) =>
-                  "<tr><td>#" + f.findingId + "</td><td><b>" + esc(f.title) + "</b></td><td>" + sevBadge(f.severity) + "</td><td>" + badge(f.evidenceLevel, "tier") + "</td><td>" + esc(f.status) +
-                  '</td><td>' + badge("来源 #" + f.sourceTaskId + " · 只读", "tier") + "</td></tr>", "暂无") +
-                "").join("") +
-              "</div></div>";
-          })()
-        : "") +
-      '<div class="card"><div class="card-head"><b>证据与附件</b></div><div class="card-body">' +
-      dataTable(["ID", "类型", "标题", "SHA256", "时间"], d.evidences || [], (e) => "<tr><td>" + e.evidenceId + "</td><td>" + badge(e.kind, "tier") + "</td><td>" + esc(e.title) + '</td><td class="mono">' + esc((e.sha256 || "").slice(0, 16)) + '</td><td class="mono">' + esc(fmtTime(e.createTime)) + "</td></tr>") +
-      "</div></div>";
-    $("#wbf-export").onclick = async () => {
-      try {
-        await downloadWithAuth("/business/finding/export-zip?taskId=" + tid, "ruoyi-findings-" + tid + ".zip");
-        toast("已导出 Word zip");
-      } catch (e) { toast(e.message, "err"); }
-    };
-    $("#wbf-reload").onclick = reload;
-    box.onclick = async (ev) => {
-      const btn = ev.target.closest("button");
-      if (!btn) return;
-      const d2 = btn.dataset;
-      try {
-        if (d2.fdetail) await openFindingDetail(d2.fdetail);
-        else if (d2.fdeepen) {
-          const note = prompt("补充验证要求（可选）", "");
-          const r = await api("/business/finding/" + d2.fdeepen + "/deepen", { method: "POST", body: { note: note || "" } });
-          toast(r.msg);
-          reload();
-        }
-      } catch (e) { toast(e.message, "err"); }
-    };
-  };
-
-  const renderWbArtifacts = (box) => {
-    box.innerHTML =
-      '<div class="card"><div class="card-head"><b>证据附件</b><span id="wba-quota" class="hint">加载中…</span><div class="toolbar">' +
-      '<button class="btn btn-sm btn-primary" id="wba-upload-btn">📎 上传附件</button><input type="file" id="wba-file" style="display:none"/>' +
-      '<button class="btn btn-sm" id="wba-export">下载证据包（zip）</button><button class="btn btn-sm" id="wba-refresh">刷新</button></div></div>' +
-      '<div class="card-body"><div id="wba-list"><div class="loading">加载中…</div></div></div></div>';
-    const loadList = async () => {
-      try {
-        const r = await api("/business/task/" + tid + "/artifacts");
-        const rows = (r.data && r.data.rows) || [];
-        const q = (r.data && r.data.quota) || {};
-        const qb = $("#wba-quota");
-        if (qb) {
-          qb.innerHTML =
-            badge("数量 " + (q.count ?? rows.length) + " / " + ((q.maxCount ?? 0) > 0 ? q.maxCount : "不限"), "tier") + " " +
-            badge("容量 " + fmtSizeBytes(q.usedBytes ?? 0) + " / " + ((q.maxBytes ?? 0) > 0 ? fmtSizeBytes(q.maxBytes) : "不限"), "tier");
-        }
-        const lb = $("#wba-list");
-        if (!lb) return;
-        lb.innerHTML = dataTable(
-          ["ID", "文件名", "类型", "大小", "漏洞", "时间", "操作"],
-          rows,
-          (a) => {
-            const name = a.filename || "";
-            const img = /\.(png|jpe?g|gif|webp|bmp)$/i.test(name) || String(a.contentType || "").startsWith("image/");
-            const doc = /\.(pdf|docx?|xlsx?|pptx?|rtf|odt|ods|odp)$/i.test(name);
-            const data = /\.(json|jsonl|ndjson|csv|tsv|txt|log|xml|ya?ml|sql|html|gz|zip)$/i.test(name);
-            return (
-              "<tr><td>#" + a.artifactId + '</td><td><b>' + esc(name) + '</b><div class="sub mono">' + esc((a.sha256 || "").slice(0, 12)) + "</div></td><td>" +
-              badge(a.kind || "-", "tier") + '</td><td class="mono">' + fmtSizeBytes(a.size) + "</td><td>" + (a.findingId ? "#" + a.findingId : "-") +
-              '</td><td class="mono">' + esc(fmtTime(a.createTime)) + '</td><td class="ops">' +
-              (img || doc ? '<button class="btn btn-sm btn-primary" data-apv="' + a.artifactId + '" data-apv-name="' + esc(name) + '">预览</button>' : "") +
-              (data ? '<button class="btn btn-sm" data-adata="' + a.artifactId + '" data-adata-name="' + esc(name) + '">数据查看</button>' : "") +
-              '<button class="btn btn-sm" data-adl="' + a.artifactId + '" data-adl-name="' + esc(name) + '">下载</button>' +
-              '<button class="btn btn-sm btn-danger" data-adel="' + a.artifactId + '">删除</button></td></tr>'
-            );
-          },
-          "暂无附件；点击「上传附件」添加证据文件（支持图片 / PDF / Office / JSON / CSV / 文本 / zip / gz）",
-        );
-      } catch (e) {
-        const lb = $("#wba-list");
-        if (lb) lb.innerHTML = '<div class="banner banner-warn">' + esc(e.message) + "</div>";
-      }
-    };
-    loadList();
-    $("#wba-refresh").onclick = loadList;
-    $("#wba-export").onclick = async () => {
-      try {
-        await downloadWithAuth("/business/task/" + tid + "/artifacts/export", "task-" + tid + "-artifacts.zip");
-        toast("证据包已开始下载");
-      } catch (e) { toast(e.message, "err"); }
-    };
-    const fi = $("#wba-file");
-    $("#wba-upload-btn").onclick = () => fi.click();
-    fi.onchange = async () => {
-      const f = fi.files && fi.files[0];
-      if (!f) return;
-      try {
-        const fd = new FormData();
-        fd.append("file", f, f.name);
-        toast("上传中：" + f.name);
-        await apiMultipart("/business/task/" + tid + "/artifacts", fd);
-        toast("已上传：" + f.name);
-        loadList();
-      } catch (e) { toast(e.message, "err"); }
-      fi.value = "";
-    };
-    box.onclick = async (ev) => {
-      const btn = ev.target.closest("button");
-      if (!btn) return;
-      const d = btn.dataset;
-      try {
-        if (d.apv) await openArtifactPreviewModal(Number(d.apv), d.apvName || "");
-        else if (d.adata) await openArtifactDataModal(Number(d.adata), d.adataName || "");
-        else if (d.adl) await downloadWithAuth("/business/artifact/" + d.adl + "/download", d.adlName || "artifact");
-        else if (d.adel) {
-          if (!confirm("确认删除该附件？")) return;
-          await api("/business/artifact/" + d.adel, { method: "DELETE" });
-          toast("已删除");
-          loadList();
-        }
-      } catch (e) { toast(e.message, "err"); }
-    };
-  };
-
-  const renderWbTraffic = (box) => {
-    box.innerHTML = '<div class="card"><div class="card-head"><b>任务流量（' + (wb.trafficCount ?? 0) + '）</b><span><button class="btn btn-sm" id="wbt-open">打开流量工作台</button><button class="btn btn-sm" id="wbt-export">导出 JSON</button></span></div><div class="card-body"><div id="wbt-list"><div class="loading">加载中…</div></div></div></div>';
-    $("#wbt-open").onclick = () => (location.hash = "#/traffic?task=" + tid);
-    $("#wbt-export").onclick = async () => {
-      try {
-        await downloadWithAuth("/business/traffic/export?taskId=" + tid, "ruoyi-traffic-" + tid + ".json");
-      } catch (e) { toast(e.message, "err"); }
-    };
-    api("/business/traffic/list?taskId=" + tid + "&limit=200").then((r) => {
-      const rows = r.data || [];
-      const box2 = $("#wbt-list");
-      if (!box2) return;
-      box2.innerHTML = dataTable(["ID", "方法", "URL", "状态", "角色", "来源", "耗时", "操作"], rows, (x) =>
-        "<tr><td>" + x.trafficId + '</td><td>' + badge(x.method, "tier") + '</td><td class="mono">' + esc(x.url) + "</td><td>" + badge(String(x.statusCode), x.statusCode < 400 ? "st-completed" : "st-failed") + "</td><td>" + esc(x.evidenceRole || "-") + "</td><td>" + esc(x.source) + '</td><td class="mono">' + x.elapsedMs + 'ms</td><td class="ops"><button class="btn btn-sm" data-tx="' + x.trafficId + '">查看</button></td></tr>');
-      box2.onclick = (ev) => {
-        const b = ev.target.closest("button[data-tx]");
-        if (b) openTrafficExchangeModal(b.dataset.tx);
-      };
-    }).catch((e) => {
-      const box2 = $("#wbt-list");
-      if (box2) box2.innerHTML = '<div class="empty">' + esc(e.message) + "</div>";
-    });
-  };
-
-  const renderWbCoverage = (box) => {
-    box.innerHTML = '<div class="loading">加载覆盖图…</div>';
-    api("/business/task/" + tid + "/coverage-graph").then((r) => {
-      const d = r.data;
-      box.innerHTML =
-        '<div class="stat-grid"><div class="stat"><div class="stat-label">资产总数</div><div class="stat-num">' + d.stats.assets + '</div></div><div class="stat"><div class="stat-label">已覆盖</div><div class="stat-num">' + d.stats.covered + '</div></div><div class="stat"><div class="stat-label">未测试</div><div class="stat-num">' + d.stats.untested + '</div></div><div class="stat"><div class="stat-label">意图 / 漏洞</div><div class="stat-num">' + d.stats.intents + " / " + d.stats.findings + "</div></div></div>" +
-        '<div class="card"><div class="card-head"><b>覆盖图谱</b><span class="hint">资产 × 意图 × 漏洞（yields / covers）</span></div><div class="card-body">' + coverageGraphSvg(d) + "</div></div>" +
-        '<div class="card"><div class="card-head"><b>覆盖矩阵</b></div><div class="card-body">' +
-        dataTable(["资产", "端口", "协议", "服务", "覆盖状态", "已覆盖意图", "漏洞"], (d.nodes || []).filter((n) => n.kind === "asset"), (n) =>
-          "<tr><td class=\"mono\">" + esc(n.host) + '</td><td>' + n.port + "</td><td>" + esc(n.protocol) + "</td><td>" + esc(n.service || "-") + "</td><td>" + badge(n.coverage, n.coverage === "finding" ? "st-failed" : n.coverage === "done" ? "st-completed" : "tier") + '</td><td>' + (n.doneIntents ?? 0) + "</td><td>" + (n.findings ?? 0) + "</td></tr>") +
-        "</div></div>";
-    }).catch((e) => (box.innerHTML = '<div class="empty">' + esc(e.message) + "</div>"));
-  };
-
-  const renderWbIntercept = (box) => {
-    const d = wb;
-    const rules = d.interceptRules || [];
-    box.innerHTML =
-      '<div class="card"><div class="card-head"><b>拦截规则（内置 + 任务级）</b></div><div class="card-body">' +
-      '<div class="form-row" style="margin-bottom:8px"><input id="wbr-name" placeholder="规则名称"/><select id="wbr-kind"><option value="command">command</option><option value="http">http</option><option value="asset">asset</option></select><input id="wbr-pattern" placeholder="匹配模式（支持 * 通配）"/><select id="wbr-action"><option value="ask">ask</option><option value="block">block</option><option value="log">log</option><option value="allow">allow</option></select><button class="btn btn-sm btn-primary" id="wbr-add">新增任务级规则</button></div>' +
-      dataTable(["ID", "名称", "类型", "模式", "动作", "启用", "范围", "操作"], rules, (r) =>
-        "<tr><td>" + r.ruleId + "</td><td>" + esc(r.ruleName) + "</td><td>" + esc(r.ruleKind) + '</td><td class="mono">' + esc(r.pattern) + "</td><td>" + badge(r.action, r.action === "block" ? "st-failed" : r.action === "ask" ? "tier" : "badge") + "</td><td>" + (r.enabled ? "是" : "否") + "</td><td>" + (r.taskId ? "任务级" : "内置/全局") +
-        '</td><td class="ops"><button class="btn btn-sm" data-rtoggle="' + r.ruleId + '">启停</button>' + (r.taskId === tid && !r.builtin ? '<button class="btn btn-sm btn-danger" data-rdel="' + r.ruleId + '">删除</button>' : "") + "</td></tr>") +
-      "</div></div>" +
-      '<div class="card"><div class="card-head"><b>待审批队列（' + (d.pendingApprovals || []).length + '）</b></div><div class="card-body">' +
-      dataTable(["ID", "类型", "动作", "载荷", "规则", "发起人", "时间", "操作"], d.pendingApprovals || [], (p) =>
-        "<tr><td>" + p.pendingId + "</td><td>" + esc(p.kind) + '</td><td class="mono">' + esc(p.payload).slice(0, 120) + "</td><td>" + esc(p.ruleName || p.layer) + "</td><td>" + esc(p.requestedBy) + '</td><td class="mono">' + esc(fmtTime(p.createTime)) + '</td><td class="ops"><button class="btn btn-sm btn-primary" data-pdecide="' + p.pendingId + '" data-approve="1">批准</button><button class="btn btn-sm btn-danger" data-pdecide="' + p.pendingId + '" data-approve="0">拒绝</button></td></tr>') +
-      "</div></div>";
-    $("#wbr-add").onclick = async () => {
-      try {
-        await api("/business/task/" + tid + "/intercept-rules", { method: "POST", body: { ruleName: $("#wbr-name").value.trim(), ruleKind: $("#wbr-kind").value, pattern: $("#wbr-pattern").value.trim(), action: $("#wbr-action").value } });
-        toast("规则已添加");
-        reload();
-      } catch (e) { toast(e.message, "err"); }
-    };
-    box.onclick = async (ev) => {
-      const btn = ev.target.closest("button");
-      if (!btn) return;
-      const d2 = btn.dataset;
-      try {
-        if (d2.rtoggle) {
-          await api("/business/task/" + tid + "/intercept-rules/" + d2.rtoggle + "/toggle", { method: "POST" });
-          reload();
-        } else if (d2.rdel) {
-          await api("/business/task/" + tid + "/intercept-rules/" + d2.rdel, { method: "DELETE" });
-          reload();
-        } else if (d2.pdecide) {
-          await api("/business/intercept/pending/" + d2.pdecide + "/decide", { method: "POST", body: { approve: d2.approve === "1", remark: "工作台审批" } });
-          toast("审批已处理");
-          reload();
-        }
-      } catch (e) { toast(e.message, "err"); }
-    };
-  };
-
-  const renderWbReports = (box) => {
-    const d = wb;
-    box.innerHTML =
-      '<div class="card"><div class="card-head"><b>报告（' + (d.reports || []).length + '）</b><button class="btn btn-sm btn-primary" id="wbrp-gen">生成中文报告</button></div><div class="card-body">' +
-      dataTable(["ID", "标题", "风险", "漏洞数", "状态", "时间", "操作"], d.reports || [], (r) =>
-        "<tr><td>#" + r.reportId + "</td><td><b>" + esc(r.title) + "</b></td><td>" + badge(r.riskLevel, r.riskLevel === "高危" || r.riskLevel === "严重" ? "sev-high" : "tier") + "</td><td>" + r.findingCount + "</td><td>" + esc(r.status) + '</td><td class="mono">' + esc(fmtTime(r.createTime)) + '</td><td class="ops"><button class="btn btn-sm btn-primary" data-rpview="' + r.reportId + '">查看</button><button class="btn btn-sm" data-rpmd="' + r.reportId + '">Markdown</button><button class="btn btn-sm" data-rpdocx="' + r.reportId + '" title="导出 Word 报告（每步含 HTTP 数据包与 Burp 风格截图）">Word 报告</button><button class="btn btn-sm" data-rpzip="' + r.reportId + '">一漏洞一 docx</button><button class="btn btn-sm" data-rpver="' + r.reportId + '">版本</button></td></tr>') +
-      "</div></div>";
-    $("#wbrp-gen").onclick = async () => {
-      try {
-        const r = await api("/business/report/generate", { method: "POST", body: { taskId: tid } });
-        toast("报告已生成 #" + r.data.reportId);
-        reload();
-      } catch (e) { toast(e.message, "err"); }
-    };
-    box.onclick = async (ev) => {
-      const btn = ev.target.closest("button");
-      if (!btn) return;
-      const d2 = btn.dataset;
-      try {
-        if (d2.rpview) {
-          const r = await api("/business/report/" + d2.rpview);
-          openModal(r.data.title, '<div class="meta-row">' + badge("风险 " + r.data.riskLevel, "sev-high") + badge("漏洞 " + r.data.findingCount, "tier") + '</div><div class="md-body">' + mdLite(r.data.content) + "</div>", true);
-        } else if (d2.rpmd) {
-          await downloadWithAuth("/business/report/export/" + d2.rpmd, "ruoyi-report-" + d2.rpmd + ".md");
-          toast("已导出 Markdown");
-        } else if (d2.rpdocx) {
-          await downloadWithAuth("/business/report/export/" + d2.rpdocx + "?format=docx", "ruoyi-report-" + d2.rpdocx + ".docx");
-          toast("已导出 Word 报告（含数据包与 Burp 风格截图）");
-        } else if (d2.rpzip) {
-          await downloadWithAuth("/business/report/" + d2.rpzip + "/docx-zip", "ruoyi-report-" + d2.rpzip + "-docx.zip");
-          toast("已导出 zip");
-        } else if (d2.rpver) {
-          const r = await api("/business/report/" + d2.rpver + "/versions");
-          openModal("报告版本", dataTable(["版本", "标题", "风险", "漏洞", "时间"], r.data || [], (v) => "<tr><td>v" + v.version + "</td><td>" + esc(v.title) + "</td><td>" + esc(v.riskLevel) + "</td><td>" + v.findingCount + '</td><td class="mono">' + esc(v.createTime) + "</td></tr>"));
-        }
-      } catch (e) { toast(e.message, "err"); }
-    };
-  };
-
-  const renderWbChat = (box) => {
-    box.innerHTML = '<div class="card"><div class="card-head"><b>主智能体对话（任务 #' + tid + '）</b><span><button class="btn btn-sm btn-primary" id="wbc-open">打开完整对话工作台</button><button class="btn btn-sm" id="wbc-sq">侧问</button></span></div><div class="card-body"><div id="wbc-chat"></div></div></div>';
-    $("#wbc-open").onclick = () => (location.hash = "#/chat?task=" + tid);
-    $("#wbc-sq").onclick = async () => {
-      const q = prompt("侧问（不打断主流程）");
-      if (!q) return;
-      try {
-        const r = await api("/business/task/" + tid + "/side-question", { method: "POST", body: { question: q } });
-        openModal("侧问回复", '<div class="md-body">' + mdLite(r.data.answer) + "</div>");
-      } catch (e) { toast(e.message, "err"); }
-    };
-    const holder = $("#wbc-chat");
-    if (holder && typeof mountChatPanel === "function") mountChatPanel(holder, tid, { compact: true });
-    else if (holder) holder.innerHTML = '<div class="empty">对话组件加载中…</div>';
-  };
-
-  const renderWbSettings = (box) => {
-    const d = wb;
-    const pp = d.programProfile || {};
-    const llm = d.llm || {};
-    const profiles = llm.profiles || [];
-    box.innerHTML =
-      '<div class="split"><div class="card"><div class="card-head"><b>Program Profile（范围与速率硬约束）</b></div><div class="card-body">' +
-      '<div class="form-stack">' +
-      '<div class="form-row"><input id="pp-name" placeholder="Program 名称" value="' + esc(pp.programName || "") + '"/><input id="pp-platform" placeholder="平台（如 SRC）" value="' + esc(pp.platform || "") + '"/><input id="pp-bb" placeholder="X-Bug-Bounty 头" value="' + esc(pp.bugBounty || "") + '"/></div>' +
-      '<div class="form-row"><input id="pp-allowed" placeholder="allowedHosts（JSON 数组或逗号分隔）" value="' + esc(JSON.stringify(pp.allowedHosts || [])) + '"/><input id="pp-denied" placeholder="deniedHosts（JSON 数组）" value="' + esc(JSON.stringify(pp.deniedHosts || [])) + '"/></div>' +
-      '<div class="form-row"><input id="pp-rps" placeholder="rps 限速" value="' + (pp.rps ?? 0) + '"/><input id="pp-conc" placeholder="maxConcurrent" value="' + (pp.maxConcurrent ?? 2) + '"/><input id="pp-ws" placeholder="windowStart" value="' + esc(pp.windowStart || "") + '"/><input id="pp-we" placeholder="windowEnd" value="' + esc(pp.windowEnd || "") + '"/><label><input type="checkbox" id="pp-dry"' + (pp.dryRun ? " checked" : "") + '/> dryRun</label></div>' +
-      '<button class="btn btn-primary btn-sm" id="pp-save">保存 Program Profile</button></div></div></div>' +
-      '<div class="card"><div class="card-head"><b>任务级 LLM 配置链</b><span class="hint">多选并排序；按列表顺序故障转移，第一项为当前配置，仅在明确额度不足时切换下一项</span></div><div class="card-body">' +
-      '<div class="form-stack"><div id="wb-llm-chain"></div>' +
-      '<div class="ops"><button class="btn btn-primary btn-sm" id="wb-llm-save">保存配置链</button><button class="btn btn-sm" id="wb-to-llm-2">前往 LLM 通道池</button></div>' +
-      '<pre class="code">' + esc(JSON.stringify(llm.resolution || {}, null, 2)) + "</pre></div></div></div></div>" +
-      '<div class="card"><div class="card-head"><b>任务元数据</b></div><div class="card-body"><div class="form-row"><input id="wb-meta-cat" placeholder="分类" value="' + esc(d.task.category || "") + '"/><input id="wb-meta-tags" placeholder="标签（逗号分隔）" value="' + esc(d.task.tags || "") + '"/><input id="wb-meta-remark" placeholder="备注" value="' + esc(d.task.remark || "") + '"/><button class="btn btn-sm btn-primary" id="wb-meta-save">保存</button></div></div></div>' +
-      '<div class="card"><div class="card-head"><b>任务级 LLM 绑定</b></div><div class="card-body"><button class="btn btn-sm" id="wb-to-llm">前往 LLM 通道池</button></div></div>';
-    const parseArr = (s) => {
-      const t = s.trim();
-      if (!t) return [];
-      try {
-        const v = JSON.parse(t);
-        if (Array.isArray(v)) return v;
-      } catch {}
-      return t.split(",").map((x) => x.trim().replace(/^["']|["']$/g, "")).filter(Boolean);
-    };
-    $("#pp-save").onclick = async () => {
-      try {
-        const body = {
-          programName: $("#pp-name").value.trim(),
-          platform: $("#pp-platform").value.trim(),
-          bugBounty: $("#pp-bb").value.trim(),
-          allowedHosts: parseArr($("#pp-allowed").value),
-          deniedHosts: parseArr($("#pp-denied").value),
-          rps: Number($("#pp-rps").value) || 0,
-          maxConcurrent: Number($("#pp-conc").value) || 2,
-          windowStart: $("#pp-ws").value.trim(),
-          windowEnd: $("#pp-we").value.trim(),
-          dryRun: $("#pp-dry").checked,
-        };
-        await api("/business/task/" + tid + "/program-profile", { method: "PUT", body });
-        toast("Program Profile 已保存");
-        reload();
-      } catch (e) { toast(e.message, "err"); }
-    };
-    let wbChainCtl = null;
-    const wbChainHost = $("#wb-llm-chain");
-    if (wbChainHost && typeof llmChain !== "undefined" && llmChain) {
-      wbChainCtl = llmChain.mount(wbChainHost, {
-        profiles: profiles.map((p) => ({ profileId: p.profileId, profileName: p.profileName, model: p.model, isDefault: !!p.isDefault, status: p.status, missing: !!p.missing })),
-        value: Array.isArray(llm.profileIds) && llm.profileIds.length ? llm.profileIds : (llm.boundProfileId ? [llm.boundProfileId] : []),
-        activeId: llm.activeProfileId || llm.boundProfileId || 0,
-        inputId: "wb-llm-chain-input",
-      });
-    }
-    $("#wb-llm-save").onclick = async () => {
-      try {
-        const cv = wbChainCtl ? wbChainCtl.getValue() : { profileIds: [], activeProfileId: 0 };
-        await api("/business/task/" + tid + "/llm", { method: "PUT", body: { profileIds: cv.profileIds, activeProfileId: cv.activeProfileId } });
-        toast("LLM 配置链已保存");
-        reload();
-      } catch (e) { toast(e.message, "err"); }
-    };
-    $("#wb-meta-save").onclick = async () => {
-      try {
-        await api("/business/task/" + tid + "/meta", { method: "PUT", body: { category: $("#wb-meta-cat").value.trim(), tags: $("#wb-meta-tags").value.trim(), remark: $("#wb-meta-remark").value.trim() } });
-        toast("元数据已保存");
-        reload();
-      } catch (e) { toast(e.message, "err"); }
-    };
-    const toLlm = $("#wb-to-llm") || $("#wb-to-llm-2");
-    if (toLlm) toLlm.onclick = () => (location.hash = "#/llm");
-  };
-
-  await load();
-  state.pageTimer = setInterval(() => {
-    if (state.page === "workbench" && wb && ["running", "paused"].includes((wb.task || {}).status)) refreshLive();
-  }, 3500);
-};
+// ---------------- 任务工作台（Console 战情详情式分组作战台，见 workbench-view.js） ----------------
+views.workbench = createWorkbenchView({
+  api, apiMultipart, apiStream, state, esc, badge, statusBadge, sevBadge, fmtTime, fmtSizeBytes, mdLite, dataTable,
+  downloadWithAuth, openModal, closeModal, toast,
+  openFindingDetail: (id, tab) => openFindingDetail(id, tab),
+  openTrafficExchangeModal: (...args) => openTrafficExchangeModal(...args),
+  openArtifactPreviewModal: (...args) => (openArtifactPreviewModal ? openArtifactPreviewModal(...args) : Promise.resolve()),
+  openArtifactDataModal: (...args) => (openArtifactDataModal ? openArtifactDataModal(...args) : Promise.resolve()),
+  llmChain,
+  mountChatPanel: (...args) => (mountChatPanel ? mountChatPanel(...args) : null),
+  coverageGraphSvg: (d) => coverageGraphSvg(d),
+  openWorkbench: (id) => openWorkbench(id),
+  hasPerm,
+});
 
 function coverageGraphSvg(d) {
   const nodes = d.nodes || [];
@@ -2168,7 +1560,7 @@ function coverageGraphSvg(d) {
 }
 
 // ---------------- 漏洞详情工作台（共享：列表 / 任务工作台 / 全局搜索） ----------------
-async function openFindingDetail(findingId) {
+async function openFindingDetail(findingId, initialTab = "detail") {
   const id = Number(findingId);
   let detail = {}, traffic = [], retests = [], lineage = {}, reg = null;
   try { detail = (await api("/business/finding/" + id + "/detail")).data || {}; } catch (e) { detail = { markdown: "加载详情失败：" + e.message }; }
@@ -2181,7 +1573,7 @@ async function openFindingDetail(findingId) {
   const html =
     '<div class="fd-head"><div class="meta-row">' + sevBadge(f.severity || detail.severity || "info") + badge("证据 " + (f.evidenceLevel || "-"), "tier") + badge("状态 " + (f.status || "-"), "tier") + (f.cwe ? badge(f.cwe, "tier") : "") + (f.fingerprint ? badge("指纹 " + f.fingerprint.slice(0, 10), "tier") : "") + "</div>" +
     '<div class="ops"><button class="btn btn-sm btn-primary" id="fd-deepen">深化验证</button><button class="btn btn-sm" id="fd-autoretest">自动复测（回放流量）</button><button class="btn btn-sm" id="fd-md">导出 Markdown</button><button class="btn btn-sm" id="fd-docx">导出 Word</button></div></div>' +
-    '<div class="tabs" id="fd-tabs">' + tabs.map(([k, l], i) => '<button class="tab' + (i === 0 ? " active" : "") + '" data-fdtab="' + k + '">' + l + "</button>").join("") + "</div>" +
+    '<div class="tabs" id="fd-tabs">' + tabs.map(([k, l]) => '<button class="tab' + (k === initialTab ? " active" : "") + '" data-fdtab="' + k + '">' + l + "</button>").join("") + "</div>" +
     '<div id="fd-body" class="fd-body"></div>';
   openModal("漏洞 #" + id + " · " + (f.title || ""), html, true);
   const renderTab = (tab) => {
@@ -2229,7 +1621,7 @@ async function openFindingDetail(findingId) {
       box.innerHTML = '<pre class="code">' + esc(JSON.stringify(lineage, null, 2)) + "</pre>";
     }
   };
-  renderTab("detail");
+  renderTab(tabs.some(([k]) => k === initialTab) ? initialTab : "detail");
   $("#fd-tabs").onclick = (ev) => {
     const b = ev.target.closest("button[data-fdtab]");
     if (!b) return;

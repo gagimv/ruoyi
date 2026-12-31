@@ -13,7 +13,7 @@ const PUBLIC_DIR = path.join(__dirname, "public");
 const PORT = Number(process.env.PORT || process.argv[2] || 8787);
 const BACKEND_ORIGIN = (process.env.BACKEND_ORIGIN || "http://127.0.0.1:8080").replace(/\/+$/, "");
 // 前端 API 基址（可选）：留空时前端走同源 /api（由本服务器反代到 BACKEND_ORIGIN）；
-// 设置为独立 API 域名（如 https://api.monoi.us.ci）时通过 /runtime-config.js 注入前端直连。
+// 设置为独立 API 域名（如 https://api.example.com）时通过 /runtime-config.js 注入前端直连。
 const API_BASE = String(process.env.API_BASE || process.env.RUOYI_API_BASE || "").trim();
 // 静态资源缓存：JS/CSS/图片等允许 Cloudflare 边缘与浏览器缓存 10 分钟；
 // HTML 入口不缓存，保证重新部署后能立即拿到最新资源列表。
@@ -39,6 +39,20 @@ async function proxy(req, res) {
   const url = new URL(req.url, `http://127.0.0.1:${PORT}`);
   const targetPath = url.pathname.replace(/^\/api/, "") || "/";
   const target = BACKEND_ORIGIN + targetPath + url.search;
+  const ac = new AbortController();
+  let reader = null;
+  let finished = false;
+  const cancelUpstream = () => {
+    if (finished || res.writableEnded) return;
+    finished = true;
+    try { ac.abort(); } catch {}
+    if (reader) { try { reader.cancel().catch(() => {}); } catch {} }
+  };
+  res.on("close", onCloseSafe);
+  function onCloseSafe() {
+    if (finished || res.writableEnded) return;
+    cancelUpstream();
+  }
   try {
     const headers = {};
     for (const [k, v] of Object.entries(req.headers)) {
@@ -47,7 +61,7 @@ async function proxy(req, res) {
     }
     headers["x-forwarded-host"] = url.host;
     headers["x-forwarded-proto"] = "http";
-    const init = { method: req.method, headers, redirect: "manual" };
+    const init = { method: req.method, headers, redirect: "manual", signal: ac.signal };
     if (req.method !== "GET" && req.method !== "HEAD") {
       const chunks = [];
       for await (const c of req) chunks.push(c);
@@ -60,27 +74,50 @@ async function proxy(req, res) {
       outHeaders[k] = v;
     });
     res.writeHead(upstream.status, outHeaders);
-    // 流式转发（SSE / 长连接 / 大文件下载）：逐块写出，避免整体缓冲导致日志流与活动流永远收不到数据
-    const isStream = String(outHeaders["content-type"] || "").includes("text/event-stream") || !upstream.body;
-    if (!upstream.body) return res.end();
-    const reader = upstream.body.getReader();
-    res.flushHeaders?.();
-    try {
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        if (value && value.length) {
-          if (!res.write(Buffer.from(value))) {
-            await new Promise((resolve) => res.once("drain", resolve));
-          }
-          if (isStream) res.flushHeaders?.();
-        }
-      }
-    } catch (e) {
-      // 客户端提前断开或上游中断：结束响应即可
+    // 流式转发（SSE / 长连接 / 大文件下载）：逐块写出，客户端断开时立即取消上游 reader，杜绝僵尸 SSE 循环
+    const isStream = String(outHeaders["content-type"] || "").includes("text/event-stream");
+    if (!upstream.body) {
+      finished = true;
+      res.off("close", onCloseSafe);
+      return res.end();
     }
-    res.end();
+    reader = upstream.body.getReader();
+    res.flushHeaders?.();
+    while (!finished && !res.destroyed && !res.writableEnded) {
+      const { value, done } = await reader.read();
+      if (done || finished || res.destroyed || res.writableEnded) break;
+      if (value && value.length) {
+        if (!res.write(Buffer.from(value))) {
+          const ok = await new Promise((resolve) => {
+            const cleanup = () => {
+              res.off("drain", onDrain);
+              res.off("close", onCloseWhileWaiting);
+              res.off("error", onCloseWhileWaiting);
+            };
+            const onDrain = () => { cleanup(); resolve(true); };
+            const onCloseWhileWaiting = () => { cleanup(); resolve(false); };
+            res.once("drain", onDrain);
+            res.once("close", onCloseWhileWaiting);
+            res.once("error", onCloseWhileWaiting);
+          });
+          if (!ok) break;
+        }
+        if (isStream) res.flushHeaders?.();
+      }
+    }
+    finished = true;
+    res.off("close", onCloseSafe);
+    try { reader.cancel().catch(() => {}); } catch {}
+    if (!res.destroyed && !res.writableEnded) res.end();
   } catch (err) {
+    finished = true;
+    res.off("close", onCloseSafe);
+    if (reader) { try { reader.cancel().catch(() => {}); } catch {} }
+    if (ac.signal.aborted || res.destroyed || res.writableEnded) return;
+    if (res.headersSent) {
+      try { res.end(); } catch {}
+      return;
+    }
     sendJson(res, 502, { code: 502, msg: "后端不可达（本地 dev-server）：" + String(err), backend: BACKEND_ORIGIN });
   }
 }

@@ -1,4 +1,4 @@
-// Pojun「战情指挥台」后台外壳与视图增强模块
+// Console「战情指挥台」后台外壳与视图增强模块
 // 纯 JS ES Module：只负责登录后的后台外壳、导航重组、状态栏、通知待办、Hero 页头与表格体验增强。
 // 不修改任何 API 请求语义、权限判断（复用 hasPerm）、原有视图业务逻辑与事件绑定。
 
@@ -126,7 +126,7 @@ export function resolveDomains(navItems, hasPermFn, tFn) {
       });
     return {
       id: d.id,
-      label: tFn ? tFn("pj.dom." + d.id, d.label) : d.label,
+      label: tFn ? tFn("oc.dom." + d.id, d.label) : d.label,
       en: d.en,
       icon: d.icon,
       items,
@@ -180,15 +180,15 @@ export function fmtRunTimeCompact(runTime) {
 
 export function classifyHeader(title, index, totalCols) {
   const t = String(title || "").replace(/\s+/g, "");
-  if (!t) return index === 0 ? "pj-col-check" : "";
-  if (/^(ID|编号|序号|#)$/i.test(t)) return "pj-col-id";
-  if (/时间|日期|时长/.test(t)) return "pj-col-time";
-  if (/^(状态|严重度|结果|级别|类型|模式|方法)$/.test(t)) return "pj-col-status";
-  if (/^(资产|关联资产|主机)$/.test(t)) return "pj-col-ref";
-  if (/操作|动作/.test(t) && index >= totalCols - 2) return "pj-col-ops";
-  if (/Token|用量|数量|资产数|漏洞数|调用|耗时|大小|端口/.test(t)) return "pj-col-num";
-  if (/^(任务|名称|标题|漏洞名称|路径)$/.test(t)) return "pj-col-name";
-  if (/^(目标|URL|域名|地址)$/i.test(t)) return "pj-col-target";
+  if (!t) return index === 0 ? "oc-col-check" : "";
+  if (/^(ID|编号|序号|#)$/i.test(t)) return "oc-col-id";
+  if (/时间|日期|时长/.test(t)) return "oc-col-time";
+  if (/^(状态|严重度|结果|级别|类型|模式|方法)$/.test(t)) return "oc-col-status";
+  if (/^(资产|关联资产|主机)$/.test(t)) return "oc-col-ref";
+  if (/操作|动作/.test(t) && index >= totalCols - 2) return "oc-col-ops";
+  if (/Token|用量|数量|资产数|漏洞数|调用|耗时|大小|端口/.test(t)) return "oc-col-num";
+  if (/^(任务|名称|标题|漏洞名称|路径)$/.test(t)) return "oc-col-name";
+  if (/^(目标|URL|域名|地址)$/i.test(t)) return "oc-col-target";
   return "";
 }
 
@@ -199,7 +199,7 @@ function stripHtmlToText(html, doc) {
 }
 
 /** 工厂：绑定一次后台会话的外壳控制器（重渲染前 cleanup 防定时器/监听器泄漏）。 */
-export function createPojunShell(deps) {
+export function createConsoleShell(deps) {
   const { state, api, hasPerm, esc, t, openModal } = deps;
   let domains = [];
   let subTimer = null;
@@ -239,14 +239,14 @@ export function createPojunShell(deps) {
   }
 
   function closeDropdowns() {
-    const ids = ["pj-crumb-menu", "pj-more-menu", "pj-bell-pop", "user-menu"];
+    const ids = ["oc-crumb-menu", "oc-more-menu", "oc-bell-pop", "user-menu"];
     for (const id of ids) {
       const el = document.getElementById(id);
       if (el) el.style.display = "none";
     }
-    const cb = document.getElementById("pj-crumb-btn");
+    const cb = document.getElementById("oc-crumb-btn");
     if (cb) cb.setAttribute("aria-expanded", "false");
-    const bb = document.getElementById("pj-bell-btn");
+    const bb = document.getElementById("oc-bell-btn");
     if (bb) bb.setAttribute("aria-expanded", "false");
     const ub = document.getElementById("btn-user");
     if (ub) ub.setAttribute("aria-expanded", "false");
@@ -267,9 +267,9 @@ export function createPojunShell(deps) {
     domains = resolveDomains(navItems, hasPerm, t);
     const railHtml = domains.map((d) => {
       const rb = railBadgeForDomain(d);
-      return '<a class="pj-rail-item" href="#/' + d.home + '" data-domain="' + d.id + '" data-active="false" title="' + esc(d.label) + '">' +
+      return '<a class="oc-rail-item" href="#/' + d.home + '" data-domain="' + d.id + '" data-active="false" title="' + esc(d.label) + '">' +
         iconSvg(d.icon) + "<span>" + esc(d.label) + "</span>" +
-        '<span class="pj-rail-badge" data-rail-badge="' + d.id + '"' + (rb ? "" : ' style="display:none"') + ">" + esc(rb) + "</span></a>";
+        '<span class="oc-rail-badge" data-rail-badge="' + d.id + '"' + (rb ? "" : ' style="display:none"') + ">" + esc(rb) + "</span></a>";
     }).join("");
     const mobileHtml = domains.map((d) =>
       '<a href="#/' + d.home + '" data-domain="' + d.id + '" data-active="false">' + iconSvg(d.icon) + "<span>" + esc(d.label) + "</span></a>",
@@ -277,90 +277,90 @@ export function createPojunShell(deps) {
     const initial = String(userLabel || state.user?.nickName || state.user?.userName || "R").slice(0, 1).toUpperCase();
     const langOptions = deps.locales.map((l) => '<option value="' + l + '"' + (state.lang === l ? " selected" : "") + ">" + l + "</option>").join("");
 
-    return '<div class="pj-layout">' +
-      '<aside class="pj-rail" aria-label="作战域导航">' +
-        '<a class="pj-brand" href="#/dashboard" title="若依控制台"><img src="/ruoyi.png" alt="若依"/><span class="pj-brand-tag">若依版</span></a>' +
-        '<nav class="pj-rail-nav" id="pj-rail-nav">' + railHtml + "</nav>" +
-        '<div class="pj-rail-foot" title="运行中任务 Worker 数"><b id="pj-rail-workers">—</b><span>WORKERS</span></div>' +
+    return '<div class="oc-layout">' +
+      '<aside class="oc-rail" aria-label="作战域导航">' +
+        '<a class="oc-brand" href="#/dashboard" title="若依控制台"><img src="/favicon.ico" alt="若依"/><span class="oc-brand-tag">若依版</span></a>' +
+        '<nav class="oc-rail-nav" id="oc-rail-nav">' + railHtml + "</nav>" +
+        '<div class="oc-rail-foot" title="运行中任务 Worker 数"><b id="oc-rail-workers">—</b><span>WORKERS</span></div>' +
       "</aside>" +
-      '<div class="pj-body">' +
-        '<div class="pj-statusbar" id="pj-statusbar" role="status" title="点击查看服务监控详情">' +
-          '<span class="pj-edition">若依 · RUST</span>' +
-          '<span>CPU <span id="pj-st-cpu">—</span></span><span class="pj-sep"></span>' +
-          '<span>内存 <span id="pj-st-mem">—</span><span class="pj-sub" id="pj-st-mem-total"></span></span><span class="pj-sep"></span>' +
-          '<span>磁盘 <span id="pj-st-disk">—</span></span><span class="pj-sep"></span>' +
-          '<span><span class="pj-up-label">运行 </span><span id="pj-st-up">—</span></span>' +
+      '<div class="oc-body">' +
+        '<div class="oc-statusbar" id="oc-statusbar" role="status" title="点击查看服务监控详情">' +
+          '<span class="oc-edition">若依 · RUST</span>' +
+          '<span>CPU <span id="oc-st-cpu">—</span></span><span class="oc-sep"></span>' +
+          '<span>内存 <span id="oc-st-mem">—</span><span class="oc-sub" id="oc-st-mem-total"></span></span><span class="oc-sep"></span>' +
+          '<span>磁盘 <span id="oc-st-disk">—</span></span><span class="oc-sep"></span>' +
+          '<span><span class="oc-up-label">运行 </span><span id="oc-st-up">—</span></span>' +
         "</div>" +
-        '<header class="pj-topbar">' +
-          '<div class="pj-crumb-wrap"><div class="pj-crumbs">' +
-            '<span class="pj-crumb-app">若依</span>' + iconSvg("chevronRight", "pj-sep-ico") +
-            '<button class="pj-crumb-btn" id="pj-crumb-btn" aria-haspopup="menu" aria-expanded="false" title="切换本域页面">' +
-              '<span id="pj-crumb-dom">态势</span><span>›</span><b id="crumb">仪表盘</b>' + iconSvg("chevronDown", "pj-sep-ico") +
+        '<header class="oc-topbar">' +
+          '<div class="oc-crumb-wrap"><div class="oc-crumbs">' +
+            '<span class="oc-crumb-app">若依</span>' + iconSvg("chevronRight", "oc-sep-ico") +
+            '<button class="oc-crumb-btn" id="oc-crumb-btn" aria-haspopup="menu" aria-expanded="false" title="切换本域页面">' +
+              '<span id="oc-crumb-dom">态势</span><span>›</span><b id="crumb">仪表盘</b>' + iconSvg("chevronDown", "oc-sep-ico") +
             "</button></div>" +
-            '<div class="pj-dropdown" id="pj-crumb-menu" role="menu" style="display:none"></div>' +
+            '<div class="oc-dropdown" id="oc-crumb-menu" role="menu" style="display:none"></div>' +
           "</div>" +
-          '<nav class="pj-subnav" id="pj-subnav" aria-label="主导航（域内功能）"></nav>' +
-          '<div class="pj-bell-wrap"><button class="pj-iconbtn" id="pj-subnav-more" title="展开本域全部页面" aria-label="展开全部页面" style="display:none">' + iconSvg("ellipsis") + "</button>" +
-            '<div class="pj-dropdown pj-dd-right" id="pj-more-menu" style="display:none"></div></div>' +
-          '<div class="pj-top-actions">' +
-            '<span class="pj-live" id="pj-live" title="运行中任务 Worker"><i></i><span id="pj-live-txt">— WORKERS · LIVE</span></span>' +
-            '<button class="pj-search-trigger" id="pj-search-btn" title="全局搜索与页面直达（Ctrl/⌘+K）">' + iconSvg("search") + '<span class="pj-search-label">搜索 / 跳转</span><kbd>⌘K</kbd></button>' +
+          '<nav class="oc-subnav" id="oc-subnav" aria-label="主导航（域内功能）"></nav>' +
+          '<div class="oc-bell-wrap"><button class="oc-iconbtn" id="oc-subnav-more" title="展开本域全部页面" aria-label="展开全部页面" style="display:none">' + iconSvg("ellipsis") + "</button>" +
+            '<div class="oc-dropdown oc-dd-right" id="oc-more-menu" style="display:none"></div></div>' +
+          '<div class="oc-top-actions">' +
+            '<span class="oc-live" id="oc-live" title="运行中任务 Worker"><i></i><span id="oc-live-txt">— WORKERS · LIVE</span></span>' +
+            '<button class="oc-search-trigger" id="oc-search-btn" title="全局搜索与页面直达（Ctrl/⌘+K）">' + iconSvg("search") + '<span class="oc-search-label">搜索 / 跳转</span><kbd>⌘K</kbd></button>' +
             '<select id="lang-select" class="lang-select" title="界面语言" aria-label="界面语言">' + langOptions + "</select>" +
-            '<button class="icon-btn pj-iconbtn" id="btn-update" title="有新版本可更新" aria-label="检查更新" style="display:none">↻</button>' +
-            '<div class="pj-bell-wrap"><button class="icon-btn pj-iconbtn" id="pj-bell-btn" title="通知与待办" aria-label="通知与待办" aria-haspopup="dialog" aria-expanded="false">' + iconSvg("bell") + '<span class="pj-bell-badge" id="pj-bell-badge" style="display:none"></span></button>' +
-              '<div class="pj-bell-pop" id="pj-bell-pop" style="display:none">' +
-                '<div class="pj-pop-head"><span>通知与待办</span><span class="pj-sub" id="pj-bell-sub"></span></div>' +
-                '<div class="pj-pop-metrics">' +
-                  '<button class="pj-pop-metric" data-go="approvals"><b id="pj-bm-approval">0</b><span>待审批拦截</span></button>' +
-                  '<button class="pj-pop-metric" data-go="findings"><b id="pj-bm-high">0</b><span>高危发现</span></button>' +
-                  '<button class="pj-pop-metric" data-go="tasks"><b id="pj-bm-running">0</b><span>运行中任务</span></button>' +
+            '<button class="icon-btn oc-iconbtn" id="btn-update" title="有新版本可更新" aria-label="检查更新" style="display:none">↻</button>' +
+            '<div class="oc-bell-wrap"><button class="icon-btn oc-iconbtn" id="oc-bell-btn" title="通知与待办" aria-label="通知与待办" aria-haspopup="dialog" aria-expanded="false">' + iconSvg("bell") + '<span class="oc-bell-badge" id="oc-bell-badge" style="display:none"></span></button>' +
+              '<div class="oc-bell-pop" id="oc-bell-pop" style="display:none">' +
+                '<div class="oc-pop-head"><span>通知与待办</span><span class="oc-sub" id="oc-bell-sub"></span></div>' +
+                '<div class="oc-pop-metrics">' +
+                  '<button class="oc-pop-metric" data-go="approvals"><b id="oc-bm-approval">0</b><span>待审批拦截</span></button>' +
+                  '<button class="oc-pop-metric" data-go="findings"><b id="oc-bm-high">0</b><span>高危发现</span></button>' +
+                  '<button class="oc-pop-metric" data-go="tasks"><b id="oc-bm-running">0</b><span>运行中任务</span></button>' +
                 "</div>" +
-                '<div class="pj-notice-list" id="pj-notice-list"><div class="empty" style="padding:14px 10px;font-size:12px;color:var(--muted)">点击加载最新公告…</div></div>' +
-                '<div class="pj-pop-foot"><a href="#/notify">通知推送设置</a><a href="#/notices">全部公告</a></div>' +
+                '<div class="oc-notice-list" id="oc-notice-list"><div class="empty" style="padding:14px 10px;font-size:12px;color:var(--muted)">点击加载最新公告…</div></div>' +
+                '<div class="oc-pop-foot"><a href="#/notify">通知推送设置</a><a href="#/notices">全部公告</a></div>' +
               "</div></div>" +
-            '<button class="icon-btn pj-iconbtn" id="btn-theme" title="切换主题" aria-label="切换明暗主题">' + iconSvg(state.theme === "dark" ? "sun" : "moon") + "</button>" +
-            '<div class="pj-avatar-wrap"><button class="pj-avatar-btn" id="btn-user" aria-haspopup="menu" aria-expanded="false" title="个人账号">' + esc(initial) + "</button>" +
+            '<button class="icon-btn oc-iconbtn" id="btn-theme" title="切换主题" aria-label="切换明暗主题">' + iconSvg(state.theme === "dark" ? "sun" : "moon") + "</button>" +
+            '<div class="oc-avatar-wrap"><button class="oc-avatar-btn" id="btn-user" aria-haspopup="menu" aria-expanded="false" title="个人账号">' + esc(initial) + "</button>" +
               '<div class="user-menu" id="user-menu" role="menu" style="display:none">' +
                 '<div class="user-menu-head"><b>' + esc(state.user?.nickName || userLabel || "") + "</b><span>" + esc(state.user?.userName || "") + "</span></div>" +
                 '<button type="button" data-act="profile">个人资料</button>' +
                 '<button type="button" data-act="pwd">修改密码</button>' +
                 '<button type="button" data-act="mfa">MFA 与恢复码</button>' +
                 '<button type="button" data-act="revoke">吊销登录会话</button>' +
-                '<button type="button" data-act="density" id="pj-density-item">切换紧凑表格密度</button>' +
+                '<button type="button" data-act="density" id="oc-density-item">切换紧凑表格密度</button>' +
                 '<button type="button" data-act="logout" class="danger" id="btn-logout">退出登录</button>' +
               "</div></div>" +
           "</div>" +
         "</header>" +
-        '<div class="pj-workspace"><div id="pj-hero-slot"></div><main class="content" id="content" role="main" tabindex="-1"></main></div>' +
+        '<div class="oc-workspace"><div id="oc-hero-slot"></div><main class="content" id="content" role="main" tabindex="-1"></main></div>' +
       "</div>" +
     "</div>" +
-    '<nav class="pj-mobile-nav" id="pj-mobile-nav" aria-label="移动端作战域">' + mobileHtml + "</nav>";
+    '<nav class="oc-mobile-nav" id="oc-mobile-nav" aria-label="移动端作战域">' + mobileHtml + "</nav>";
   }
 
   function updateSubnavOverflow() {
-    const nav = document.getElementById("pj-subnav");
+    const nav = document.getElementById("oc-subnav");
     if (!nav) return;
     const over = nav.scrollWidth > nav.clientWidth + 1;
     nav.dataset.overflow = over ? "true" : "false";
-    const more = document.getElementById("pj-subnav-more");
+    const more = document.getElementById("oc-subnav-more");
     if (more) more.style.display = over ? "inline-flex" : "none";
   }
 
   function syncNav(page) {
     if (!domains.length) domains = resolveDomains(deps.navItems, hasPerm, t);
     const { domain, item } = domainForPage(page, domains);
-    document.querySelectorAll(".pj-rail-item").forEach((el) => {
+    document.querySelectorAll(".oc-rail-item").forEach((el) => {
       el.dataset.active = el.dataset.domain === domain.id ? "true" : "false";
     });
-    document.querySelectorAll("#pj-mobile-nav a").forEach((el) => {
+    document.querySelectorAll("#oc-mobile-nav a").forEach((el) => {
       el.dataset.active = el.dataset.domain === domain.id ? "true" : "false";
     });
-    const crumbDom = document.getElementById("pj-crumb-dom");
+    const crumbDom = document.getElementById("oc-crumb-dom");
     if (crumbDom) crumbDom.textContent = domain.label;
     const crumb = document.getElementById("crumb");
     if (crumb) crumb.textContent = item ? navLabel(item) : domain.label;
 
-    const sub = document.getElementById("pj-subnav");
+    const sub = document.getElementById("oc-subnav");
     if (sub) {
       const domChanged = lastSubDomainId !== domain.id;
       if (domChanged || sub.dataset.page !== page || !sub.children.length) {
@@ -386,20 +386,20 @@ export function createPojunShell(deps) {
       }
     }
 
-    const ddHtml = '<div class="pj-dd-title">' + esc(domain.label) + " · 本域页面</div>" + domain.items.map((it) =>
-      '<a class="pj-dd-item" href="#/' + it.key + '" data-active="' + (it.key === page ? "true" : "false") + '"><span>' + esc(navLabel(it)) + "</span>" + (it.key === page ? "<span>●</span>" : "") + "</a>",
+    const ddHtml = '<div class="oc-dd-title">' + esc(domain.label) + " · 本域页面</div>" + domain.items.map((it) =>
+      '<a class="oc-dd-item" href="#/' + it.key + '" data-active="' + (it.key === page ? "true" : "false") + '"><span>' + esc(navLabel(it)) + "</span>" + (it.key === page ? "<span>●</span>" : "") + "</a>",
     ).join("");
-    const cm = document.getElementById("pj-crumb-menu");
+    const cm = document.getElementById("oc-crumb-menu");
     if (cm) cm.innerHTML = ddHtml;
-    const mm = document.getElementById("pj-more-menu");
+    const mm = document.getElementById("oc-more-menu");
     if (mm) mm.innerHTML = ddHtml;
     applySidebarBadges();
   }
 
   function applySidebarBadges() {
-    const rw = document.getElementById("pj-rail-workers");
+    const rw = document.getElementById("oc-rail-workers");
     if (rw) rw.textContent = String(sidebarInfo.tasksRunning ?? 0);
-    const lt = document.getElementById("pj-live-txt");
+    const lt = document.getElementById("oc-live-txt");
     if (lt) lt.textContent = String(sidebarInfo.tasksRunning ?? 0) + " WORKERS · LIVE";
     for (const d of domains) {
       const el = document.querySelector('[data-rail-badge="' + d.id + '"]');
@@ -408,43 +408,54 @@ export function createPojunShell(deps) {
       el.textContent = v;
       el.style.display = v ? "" : "none";
     }
-    const badge = document.getElementById("pj-bell-badge");
+    const badge = document.getElementById("oc-bell-badge");
     if (badge) {
       const n = Number(sidebarInfo.approvalsPending || 0);
       badge.textContent = n > 99 ? "99+" : String(n);
       badge.style.display = n > 0 ? "" : "none";
     }
     const setTxt = (id, v) => { const e = document.getElementById(id); if (e) e.textContent = String(v ?? 0); };
-    setTxt("pj-bm-approval", sidebarInfo.approvalsPending);
-    setTxt("pj-bm-high", sidebarInfo.findingsHigh);
-    setTxt("pj-bm-running", sidebarInfo.tasksRunning);
+    setTxt("oc-bm-approval", sidebarInfo.approvalsPending);
+    setTxt("oc-bm-high", sidebarInfo.findingsHigh);
+    setTxt("oc-bm-running", sidebarInfo.tasksRunning);
   }
 
+  let sidebarBusy = false;
+  let serverBusy = false;
+
   async function loadSidebarInfo() {
-    if (!state.token) return;
+    if (!state.token || sidebarBusy) return;
+    sidebarBusy = true;
     try {
       const r = await api("/business/sidebar-status");
       sidebarInfo = { ...sidebarInfo, ...(r.data || r || {}) };
       applySidebarBadges();
-    } catch {}
+    } catch {} finally { sidebarBusy = false; }
   }
 
   function setHot(el, val) {
     if (!el) return;
-    if (Number.isFinite(val) && val >= 85) el.classList.add("pj-hot");
-    else el.classList.remove("pj-hot");
+    if (Number.isFinite(val) && val >= 85) el.classList.add("oc-hot");
+    else el.classList.remove("oc-hot");
   }
 
   async function loadServerStatus() {
-    if (!state.token || document.hidden) return;
+    if (!state.token || document.hidden || serverBusy) return;
+    serverBusy = true;
+    try {
+      await loadServerStatusInner();
+    } catch {} finally { serverBusy = false; }
+  }
+
+  async function loadServerStatusInner() {
     if (deps.hasPerm && !deps.hasPerm("monitor:server:list")) {
-      const up = document.getElementById("pj-st-up");
+      const up = document.getElementById("oc-st-up");
       if (up && up.textContent === "—") up.textContent = "LIVE";
       return;
     }
     try {
       const r = await api("/monitor/server");
-      const cpu = document.getElementById("pj-st-cpu");
+      const cpu = document.getElementById("oc-st-cpu");
       let cpuPct = null;
       if (r.cpu && Number(r.cpu.total) > 0) cpuPct = Math.round((Number(r.cpu.used || 0) / Number(r.cpu.total)) * 100);
       else if (r.cpu && typeof r.cpu.usage === "number") cpuPct = Math.round(r.cpu.usage);
@@ -453,8 +464,8 @@ export function createPojunShell(deps) {
         setHot(cpu, cpuPct);
       } else if (cpu) cpu.textContent = "—";
 
-      const mem = document.getElementById("pj-st-mem");
-      const memTotalEl = document.getElementById("pj-st-mem-total");
+      const mem = document.getElementById("oc-st-mem");
+      const memTotalEl = document.getElementById("oc-st-mem-total");
       const mt = Number(r.mem?.total || 0);
       if (mem && mt > 0) {
         const mp = Number(r.mem?.usage || ((Number(r.mem?.used || 0) / mt) * 100));
@@ -466,7 +477,7 @@ export function createPojunShell(deps) {
         if (memTotalEl) memTotalEl.textContent = "";
       }
 
-      const disk = document.getElementById("pj-st-disk");
+      const disk = document.getElementById("oc-st-disk");
       const files = Array.isArray(r.sysFiles) ? r.sysFiles.filter((f) => Number(f.total) > 0) : [];
       if (disk) {
         if (files.length) {
@@ -475,7 +486,7 @@ export function createPojunShell(deps) {
           setHot(disk, dp);
         } else disk.textContent = "—";
       }
-      const up = document.getElementById("pj-st-up");
+      const up = document.getElementById("oc-st-up");
       if (up) up.textContent = fmtRunTimeCompact(r.jvm?.runTime || r.uptime || "");
     } catch {}
   }
@@ -487,7 +498,7 @@ export function createPojunShell(deps) {
     serverTimer = setInterval(() => { if (!document.hidden) loadServerStatus(); }, 10000);
     observer = new MutationObserver((muts) => {
       // 只关心内容节点增删；忽略我们自己只加 class 的操作（class 变更本就不触发 childList）
-      const relevant = muts.some((m) => m.target && m.target.id !== "pj-hero-slot");
+      const relevant = muts.some((m) => m.target && m.target.id !== "oc-hero-slot");
       if (!relevant) return;
       if (observerDebounce) clearTimeout(observerDebounce);
       observerDebounce = setTimeout(() => {
@@ -539,18 +550,18 @@ export function createPojunShell(deps) {
   function renderHeroStatsHtml(stats) {
     if (!stats.length) return "";
     const n = Math.min(4, Math.max(2, stats.length));
-    return '<div class="pj-stat-strip n' + n + '">' + stats.slice(0, 4).map((s) =>
-      '<div class="pj-stat-tile"><div class="pj-stat-label">' + esc(s.label) + '</div><div class="pj-stat-value">' + esc(s.value || "—") + "</div></div>",
+    return '<div class="oc-stat-strip n' + n + '">' + stats.slice(0, 4).map((s) =>
+      '<div class="oc-stat-tile"><div class="oc-stat-label">' + esc(s.label) + '</div><div class="oc-stat-value">' + esc(s.value || "—") + "</div></div>",
     ).join("") + "</div>";
   }
 
   function renderHero(page) {
-    const slot = document.getElementById("pj-hero-slot");
+    const slot = document.getElementById("oc-hero-slot");
     const content = document.getElementById("content");
     if (!slot || !content) return;
     const meta = PAGE_META[page] || {};
-    content.classList.remove("pj-hero-absorb-pghead", "pj-hero-absorb-stats");
-    content.querySelectorAll(".stat-grid.pj-absorbed").forEach((g) => g.classList.remove("pj-absorbed"));
+    content.classList.remove("oc-hero-absorb-pghead", "oc-hero-absorb-stats");
+    content.querySelectorAll(".stat-grid.oc-absorbed").forEach((g) => g.classList.remove("oc-absorbed"));
 
     if (meta.fullbleed) {
       slot.innerHTML = "";
@@ -580,24 +591,24 @@ export function createPojunShell(deps) {
     if (pgHead && !pgHead.querySelector("button, input, select, a")) pgHead.style.display = "none";
 
     slot.innerHTML =
-      '<section class="pj-hero"><div class="pj-hero-inner"><div class="pj-hero-main">' +
-        '<div class="pj-eyebrow"><i></i><span>' + esc(eyebrow) + "</span></div>" +
-        '<h1 class="pj-hero-title">' + esc(title) + "</h1>" +
-        (desc ? '<p class="pj-hero-desc">' + esc(desc) + "</p>" : "") +
-        '<div class="pj-hero-actions" id="pj-hero-actions"></div>' +
+      '<section class="oc-hero"><div class="oc-hero-inner"><div class="oc-hero-main">' +
+        '<div class="oc-eyebrow"><i></i><span>' + esc(eyebrow) + "</span></div>" +
+        '<h1 class="oc-hero-title">' + esc(title) + "</h1>" +
+        (desc ? '<p class="oc-hero-desc">' + esc(desc) + "</p>" : "") +
+        '<div class="oc-hero-actions" id="oc-hero-actions"></div>' +
       "</div>" +
-      '<div id="pj-hero-stats">' + statHtml + "</div>" +
+      '<div id="oc-hero-stats">' + statHtml + "</div>" +
       "</div></section>";
 
-    const actBox = document.getElementById("pj-hero-actions");
+    const actBox = document.getElementById("oc-hero-actions");
     if (actBox && Array.isArray(meta.actions)) {
       actBox.innerHTML = meta.actions.map((a, i) =>
-        '<button type="button" class="btn' + (a.primary ? " btn-primary" : "") + '" data-pj-act="' + i + '">' + esc(a.label) + "</button>",
+        '<button type="button" class="btn' + (a.primary ? " btn-primary" : "") + '" data-oc-act="' + i + '">' + esc(a.label) + "</button>",
       ).join("");
       actBox.onclick = (ev) => {
-        const b = ev.target.closest("[data-pj-act]");
+        const b = ev.target.closest("[data-oc-act]");
         if (!b) return;
-        const a = meta.actions[Number(b.dataset.pjAct)];
+        const a = meta.actions[Number(b.dataset.ocAct)];
         const target = a && findActionButton(content, a);
         if (target) target.click();
       };
@@ -610,12 +621,12 @@ export function createPojunShell(deps) {
   function markDelegateSources(page, content) {
     const meta = PAGE_META[page] || {};
     // 先恢复上一轮标记（防止切 Tab 后某些按钮本已重建）
-    content.querySelectorAll(".pj-delegate-src").forEach((el) => el.classList.remove("pj-delegate-src"));
+    content.querySelectorAll(".oc-delegate-src").forEach((el) => el.classList.remove("oc-delegate-src"));
     if (!Array.isArray(meta.actions)) return;
     for (const a of meta.actions) {
       if (!a.sel) continue; // 纯文本匹配可能是通用按钮，不隐藏原位置按钮
       const el = content.querySelector(a.sel);
-      if (el) el.classList.add("pj-delegate-src");
+      if (el) el.classList.add("oc-delegate-src");
     }
   }
 
@@ -624,18 +635,18 @@ export function createPojunShell(deps) {
     const meta = PAGE_META[page] || {};
     if (meta.fullbleed || meta.mode === "dash") return;
     const content = document.getElementById("content");
-    const box = document.getElementById("pj-hero-stats");
+    const box = document.getElementById("oc-hero-stats");
     if (!content || !box) return;
     // 异步加载完成后 .pg-head / stat-grid 才出现的页面，补吸收一次
-    if (!content.classList.contains("pj-hero-absorb-pghead") && content.querySelector(".pg-head") && page !== "dashboard") {
+    if (!content.classList.contains("oc-hero-absorb-pghead") && content.querySelector(".pg-head") && page !== "dashboard") {
       renderHero(page);
       return;
     }
     const stats = computeHeroStats(page, meta, content);
-    const curTiles = box.querySelectorAll(".pj-stat-tile");
+    const curTiles = box.querySelectorAll(".oc-stat-tile");
     if (stats.length && curTiles.length === Math.min(4, stats.length)) {
       stats.slice(0, 4).forEach((s, i) => {
-        const v = curTiles[i].querySelector(".pj-stat-value");
+        const v = curTiles[i].querySelector(".oc-stat-value");
         if (v && v.textContent !== (s.value || "—")) v.textContent = s.value || "—";
       });
     } else {
@@ -651,9 +662,9 @@ export function createPojunShell(deps) {
 
   function ensureDashEyebrow(content) {
     const head = content.querySelector(".dash-hero .dash-hero-head > div");
-    if (head && !head.querySelector(".pj-eyebrow")) {
+    if (head && !head.querySelector(".oc-eyebrow")) {
       const eb = document.createElement("div");
-      eb.className = "pj-eyebrow";
+      eb.className = "oc-eyebrow";
       eb.style.marginBottom = "5px";
       eb.innerHTML = '<i></i><span>SITUATION / OVERVIEW</span>';
       head.insertBefore(eb, head.firstChild);
@@ -668,13 +679,13 @@ export function createPojunShell(deps) {
     // 原视图把页签放在右对齐 flex 行（位于 pg-head 与 stat-grid 之间）：
     // 页头与统计卡被 Hero 吸收后，页签若仍右对齐会悬在半空；改为左对齐并紧贴下方主卡片。
     content.querySelectorAll(":scope > div").forEach((div) => {
-      if (div.dataset.pjtidy === "1") return;
+      if (div.dataset.ocTidy === "1") return;
       const tabsEl = div.querySelector(".tabs");
       if (!tabsEl) return;
       if ((div.style.justifyContent || "").replace(/\s+/g, "") !== "flex-end") return;
       if (div.textContent.trim().length > 60) return;
-      div.dataset.pjtidy = "1";
-      div.classList.add("pj-tidy-tabs");
+      div.dataset.ocTidy = "1";
+      div.classList.add("oc-tidy-tabs");
       div.style.justifyContent = "flex-start";
       div.style.marginBottom = "10px";
     });
@@ -685,10 +696,10 @@ export function createPojunShell(deps) {
       if (!ths.length) return;
       const cols = ths.map((t, i) => classifyHeader(t, i, ths.length));
       table.querySelectorAll("tbody tr").forEach((tr) => {
-        if (tr.dataset.pjc) return;
+        if (tr.dataset.ocCol) return;
         const tds = tr.children;
         if (!tds.length || tds[0].colSpan > 1) return;
-        tr.dataset.pjc = "1";
+        tr.dataset.ocCol = "1";
         for (let i = 0; i < tds.length; i++) {
           if (cols[i]) tds[i].classList.add(cols[i]);
         }
@@ -702,12 +713,12 @@ export function createPojunShell(deps) {
       const card = pageSize ? pageSize.closest(".card") : content.querySelector(".card");
       const body = card ? card.querySelector(":scope > .card-body") : null;
       if (pageSize && body) {
-        let pager = body.querySelector(":scope > .pj-pager");
+        let pager = body.querySelector(":scope > .oc-pager");
         const needMove = pageSize.parentElement !== pager;
         if (needMove) {
           if (!pager) {
             pager = document.createElement("div");
-            pager.className = "pj-pager";
+            pager.className = "oc-pager";
             body.appendChild(pager);
           }
           ["#t-page-size", "#t-page-prev", "#t-page-info", "#t-page-next"].forEach((sel) => {
@@ -732,7 +743,7 @@ export function createPojunShell(deps) {
   }
 
   function clearHero() {
-    const slot = document.getElementById("pj-hero-slot");
+    const slot = document.getElementById("oc-hero-slot");
     if (slot) slot.innerHTML = "";
   }
 
@@ -753,15 +764,15 @@ export function createPojunShell(deps) {
     const themeBtn = document.getElementById("btn-theme");
     if (themeBtn) themeBtn.onclick = () => handlers.onTheme();
 
-    const searchBtn = document.getElementById("pj-search-btn");
+    const searchBtn = document.getElementById("oc-search-btn");
     if (searchBtn) searchBtn.onclick = () => handlers.onOpenSearch("");
 
-    const statusBar = document.getElementById("pj-statusbar");
+    const statusBar = document.getElementById("oc-statusbar");
     if (statusBar) statusBar.onclick = () => { location.hash = hasPerm("monitor:server:list") ? "#/server" : "#/settings"; };
 
     // 面包屑与更多下拉
-    const crumbBtn = document.getElementById("pj-crumb-btn");
-    const crumbMenu = document.getElementById("pj-crumb-menu");
+    const crumbBtn = document.getElementById("oc-crumb-btn");
+    const crumbMenu = document.getElementById("oc-crumb-menu");
     if (crumbBtn && crumbMenu) {
       crumbBtn.onclick = (ev) => {
         ev.stopPropagation();
@@ -773,8 +784,8 @@ export function createPojunShell(deps) {
       };
       crumbMenu.onclick = (ev) => { if (ev.target.closest("a")) closeDropdowns(); };
     }
-    const moreBtn = document.getElementById("pj-subnav-more");
-    const moreMenu = document.getElementById("pj-more-menu");
+    const moreBtn = document.getElementById("oc-subnav-more");
+    const moreMenu = document.getElementById("oc-more-menu");
     if (moreBtn && moreMenu) {
       moreBtn.onclick = (ev) => {
         ev.stopPropagation();
@@ -786,7 +797,7 @@ export function createPojunShell(deps) {
     }
 
     // 子导航横向滚轮支持（仅溢出时拦截纵向滚轮）
-    const sub = document.getElementById("pj-subnav");
+    const sub = document.getElementById("oc-subnav");
     if (sub) {
       sub.addEventListener("wheel", (ev) => {
         if (sub.scrollWidth <= sub.clientWidth + 1) return;
@@ -797,8 +808,8 @@ export function createPojunShell(deps) {
     }
 
     // 通知铃铛与待办弹层
-    const bellBtn = document.getElementById("pj-bell-btn");
-    const bellPop = document.getElementById("pj-bell-pop");
+    const bellBtn = document.getElementById("oc-bell-btn");
+    const bellPop = document.getElementById("oc-bell-pop");
     if (bellBtn && bellPop) {
       bellBtn.onclick = (ev) => {
         ev.stopPropagation();
@@ -854,31 +865,31 @@ export function createPojunShell(deps) {
         else if (act === "mfa") handlers.onMfa();
         else if (act === "revoke") handlers.onRevoke();
         else if (act === "density") {
-          const cur = document.documentElement.dataset.pjDensity === "compact" ? "" : "compact";
-          if (cur) document.documentElement.dataset.pjDensity = cur;
-          else delete document.documentElement.dataset.pjDensity;
-          localStorage.setItem("ruoyi_pj_density", cur);
+          const cur = document.documentElement.dataset.ocDensity === "compact" ? "" : "compact";
+          if (cur) document.documentElement.dataset.ocDensity = cur;
+          else delete document.documentElement.dataset.ocDensity;
+          localStorage.setItem("ruoyi_oc_density", cur);
           deps.toast && deps.toast(cur ? "已切换为紧凑表格密度" : "已恢复舒适表格密度");
         }
       };
     }
-    const savedDensity = localStorage.getItem("ruoyi_pj_density");
-    if (savedDensity === "compact") document.documentElement.dataset.pjDensity = "compact";
+    const savedDensity = localStorage.getItem("ruoyi_oc_density");
+    if (savedDensity === "compact") document.documentElement.dataset.ocDensity = "compact";
   }
 
   let noticesLoaded = false;
   async function loadNoticesOnce(force = false) {
-    const list = document.getElementById("pj-notice-list");
+    const list = document.getElementById("oc-notice-list");
     if (!list || (noticesLoaded && !force)) return;
     list.innerHTML = '<div style="padding:12px 10px;font-size:12px;color:var(--muted)">加载公告中…</div>';
     try {
       const r = await api("/system/notice/list?pageNum=1&pageSize=5");
       const rows = r.rows || (r.data && r.data.rows) || [];
-      const pop = document.getElementById("pj-bell-pop");
+      const pop = document.getElementById("oc-bell-pop");
       if (pop) pop.__notices = rows;
       noticesLoaded = true;
       list.innerHTML = rows.length
-        ? rows.map((n, i) => '<button type="button" class="pj-notice-item" data-notice-idx="' + i + '"><b>' + esc(n.noticeTitle || "公告") + '</b><span>' + esc(n.createTime || "") + " · " + esc(String(n.remark || "系统")) + "</span></button>").join("")
+        ? rows.map((n, i) => '<button type="button" class="oc-notice-item" data-notice-idx="' + i + '"><b>' + esc(n.noticeTitle || "公告") + '</b><span>' + esc(n.createTime || "") + " · " + esc(String(n.remark || "系统")) + "</span></button>").join("")
         : '<div style="padding:14px 10px;font-size:12px;color:var(--muted)">暂无公告</div>';
     } catch (e) {
       list.innerHTML = '<div style="padding:12px 10px;font-size:12px;color:var(--muted)">公告接口暂不可用，可直接查看上方待办</div>';
@@ -889,6 +900,11 @@ export function createPojunShell(deps) {
     startPolling();
   }
 
+  function setTheme(t) {
+    const b = document.getElementById("btn-theme");
+    if (b) b.innerHTML = iconSvg(t === "dark" ? "sun" : "moon");
+  }
+
   return {
     shellHTML,
     bindShellEvents,
@@ -897,6 +913,7 @@ export function createPojunShell(deps) {
     clearHero,
     cleanup,
     bootChrome,
+    setTheme,
     refreshSidebar: loadSidebarInfo,
   };
 }

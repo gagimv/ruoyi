@@ -15,7 +15,7 @@ test("index.html provides skip link, live region and noscript fallback", () => {
 
 test("app.js adds dialog semantics, focus management and aria-current", () => {
   const app = fs.readFileSync(path.join(pub, "app.js"), "utf8");
-  const shell = fs.readFileSync(path.join(pub, "pojun-shell.js"), "utf8");
+  const shell = fs.readFileSync(path.join(pub, "console-shell.js"), "utf8");
   assert.match(app, /role="dialog" aria-modal="true" aria-labelledby="modal-title"/);
   assert.match(app, /Escape.*closeModal|ev\.key === "Escape"/);
   assert.match(shell, /setAttribute\("aria-current", "page"\)/);
