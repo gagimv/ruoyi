@@ -533,11 +533,42 @@ async fn system_crud_and_monitor_endpoints_work() {
         assert!(no_digit(ip), "logininfor ipaddr not masked: {row}");
     }
     let srv_text = srv.to_string();
-    for leaked in ["127.0.0.1", "0.0.0.0", "8080", "5432"] {
+    // IP 字面量对整包检查；端口子串仅对非纯容量计数字符串值检查，避免磁盘字节数随机含 "8080" 误伤
+    for leaked in ["127.0.0.1", "0.0.0.0"] {
         assert!(
             !srv_text.contains(leaked),
             "server response leaks {leaked}: {srv_text}"
         );
+    }
+    fn collect_non_numeric_strings<'a>(v: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+        match v {
+            serde_json::Value::String(s) => {
+                if !s.chars().all(|c| c.is_ascii_digit()) {
+                    out.push(s.as_str());
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                for item in arr {
+                    collect_non_numeric_strings(item, out);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for item in map.values() {
+                    collect_non_numeric_strings(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut srv_strs = Vec::new();
+    collect_non_numeric_strings(&srv, &mut srv_strs);
+    for sv in &srv_strs {
+        for leaked in ["8080", "5432"] {
+            assert!(
+                !sv.contains(leaked),
+                "server string field leaks {leaked}: {sv} in {srv_text}"
+            );
+        }
     }
     let computer_ip = srv["sys"]["computerIp"].as_str().unwrap_or("");
     assert!(no_digit(computer_ip), "computerIp not masked: {srv}");
