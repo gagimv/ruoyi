@@ -1,19 +1,18 @@
 //! 文件与工具接口：`/common/upload` `/common/uploads` `/common/download` `/common/download/resource`
 //! 手动解析 multipart/form-data（避免额外依赖），上传文件落到数据目录 `upload/YYYY/MM/DD/`。
-
-use crate::auth::{CurrentUser, require};
+use crate::auth::CurrentUser;
 use crate::state::AppState;
-use crate::util::{ApiResp, body_str, db_err, json_ok};
+use crate::util::{ApiResp, json_ok};
+use axum::Extension;
 use axum::body::Bytes;
 use axum::extract::{Query, State};
 use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE, HOST};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::{Extension, Json};
 use ruoyi_core::response::{ApiError, RuoYi};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub(crate) struct MultipartPart {
     pub(crate) name: String,
@@ -213,54 +212,50 @@ pub async fn uploads(
     ))
 }
 
-fn safe_join(base: &Path, rel: &str) -> Option<PathBuf> {
-    let rel = rel.trim().trim_start_matches('/').replace('\\', "/");
-    if rel.is_empty() || rel.contains("..") || rel.starts_with("upload/") && rel.contains(':') {
-        return None;
-    }
-    let path = base.join(&rel);
-    let base_canon = base.canonicalize().unwrap_or_else(|_| base.to_path_buf());
-    let path_canon = path.canonicalize().ok()?;
-    if path_canon.starts_with(&base_canon) {
-        Some(path_canon)
-    } else {
-        None
-    }
-}
-
-fn file_download(state: &AppState, file_name: &str, delete: bool) -> Result<Response, ApiError> {
-    if file_name.contains("..") {
+async fn file_download(
+    state: &AppState,
+    file_name: &str,
+    _delete: bool,
+) -> Result<Response, ApiError> {
+    let clean = file_name.trim().replace('\\', "/");
+    if clean.is_empty() || clean.contains("..") || clean.contains(':') {
         return Err(ApiError::bad_request("非法的文件路径"));
     }
-    let candidates = [
-        state.config.data_dir.join("upload").join(file_name),
-        state.config.data_dir.join(file_name),
-        PathBuf::from(file_name),
-    ];
-    let mut found: Option<PathBuf> = None;
-    for c in candidates {
-        if c.is_file() {
-            if let Some(p) = safe_join(
-                c.parent().unwrap_or(Path::new(".")),
-                c.file_name().and_then(|n| n.to_str()).unwrap_or(""),
-            ) {
-                found = Some(p);
-                break;
-            }
-        }
-    }
-    let Some(path) = found else {
-        return Err(ApiError::not_found("文件不存在"));
+    let rel_under_root = clean.trim_start_matches('/');
+    // 仅允许平台上传目录内的文件：upload/... 直接挂到 data_dir，其余裸文件名挂到 data_dir/upload。
+    let rel = if rel_under_root.starts_with("upload/") {
+        rel_under_root.to_string()
+    } else {
+        format!("upload/{rel_under_root}")
     };
-    let data = std::fs::read(&path).map_err(|e| ApiError::error(format!("读取文件失败: {e}")))?;
-    let name = path
+    let root = state.config.data_dir.join("upload");
+    let root_canon = root
+        .canonicalize()
+        .map_err(|_| ApiError::not_found("文件不存在"))?;
+    let candidate = state.config.data_dir.join(&rel);
+    let path = candidate
+        .canonicalize()
+        .map_err(|_| ApiError::not_found("文件不存在"))?;
+    if !path.starts_with(&root_canon) || !path.is_file() {
+        return Err(ApiError::not_found("文件不存在"));
+    }
+    let data = tokio::fs::read(&path)
+        .await
+        .map_err(|e| ApiError::error(format!("读取文件失败: {e}")))?;
+    let name_raw = path
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("download.bin")
-        .to_string();
-    if delete {
-        let _ = std::fs::remove_file(&path);
-    }
+        .unwrap_or("download.bin");
+    let name: String = name_raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
     let mime = mime_guess::from_path(&name)
         .first_or_octet_stream()
         .to_string();
@@ -278,25 +273,14 @@ fn file_download(state: &AppState, file_name: &str, delete: bool) -> Result<Resp
         .into_response())
 }
 
-/// GET /common/download?fileName=...&delete=false
+/// GET /common/download?fileName=...
 pub async fn download(
     State(state): State<AppState>,
     Extension(_user): Extension<CurrentUser>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
     let file_name = q.get("fileName").cloned().unwrap_or_default();
-    let delete = q.get("delete").map(|v| v == "true").unwrap_or(false);
-    if !file_name.contains("..") {
-        let clean = file_name.trim_start_matches('/');
-        let up_rel = if clean.starts_with("upload/") {
-            clean.to_string()
-        } else {
-            format!("upload/{clean}")
-        };
-        let _ = crate::hf_persist::ensure_rel(&state, &up_rel).await;
-        let _ = crate::hf_persist::ensure_rel(&state, clean).await;
-    }
-    file_download(&state, &file_name, delete)
+    file_download(&state, &file_name, false).await
 }
 
 /// GET /common/download/resource?resource=...
@@ -310,50 +294,5 @@ pub async fn download_resource(
         .or_else(|| q.get("fileName"))
         .cloned()
         .unwrap_or_default();
-    if !file_name.contains("..") {
-        let clean = file_name.trim_start_matches('/');
-        let up_rel = if clean.starts_with("upload/") {
-            clean.to_string()
-        } else {
-            format!("upload/{clean}")
-        };
-        let _ = crate::hf_persist::ensure_rel(&state, &up_rel).await;
-        let _ = crate::hf_persist::ensure_rel(&state, clean).await;
-    }
-    file_download(&state, &file_name, false)
-}
-
-#[allow(dead_code)]
-fn _unused(body: &Value) -> String {
-    body_str(body, "k")
-}
-
-#[allow(dead_code)]
-fn _unused2(state: &AppState) -> Result<(), ApiError> {
-    state
-        .db
-        .count("sys_config", "", &[])
-        .map_err(db_err)
-        .map(|_| ())
-}
-
-#[allow(dead_code)]
-fn _unused3(Json(_v): Json<Value>) {}
-
-#[allow(dead_code)]
-fn _unused4() -> Result<(), ApiError> {
-    require(
-        &CurrentUser {
-            user_id: 0,
-            user_name: String::new(),
-            nick_name: String::new(),
-            dept_id: 0,
-            dept_name: String::new(),
-            token_id: String::new(),
-            roles: vec![],
-            permissions: vec![],
-            admin: false,
-        },
-        "x",
-    )
+    file_download(&state, &file_name, false).await
 }

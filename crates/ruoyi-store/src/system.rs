@@ -1,6 +1,6 @@
 //! 若依系统表 CRUD：用户、角色、菜单、部门、岗位、字典、参数、公告、日志、定时任务、代码生成。
 
-use crate::db::{Db, StoreError, parse_ids};
+use crate::db::{Db, StoreError};
 use ruoyi_core::crypto::hash_password;
 use ruoyi_core::query::PageQuery;
 use ruoyi_core::time::now_string;
@@ -167,17 +167,6 @@ impl Db {
             "SELECT user_id AS userId, user_name AS userName, nick_name AS nickName, password, status, dept_id AS deptId, del_flag AS delFlag FROM sys_user WHERE user_name = ?",
             &[json!(user_name)],
         )
-    }
-
-    pub fn get_user_by_name(&self, user_name: &str) -> Result<Option<Value>, StoreError> {
-        let row = self.query_one(
-            "SELECT user_id AS userId FROM sys_user WHERE user_name = ? AND del_flag = '0'",
-            &[json!(user_name)],
-        )?;
-        match row.and_then(|r| r.get("userId").and_then(|x| x.as_i64())) {
-            Some(id) => self.get_user(id),
-            None => Ok(None),
-        }
     }
 
     pub fn create_user(&self, data: &Value, actor: &str) -> Result<i64, StoreError> {
@@ -1903,9 +1892,4 @@ fn camel_ident(s: &str) -> String {
         }
     }
     out
-}
-
-/// 将若依 `1,2,3` 形式的路径参数转成 id 列表（供 handler 复用）。
-pub fn ids_from_path(raw: &str) -> Vec<i64> {
-    parse_ids(raw)
 }

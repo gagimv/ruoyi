@@ -151,11 +151,6 @@ pub fn sanitize_command(command: &str) -> String {
     }
 }
 
-/// 隔离区约定目录（不可信下载/解包产物统一放这里，执行前应人工确认）。
-pub fn quarantine_dir(task_id: i64) -> String {
-    format!("tasks/{task_id}/quarantine")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

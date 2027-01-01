@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use ruoyi_core::response::RuoYi;
 
-use crate::auth::CurrentUser;
+use crate::auth::{CurrentUser, require};
 use crate::llm_knowledge as k;
 use crate::state::AppState;
 use crate::util::{ApiResp, body_str, json_ok};
@@ -72,6 +72,16 @@ struct FetchReq {
 
 /// 解析请求体（兼容 camelCase / snake_case），并用 profileId 兜底 Key/UA/代理等
 /// （对齐 decodeModelsReq：表单输入优先，其次取已存配置）。
+/// 目标端点一致性判断：请求未显式指定 base_url（沿用库内地址）或与库内 base_url 一致时返回 true。
+fn same_endpoint(requested_base: &str, profile_base: &str) -> bool {
+    let r = requested_base.trim().trim_end_matches('/');
+    if r.is_empty() {
+        return true;
+    }
+    let p = profile_base.trim().trim_end_matches('/');
+    !p.is_empty() && r.eq_ignore_ascii_case(p)
+}
+
 fn parse_fetch_req(state: &AppState, body: &Value) -> FetchReq {
     let mut r = FetchReq {
         format: first_str(body, &["format", "provider"]),
@@ -94,7 +104,9 @@ fn parse_fetch_req(state: &AppState, body: &Value) -> FetchReq {
         .unwrap_or(0);
     if pid > 0 {
         if let Ok(Some(p)) = state.db.get_llm_profile(pid) {
-            if r.api_key.is_empty() {
+            // 防凭据外带：仅当目标地址仍为该配置自身的 Base URL（或未指定而沿用库内地址）时才复用库中 Key；
+            // 一旦调用方改用其它 baseUrl，绝不把库中明文 Key 发往外部地址。
+            if r.api_key.is_empty() && same_endpoint(&r.base_url, &p.base_url) {
                 r.api_key = crate::secret::decrypt(&state.config, &p.api_key);
             }
             if r.user_agent.is_empty() {
@@ -138,9 +150,10 @@ fn build_client(proxy: &str, timeout_secs: u64) -> Result<reqwest::Client, Strin
 /// POST /business/llm/models — 在线拉取模型列表，失败回退厂商预置（对齐 pgListModels / fetchProviderModels）。
 pub async fn llm_models(
     State(state): State<AppState>,
-    Extension(_user): Extension<CurrentUser>,
+    Extension(user): Extension<CurrentUser>,
     Json(body): Json<Value>,
 ) -> ApiResp {
+    require(&user, "business:task:query")?;
     let req = parse_fetch_req(&state, &body);
     let fallback = k::preset_models(&req.preset_id);
     let key = req.api_key.trim();
@@ -187,9 +200,10 @@ pub async fn llm_models(
 /// POST /business/llm/check — 连通分诊（拉模型列表 + 错误分类讲人话，对齐 llmCheck）。
 pub async fn llm_check(
     State(state): State<AppState>,
-    Extension(_user): Extension<CurrentUser>,
+    Extension(user): Extension<CurrentUser>,
     Json(body): Json<Value>,
 ) -> ApiResp {
+    require(&user, "business:task:query")?;
     let req = parse_fetch_req(&state, &body);
     let key = req.api_key.trim();
     if key.is_empty() {
@@ -347,9 +361,10 @@ async fn probe_chat(
 /// 纯只读，不发写库；最多 4 组模型探测 + 2 组 chat 实测，返回最佳组合供前端一键修正。
 pub async fn llm_probe(
     State(state): State<AppState>,
-    Extension(_user): Extension<CurrentUser>,
+    Extension(user): Extension<CurrentUser>,
     Json(body): Json<Value>,
 ) -> ApiResp {
+    require(&user, "business:task:query")?;
     let req = parse_fetch_req(&state, &body);
     let key = req.api_key.trim().to_string();
     let model = body_str(&body, "model");
@@ -511,4 +526,27 @@ pub async fn llm_probe(
         "suggestion": suggestion,
         "model": model,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_endpoint;
+
+    #[test]
+    fn profile_key_never_sent_to_overridden_base_url() {
+        assert!(same_endpoint("", "https://api.example.com/v1"));
+        assert!(same_endpoint(
+            "https://api.example.com/v1/",
+            "https://api.example.com/v1"
+        ));
+        assert!(same_endpoint(
+            "HTTPS://API.EXAMPLE.COM/v1",
+            "https://api.example.com/v1"
+        ));
+        assert!(!same_endpoint(
+            "http://attacker.local/v1",
+            "https://api.example.com/v1"
+        ));
+        assert!(!same_endpoint("http://attacker.local/v1", ""));
+    }
 }

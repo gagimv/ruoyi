@@ -2,7 +2,7 @@
 //! JSON / JSONL / CSV / TSV / 纯文本 → 结构化预览；`.gz` 自动解包；`.zip` 列出条目清单。
 //! 限额：读入 ≤20MB、表格最多 100 行、文本最多 200 行、单值最多 300 字符，超出标记 truncated，原文仍可下载。
 
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::io::Read;
 
 pub const MAX_BYTES: usize = 20 << 20;
@@ -403,10 +403,6 @@ pub fn build_response(
     }
     res
 }
-
-/// 供对象存储/zip 导出等场景复用的 JSON 对象转 Map（避免 dead_code 警告）。
-#[allow(dead_code)]
-fn _unused(_: Map<String, Value>) {}
 
 #[cfg(test)]
 mod tests {

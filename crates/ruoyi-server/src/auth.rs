@@ -8,7 +8,6 @@ use axum::response::{IntoResponse, Response};
 use ruoyi_core::crypto::{JwtClaims, jwt_decode};
 use ruoyi_core::response::ApiError;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
 
 /// 当前登录用户（由认证中间件注入请求扩展）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -183,15 +182,6 @@ pub async fn auth_middleware(
         }
         Err(e) => e.into_response(),
     }
-}
-
-/// 校验权限集合是否覆盖（供测试使用）。
-pub fn missing_perms(user: &CurrentUser, required: &[&str]) -> Vec<String> {
-    let set: HashSet<&str> = required.iter().copied().collect();
-    set.into_iter()
-        .filter(|p| !user.has_perm(p))
-        .map(|p| p.to_string())
-        .collect()
 }
 
 #[cfg(test)]

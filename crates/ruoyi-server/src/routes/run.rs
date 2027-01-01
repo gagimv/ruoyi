@@ -15,11 +15,9 @@ use ruoyi_domain::{
     Asset, Evidence, Finding, HarnessRun, Intent, ReportRecord, Task, TokenUsageRecord, fingerprint,
 };
 use ruoyi_harness::{
-    BashExecutor, ExecutableDecisionGraph, HarnessRuntime, MockBashExecutor, MockProvider,
-    ModelProvider, OpenAiCompatProvider, RunOptions, TokenLedger, ToolExecutor,
-    build_pentest_harness_graph,
+    BashExecutor, HarnessRuntime, MockBashExecutor, MockProvider, ModelProvider,
+    OpenAiCompatProvider, RunOptions, ToolExecutor,
 };
-use ruoyi_store::db::Db;
 use serde_json::{Value, json};
 
 /// POST /business/task/{taskId}/run
@@ -533,27 +531,4 @@ pub(crate) fn finalize_intents_and_goals(
         }
     }
     Ok(())
-}
-
-/// 便捷函数：在测试中直接运行一个任务的完整流水线。
-pub async fn run_task_for_test(
-    db: Db,
-    task: &Task,
-    state_config: ruoyi_core::config::AppConfig,
-    tier: Tier,
-    model: &str,
-) -> Result<Value, ApiError> {
-    let state = AppState::new(db, state_config);
-    execute_task_pipeline(&state, task, "tester", "mock", tier, model).await
-}
-
-#[allow(dead_code)]
-fn _unused(graph: ExecutableDecisionGraph, ledger: TokenLedger) -> Value {
-    let _ = (
-        graph,
-        ledger,
-        build_pentest_harness_graph(),
-        serde_json::to_value(()),
-    );
-    Value::Null
 }

@@ -235,8 +235,8 @@ export function registerAgentViews(ctx) {
       close: () => humanUI.closeSheet(true),
       tradd: async () => { try { await api(`/business/agents/${encodeURIComponent(key)}/triggers`, { method: "POST", body: { name: $("#t-name").value.trim(), kind: $("#t-kind").value, conditionExpr: $("#t-cond").value.trim(), actionTemplate: $("#t-action").value.trim(), priority: 0 } }); toast("触发器已新增"); detail.triggers = (await api(`/business/agents/${encodeURIComponent(key)}/triggers`)).data || []; humanUI.rerender(); } catch (e) { toast("新增失败：" + e.message, "err"); } },
       tredit: (_e, el) => editTrigger(el.dataset.id),
-      trtoggle: async (_e, el) => { try { await api(`/business/agents/${encodeURIComponent(key)}/triggers/${el.dataset.id}/toggle`, { method: "PUT" }); detail.triggers = (await api(`/business/agents/${encodeURIComponent(key)}/triggers`)).data || []; humanUI.rerender(); } catch (e) { toast("操作失败：" + e.message, "err"); } },
-      trdel: async (_e, el) => { if (!confirm("确认删除该触发器？")) return; try { await api(`/business/agents/${encodeURIComponent(key)}/triggers/${el.dataset.id}`, { method: "DELETE" }); detail.triggers = (await api(`/business/agents/${encodeURIComponent(key)}/triggers`)).data || []; humanUI.rerender(); } catch (e) { toast("删除失败：" + e.message, "err"); } },
+      trtoggle: async (_e, el) => { try { const cur = (detail.triggers || []).find((t) => String(t.triggerId ?? t.id) === String(el.dataset.id)); const nextOn = !(cur && (cur.enabled === true || cur.enabled === 1 || cur.enabled === "1")); await api(`/business/triggers/${encodeURIComponent(el.dataset.id)}`, { method: "PUT", body: { enabled: nextOn } }); detail.triggers = (await api(`/business/agents/${encodeURIComponent(key)}/triggers`)).data || []; humanUI.rerender(); } catch (e) { toast("操作失败：" + e.message, "err"); } },
+      trdel: async (_e, el) => { if (!confirm("确认删除该触发器？")) return; try { await api(`/business/triggers/${encodeURIComponent(el.dataset.id)}`, { method: "DELETE" }); detail.triggers = (await api(`/business/agents/${encodeURIComponent(key)}/triggers`)).data || []; humanUI.rerender(); } catch (e) { toast("删除失败：" + e.message, "err"); } },
       ovadd: async () => { try { await api(`/business/agents/${encodeURIComponent(key)}/llm-overrides`, { method: "POST", body: { profileId: Number($("#ov-pid").value) || 0, effort: $("#ov-effort").value.trim(), prompt: $("#ov-prompt").value.trim() } }); toast("覆盖已保存"); detail.route = (await api(`/business/agents/${encodeURIComponent(key)}/llm-route`)).data || {}; humanUI.rerender(); } catch (e) { toast("保存失败：" + e.message, "err"); } },
       ovdel: async (_e, el) => { if (!confirm("确认删除该覆盖？")) return; try { await api(`/business/agents/${encodeURIComponent(key)}/llm-overrides/${el.dataset.id}`, { method: "DELETE" }); detail.route = (await api(`/business/agents/${encodeURIComponent(key)}/llm-route`)).data || {}; humanUI.rerender(); } catch (e) { toast("删除失败：" + e.message, "err"); } },
     };
@@ -249,7 +249,7 @@ export function registerAgentViews(ctx) {
       const cond = prompt("条件（关键词，逗号=AND，!排除）", t.conditionExpr || "");
       if (cond === null) return;
       try {
-        await api(`/business/agents/${encodeURIComponent(key)}/triggers/${id}`, { method: "PUT", body: { name, conditionExpr: cond, kind: t.kind, actionTemplate: t.actionTemplate, priority: t.priority, enabled: t.enabled } });
+        await api(`/business/triggers/${encodeURIComponent(id)}`, { method: "PUT", body: { name, conditionExpr: cond, kind: t.kind, actionTemplate: t.actionTemplate, priority: t.priority, enabled: t.enabled } });
         toast("已更新"); detail.triggers = (await api(`/business/agents/${encodeURIComponent(key)}/triggers`)).data || []; humanUI.rerender();
       } catch (e) { toast("更新失败：" + e.message, "err"); }
     }

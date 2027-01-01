@@ -9,7 +9,7 @@ use crate::util::{
 use axum::extract::{Path, Query, Request, State};
 use axum::http::Method;
 use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use axum::{Extension, Json};
 use regex::Regex;
 use ruoyi_core::query::PageQuery;
@@ -798,9 +798,4 @@ pub async fn cache_clear_all(
     state.tokens.clear();
     state.captcha.clear();
     json_ok(RuoYi::ok_msg("清理成功"))
-}
-
-#[allow(dead_code)]
-fn _unused() -> Response {
-    ().into_response()
 }

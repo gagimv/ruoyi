@@ -147,15 +147,6 @@ pub fn check_asset(
     check(rules, task_id, &["asset", "scope"], asset)
 }
 
-/// 检查工具名（`rule_kind=tool_name`，正则/通配匹配工具名本身）。
-pub fn check_tool_name(
-    rules: &[InterceptRule],
-    task_id: Option<i64>,
-    tool_name: &str,
-) -> InterceptDecision {
-    check(rules, task_id, &["tool_name"], tool_name)
-}
-
 /// 不可信工具输出隔离：统一委托 `ruoyi_core::quarantine::quarantine_tool_output`
 /// （幂等单次包裹 + 21 条正则信号风险分级 + 中文注入词 + 特殊 token/Unicode Tag 清洗 + 防闭合逃逸）。
 pub fn wrap_untrusted(tool: &str, content: &str) -> String {

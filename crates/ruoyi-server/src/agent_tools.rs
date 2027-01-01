@@ -12,7 +12,6 @@ use crate::routes::tools::{
     scope_guard_paced,
 };
 use crate::state::AppState;
-use crate::util::db_err;
 use async_trait::async_trait;
 use regex::Regex;
 use ruoyi_core::crypto::sha256_hex;
@@ -649,25 +648,6 @@ fn spec_name(spec: &Value) -> &str {
     spec.pointer("/function/name")
         .and_then(|v| v.as_str())
         .unwrap_or("")
-}
-
-/// 按可见性上限裁剪工具集（`RUOYI_TOOL_VISIBILITY_LIMIT` 默认 0=关闭，全量可见）。
-/// 修复：当 limit 落在 `search_tools` 原本位置（第 49 个）之后时不再重复追加 `search_tools`。
-pub fn visible_tool_specs() -> Vec<Value> {
-    let all = domain_tool_specs();
-    let limit = std::env::var("RUOYI_TOOL_VISIBILITY_LIMIT")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0);
-    if !crate::agent_contract::visible_limit_active(limit, all.len()) {
-        return all;
-    }
-    let mut core: Vec<Value> = all.iter().take(limit).cloned().collect();
-    let in_prefix = core.iter().any(|s| spec_name(s) == "search_tools");
-    if crate::agent_contract::visible_needs_search_tools(limit, all.len(), in_prefix) {
-        core.push(search_tools_spec());
-    }
-    core
 }
 
 fn shell_quote(s: &str) -> String {
@@ -6412,12 +6392,6 @@ impl AgentToolExecutor {
             }
         }
     }
-}
-
-#[allow(dead_code)]
-fn _unused(_: Arc<AppState>) -> Result<(), ruoyi_core::response::ApiError> {
-    let _ = db_err;
-    Ok(())
 }
 
 #[cfg(test)]

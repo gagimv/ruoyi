@@ -47,13 +47,6 @@ const REPORT_COLS: &str = "report_id AS reportId, task_id AS taskId, title, cont
 const BABEL_COLS: &str = "message_id AS messageId, task_id AS taskId, sender, receiver, channel, tier, envelope, content, audit_passed AS auditPassed, create_time AS createTime";
 const USAGE_COLS: &str = "usage_id AS usageId, task_id AS taskId, agent, model, prompt_tokens AS promptTokens, completion_tokens AS completionTokens, total_tokens AS totalTokens, saved_tokens AS savedTokens, create_time AS createTime";
 
-fn sv(v: &Value, k: &str) -> String {
-    v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string()
-}
-fn iv(v: &Value, k: &str) -> i64 {
-    v.get(k).and_then(|x| x.as_i64()).unwrap_or(0)
-}
-
 impl Db {
     // ==================== 任务 ====================
     pub fn list_tasks(&self, page: &PageQuery) -> Result<(Vec<Task>, i64), StoreError> {
@@ -125,16 +118,6 @@ impl Db {
             .map(|r| decode_model::<Task>(r, &[]))
             .collect::<Result<Vec<_>, _>>()?;
         Ok((items, total))
-    }
-
-    pub fn list_all_tasks(&self) -> Result<Vec<Task>, StoreError> {
-        let rows = self.query_json(
-            &format!("SELECT {TASK_COLS} FROM biz_task ORDER BY task_id DESC"),
-            &[],
-        )?;
-        rows.into_iter()
-            .map(|r| decode_model::<Task>(r, &[]))
-            .collect()
     }
 
     pub fn get_task(&self, task_id: i64) -> Result<Option<Task>, StoreError> {
@@ -849,17 +832,6 @@ impl Db {
             .collect()
     }
 
-    pub fn get_evidence(&self, evidence_id: i64) -> Result<Option<Evidence>, StoreError> {
-        let row = self.query_one(
-            &format!("SELECT {EVIDENCE_COLS} FROM biz_evidence WHERE evidence_id = ?"),
-            &[json!(evidence_id)],
-        )?;
-        match row {
-            Some(r) => Ok(Some(decode_model::<Evidence>(r, &[])?)),
-            None => Ok(None),
-        }
-    }
-
     pub fn create_evidence(&self, e: &Evidence) -> Result<i64, StoreError> {
         self.insert(
             "biz_evidence",
@@ -1009,16 +981,6 @@ impl Db {
             Some(tid) => self.query_json(&format!("SELECT {RULE_COLS} FROM biz_intercept_rule WHERE task_id IS NULL OR task_id = ? ORDER BY rule_id ASC"), &[json!(tid)])?,
             None => self.query_json(&format!("SELECT {RULE_COLS} FROM biz_intercept_rule WHERE task_id IS NULL ORDER BY rule_id ASC"), &[])?,
         };
-        rows.into_iter()
-            .map(|r| decode_model::<InterceptRule>(r, &[]))
-            .collect()
-    }
-
-    pub fn list_all_rules(&self) -> Result<Vec<InterceptRule>, StoreError> {
-        let rows = self.query_json(
-            &format!("SELECT {RULE_COLS} FROM biz_intercept_rule ORDER BY rule_id ASC"),
-            &[],
-        )?;
         rows.into_iter()
             .map(|r| decode_model::<InterceptRule>(r, &[]))
             .collect()
@@ -1211,16 +1173,6 @@ impl Db {
             p.api_key = mask_secret(&p.api_key);
         }
         Ok(out)
-    }
-
-    pub fn list_llm_profiles_raw(&self) -> Result<Vec<LlmProfile>, StoreError> {
-        let rows = self.query_json(
-            &format!("SELECT {LLM_COLS} FROM biz_llm_profile ORDER BY profile_id ASC"),
-            &[],
-        )?;
-        rows.into_iter()
-            .map(|r| decode_model::<LlmProfile>(r, &[]))
-            .collect()
     }
 
     pub fn get_llm_profile(&self, profile_id: i64) -> Result<Option<LlmProfile>, StoreError> {
@@ -1429,20 +1381,6 @@ impl Db {
         rows.into_iter()
             .map(|r| decode_model::<ConversationMessage>(r, &["envelope"]))
             .collect()
-    }
-
-    pub fn get_conversation_message(
-        &self,
-        message_id: i64,
-    ) -> Result<Option<ConversationMessage>, StoreError> {
-        let row = self.query_one(
-            &format!("SELECT {CONVMSG_COLS} FROM biz_conversation_message WHERE message_id = ?"),
-            &[json!(message_id)],
-        )?;
-        match row {
-            Some(r) => Ok(Some(decode_model::<ConversationMessage>(r, &["envelope"])?)),
-            None => Ok(None),
-        }
     }
 
     pub fn create_conversation_message(&self, m: &ConversationMessage) -> Result<i64, StoreError> {
@@ -1838,9 +1776,4 @@ fn mask_secret(s: &str) -> String {
     let head: String = chars.iter().take(4).collect();
     let tail: String = chars.iter().skip(chars.len() - 4).collect();
     format!("{head}****{tail}")
-}
-
-#[allow(dead_code)]
-fn _unused_helpers(v: &Value) -> (String, i64) {
-    (sv(v, "k"), iv(v, "k"))
 }

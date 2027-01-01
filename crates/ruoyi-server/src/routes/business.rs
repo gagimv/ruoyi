@@ -3,14 +3,13 @@
 use crate::auth::{CurrentUser, require};
 use crate::routes::common::parse_multipart;
 use crate::state::AppState;
-use crate::util::{ApiResp, body_i64, body_str, csv_response, db_err, json_ok, ok_msg};
+use crate::util::{ApiResp, body_i64, body_str, csv_response, db_err, json_ok};
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::http::StatusCode;
 use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
-use ruoyi_babeltele::channel::Channel;
 use ruoyi_core::query::PageQuery;
 use ruoyi_core::response::{ApiError, RuoYi};
 use ruoyi_core::time::now_string;
@@ -1994,9 +1993,4 @@ pub async fn intercept_check(
     json_ok(RuoYi::ok_data(
         serde_json::to_value(decision).unwrap_or(Value::Null),
     ))
-}
-
-#[allow(dead_code)]
-fn _unused(_: Channel, _: fn() -> Value) {
-    let _ = ok_msg("");
 }

@@ -3,7 +3,7 @@
 use crate::auth::{CurrentUser, require};
 use crate::routes::auth::verify_old_password;
 use crate::state::AppState;
-use crate::util::{ApiResp, body_i64, body_str, csv_response, db_err, json_ok, ok_msg};
+use crate::util::{ApiResp, body_i64, body_str, csv_response, db_err, json_ok};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
@@ -935,8 +935,3 @@ delete_endpoint!(
     delete_notices,
     "删除成功"
 );
-
-#[allow(dead_code)]
-fn _unused(_: fn() -> Value) {
-    let _ = ok_msg("");
-}

@@ -73,32 +73,6 @@ impl PageQuery {
         self.filters.get(key).map(|s| s.as_str())
     }
 
-    /// 生成安全的 `ORDER BY` 片段：仅允许白名单内的「驼峰 -> 列名」映射，
-    /// 避免 SQL 注入。未命中白名单时回退到 `default`。
-    pub fn order_clause(&self, allowed: &[(&str, &str)], default: &str) -> String {
-        let Some(col) = self.order_by_column.as_deref() else {
-            return default.to_string();
-        };
-        let mapped = allowed
-            .iter()
-            .find(|(camel, _)| *camel == col)
-            .map(|(_, sql)| *sql);
-        match mapped {
-            Some(sql_col) => {
-                let dir = match self.is_asc.as_deref() {
-                    Some(v)
-                        if v.eq_ignore_ascii_case("asc") || v.eq_ignore_ascii_case("ascending") =>
-                    {
-                        "ASC"
-                    }
-                    _ => "DESC",
-                };
-                format!("{sql_col} {dir}")
-            }
-            None => default.to_string(),
-        }
-    }
-
     /// 将驼峰列名转下划线（若依 `orderByColumn` 语义），并校验只含字母数字下划线。
     pub fn snake_order_clause(&self, allowed_cols: &[&str], default: &str) -> String {
         let Some(col) = self.order_by_column.as_deref() else {

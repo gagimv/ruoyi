@@ -603,8 +603,3 @@ pub fn auto_vulnintel_sync(state: &AppState) {
         );
     }
 }
-
-#[allow(dead_code)]
-fn _ts() -> i64 {
-    now_ts()
-}

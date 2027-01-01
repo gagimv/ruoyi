@@ -8,7 +8,7 @@ use axum::extract::{Extension, Query, State};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
-use crate::auth::CurrentUser;
+use crate::auth::{CurrentUser, require};
 use crate::lateral_opsec as lo;
 use crate::state::AppState;
 use crate::util::{ApiResp, body_i64, body_str, json_ok};
@@ -51,9 +51,10 @@ pub async fn events(
 /// POST /business/lateral/plan — 生成低可见横向执行计划（逐目标节奏 + 推荐手法 + 检查单）
 pub async fn plan(
     State(state): State<AppState>,
-    Extension(_user): Extension<CurrentUser>,
+    Extension(user): Extension<CurrentUser>,
     Json(body): Json<Value>,
 ) -> ApiResp {
+    require(&user, "business:task:query")?;
     let task_id = body_i64(&body, "taskId");
     let technique = body_str(&body, "technique");
     let targets: Vec<String> = body
@@ -81,9 +82,10 @@ pub async fn sandbox_status(
 /// POST /business/sandbox/reset — 销毁任务沙箱容器（下次执行自动重建）
 pub async fn sandbox_reset(
     State(state): State<AppState>,
-    Extension(_user): Extension<CurrentUser>,
+    Extension(user): Extension<CurrentUser>,
     Json(body): Json<Value>,
 ) -> ApiResp {
+    require(&user, "business:task:edit")?;
     let task_id = body_i64(&body, "taskId");
     if task_id <= 0 {
         return Err(ruoyi_core::response::ApiError::bad_request("缺少 taskId"));

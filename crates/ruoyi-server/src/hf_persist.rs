@@ -2264,24 +2264,6 @@ async fn hydrate_prefix_inner(
     })
 }
 
-pub async fn hydrate_prefix(state: &AppState, prefix: &str, max_files: i64) -> Value {
-    let key = format!(
-        "{}|prefix:{}",
-        state.config.data_dir.display(),
-        normalize_rel(prefix)
-    );
-    {
-        let mut m = hydrate_throttle().lock();
-        if let Some(t) = m.get(&key) {
-            if t.elapsed() < Duration::from_secs(15) {
-                return json!({ "skipped": "throttled", "restored": 0 });
-            }
-        }
-        m.insert(key, Instant::now());
-    }
-    hydrate_prefix_inner(state, prefix, max_files, false).await
-}
-
 /// 回源任务相关的过程文件、上传附件与证据附件（带 15s 节流，未配置 HF 时立即零开销返回）。
 pub async fn hydrate_task(state: &AppState, task_id: i64) {
     if task_id <= 0 {

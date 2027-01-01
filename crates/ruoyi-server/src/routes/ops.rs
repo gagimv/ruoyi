@@ -2145,6 +2145,32 @@ pub async fn vulnintel_match_assets(
             .map_err(db_err)?
             .0
     };
+    // 预计算资产指纹小写文本，避免情报×资产内层循环反复 format! + to_lowercase 分配
+    let asset_hays: Vec<String> = assets
+        .iter()
+        .map(|a| format!("{} {} {}", a.host, a.service, a.fingerprint).to_lowercase())
+        .collect();
+    // 一次读出已有 vuln_intel 提示按任务分桶，内存判重替代命中时的逐条 LIKE '%..%' COUNT 查询
+    let mut existing_hints: std::collections::HashMap<i64, Vec<String>> =
+        std::collections::HashMap::new();
+    let hint_rows = if let Some(tid) = task_filter {
+        state.db.query_json(
+            "SELECT task_id AS taskId, content FROM biz_task_hint WHERE task_id = ? AND kind = 'vuln_intel'",
+            &[json!(tid)],
+        )
+    } else {
+        state.db.query_json(
+            "SELECT task_id AS taskId, content FROM biz_task_hint WHERE kind = 'vuln_intel'",
+            &[],
+        )
+    }
+    .unwrap_or_default();
+    for hr in hint_rows {
+        let tid = hr["taskId"].as_i64().unwrap_or(0);
+        let content = hr["content"].as_str().unwrap_or("").to_string();
+        existing_hints.entry(tid).or_default().push(content);
+    }
+
     let mut matches = Vec::new();
     let mut hints_created = 0usize;
     for intel in &intels {
@@ -2161,8 +2187,8 @@ pub async fn vulnintel_match_assets(
             .map(|w| w.to_string())
             .collect();
         let mut matched = 0i64;
-        for a in &assets {
-            let af = format!("{} {} {}", a.host, a.service, a.fingerprint).to_lowercase();
+        for (ai, a) in assets.iter().enumerate() {
+            let af = &asset_hays[ai];
             if af.trim().is_empty() {
                 continue;
             }
@@ -2179,31 +2205,31 @@ pub async fn vulnintel_match_assets(
                     "fingerprint": a.fingerprint
                 }));
                 if let Some(tid) = task_filter.or(Some(a.task_id)) {
-                    let exists = state
-                        .db
-                        .query_i64("SELECT COUNT(*) FROM biz_task_hint WHERE task_id = ? AND kind = 'vuln_intel' AND content LIKE ?", &[json!(tid), json!(format!("%{}%", intel["cve"].as_str().unwrap_or("")))])
-                        .unwrap_or(0);
-                    if exists == 0 {
+                    let cve_str = intel["cve"].as_str().unwrap_or("");
+                    let already = existing_hints
+                        .get(&tid)
+                        .map(|list| list.iter().any(|c| c.contains(cve_str)))
+                        .unwrap_or(false);
+                    if !already {
+                        let content = format!(
+                            "资产 {} 指纹命中情报 {}（{}）：{}",
+                            a.host,
+                            cve_str,
+                            intel["severity"].as_str().unwrap_or(""),
+                            intel["title"].as_str().unwrap_or("")
+                        );
                         let _ = state.db.insert(
                             "biz_task_hint",
                             &[
                                 ("task_id", json!(tid)),
                                 ("kind", json!("vuln_intel")),
-                                (
-                                    "content",
-                                    json!(format!(
-                                        "资产 {} 指纹命中情报 {}（{}）：{}",
-                                        a.host,
-                                        intel["cve"].as_str().unwrap_or(""),
-                                        intel["severity"].as_str().unwrap_or(""),
-                                        intel["title"].as_str().unwrap_or("")
-                                    )),
-                                ),
+                                ("content", json!(content.clone())),
                                 ("actor", json!("vulnintel")),
                                 ("consumed", json!(0)),
                                 ("create_time", json!(now_string())),
                             ],
                         );
+                        existing_hints.entry(tid).or_default().push(content);
                         hints_created += 1;
                     }
                 }
@@ -2374,18 +2400,6 @@ pub(crate) async fn check_one_mcp(state: &AppState, row: &Value) -> Value {
         );
     }
     json!({ "serverId": server_id, "name": name, "status": status, "toolCount": tools_count, "latencyMs": latency, "error": err })
-}
-
-/// 刷新单个 MCP 服务工具清单与健康状态（供 /business/mcp/{id}/refresh 复用）。
-pub async fn mcp_check_one_public(state: &AppState, server_id: i64) -> Result<Value, ApiError> {
-    let Some(row) = state
-        .db
-        .query_one("SELECT server_id AS serverId, name, transport, command, url, headers, cooldown_until AS cooldownUntil FROM biz_mcp_server WHERE server_id = ?", &[json!(server_id)])
-        .map_err(db_err)?
-    else {
-        return Err(ApiError::not_found("MCP 服务不存在"));
-    };
-    Ok(check_one_mcp(state, &row).await)
 }
 
 /// 启动时对所有启用的 MCP 服务做一次健康检查（失败进入 10 分钟冷却）。

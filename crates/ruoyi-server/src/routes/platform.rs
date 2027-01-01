@@ -109,10 +109,11 @@ pub async fn agent_delete(
 // ==================== LLM 通道 ====================
 pub async fn llm_list(
     State(state): State<AppState>,
-    Extension(_user): Extension<CurrentUser>,
+    Extension(user): Extension<CurrentUser>,
 ) -> ApiResp {
+    require(&user, "business:task:query")?;
     let rows = state.db.list_llm_profiles().map_err(db_err)?;
-    let plain_mode = crate::routes::backup::plain_enabled(&state);
+    let plain_mode = user.admin && crate::routes::backup::plain_enabled(&state);
     let mut arr = serde_json::to_value(rows).unwrap_or(json!([]));
     if let Some(list) = arr.as_array_mut() {
         for p in list.iter_mut() {
@@ -130,13 +131,14 @@ pub async fn llm_list(
 
 pub async fn llm_get(
     State(state): State<AppState>,
-    Extension(_user): Extension<CurrentUser>,
+    Extension(user): Extension<CurrentUser>,
     Path(profile_id): Path<i64>,
 ) -> ApiResp {
+    require(&user, "business:task:query")?;
     match state.db.get_llm_profile(profile_id).map_err(db_err)? {
         Some(mut p) => {
             let plain = crate::secret::decrypt(&state.config, &p.api_key);
-            p.api_key = if crate::routes::backup::plain_enabled(&state) {
+            p.api_key = if user.admin && crate::routes::backup::plain_enabled(&state) {
                 plain
             } else {
                 mask_key(&plain)
@@ -152,6 +154,7 @@ pub async fn llm_add(
     Extension(user): Extension<CurrentUser>,
     Json(body): Json<Value>,
 ) -> ApiResp {
+    require(&user, "business:llm:edit")?;
     let mut p: LlmProfile = serde_json::from_value(body)
         .map_err(|e| ApiError::bad_request(format!("LLM 通道参数格式错误: {e}")))?;
     if p.profile_name.trim().is_empty() || p.model.trim().is_empty() {
@@ -182,6 +185,7 @@ pub async fn llm_edit(
     Extension(user): Extension<CurrentUser>,
     Json(body): Json<Value>,
 ) -> ApiResp {
+    require(&user, "business:llm:edit")?;
     let mut p: LlmProfile = serde_json::from_value(body.clone())
         .map_err(|e| ApiError::bad_request(format!("LLM 通道参数格式错误: {e}")))?;
     if p.base_url.trim().is_empty() && !state.config.allow_mock_execution {
@@ -257,9 +261,10 @@ fn mask_key_placeholder(s: &str) -> bool {
 
 pub async fn llm_set_active(
     State(state): State<AppState>,
-    Extension(_user): Extension<CurrentUser>,
+    Extension(user): Extension<CurrentUser>,
     Path(profile_id): Path<i64>,
 ) -> ApiResp {
+    require(&user, "business:llm:edit")?;
     let Some(profile) = state.db.get_llm_profile(profile_id).map_err(db_err)? else {
         return Err(ApiError::not_found("LLM 通道不存在"));
     };
@@ -277,19 +282,32 @@ pub async fn llm_set_active(
 
 pub async fn llm_delete(
     State(state): State<AppState>,
-    Extension(_user): Extension<CurrentUser>,
+    Extension(user): Extension<CurrentUser>,
     Path(profile_id): Path<i64>,
 ) -> ApiResp {
+    require(&user, "business:llm:edit")?;
     state.db.delete_llm_profile(profile_id).map_err(db_err)?;
     json_ok(RuoYi::ok_msg("删除成功"))
+}
+
+fn ensure_conv_owner(user: &CurrentUser, conv: &Conversation) -> Result<(), ApiError> {
+    if user.admin || (!conv.create_by.is_empty() && conv.create_by == user.user_name) {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden("无权操作他人会话"))
+    }
 }
 
 // ==================== 会话（BabelTele 消息） ====================
 pub async fn conversation_list(
     State(state): State<AppState>,
-    Extension(_user): Extension<CurrentUser>,
+    Extension(user): Extension<CurrentUser>,
 ) -> ApiResp {
-    let rows = state.db.list_conversations().map_err(db_err)?;
+    require(&user, "business:task:query")?;
+    let mut rows = state.db.list_conversations().map_err(db_err)?;
+    if !user.admin {
+        rows.retain(|c| c.create_by == user.user_name);
+    }
     json_ok(RuoYi::ok_data(
         serde_json::to_value(rows).unwrap_or(json!([])),
     ))
@@ -300,13 +318,16 @@ pub async fn conversation_add(
     Extension(user): Extension<CurrentUser>,
     Json(body): Json<Value>,
 ) -> ApiResp {
+    require(&user, "business:task:edit")?;
     let c: Conversation = serde_json::from_value(body)
         .map_err(|e| ApiError::bad_request(format!("会话参数格式错误: {e}")))?;
     let mut c = c;
     if c.title.trim().is_empty() {
         c.title = "新会话".into();
     }
-    if c.create_by.is_empty() {
+    if !user.admin {
+        c.create_by = user.user_name.clone();
+    } else if c.create_by.is_empty() {
         c.create_by = user.user_name.clone();
     }
     let id = state.db.create_conversation(&c).map_err(db_err)?;
@@ -318,13 +339,19 @@ pub async fn conversation_add(
 
 pub async fn conversation_edit(
     State(state): State<AppState>,
-    Extension(_user): Extension<CurrentUser>,
+    Extension(user): Extension<CurrentUser>,
     Json(body): Json<Value>,
 ) -> ApiResp {
+    require(&user, "business:task:edit")?;
     let id = body_i64(&body, "conversationId");
     let title = body_str(&body, "title");
     if id <= 0 || title.trim().is_empty() {
         return Err(ApiError::bad_request("conversationId 与 title 不能为空"));
+    }
+    if let Some(conv) = state.db.get_conversation(id).map_err(db_err)? {
+        ensure_conv_owner(&user, &conv)?;
+    } else {
+        return Err(ApiError::not_found("会话不存在"));
     }
     state
         .db
@@ -335,28 +362,32 @@ pub async fn conversation_edit(
 
 pub async fn conversation_delete(
     State(state): State<AppState>,
-    Extension(_user): Extension<CurrentUser>,
+    Extension(user): Extension<CurrentUser>,
     Path(ids): Path<String>,
 ) -> ApiResp {
-    state
-        .db
-        .delete_conversations(&parse_ids(&ids))
-        .map_err(db_err)?;
+    require(&user, "business:task:edit")?;
+    let parsed = parse_ids(&ids);
+    if !user.admin {
+        for cid in &parsed {
+            let Some(conv) = state.db.get_conversation(*cid).map_err(db_err)? else {
+                continue;
+            };
+            ensure_conv_owner(&user, &conv)?;
+        }
+    }
+    state.db.delete_conversations(&parsed).map_err(db_err)?;
     json_ok(RuoYi::ok_msg("删除成功"))
 }
 
 pub async fn conversation_messages(
     State(state): State<AppState>,
-    Extension(_user): Extension<CurrentUser>,
+    Extension(user): Extension<CurrentUser>,
     Path(conversation_id): Path<i64>,
 ) -> ApiResp {
-    if state
-        .db
-        .get_conversation(conversation_id)
-        .map_err(db_err)?
-        .is_none()
-    {
-        return Err(ApiError::not_found("会话不存在"));
+    require(&user, "business:task:query")?;
+    match state.db.get_conversation(conversation_id).map_err(db_err)? {
+        Some(conv) => ensure_conv_owner(&user, &conv)?,
+        None => return Err(ApiError::not_found("会话不存在")),
     }
     let rows = state
         .db
@@ -374,12 +405,14 @@ pub async fn conversation_send(
     Path(conversation_id): Path<i64>,
     Json(body): Json<Value>,
 ) -> ApiResp {
+    require(&user, "business:task:edit")?;
     let Some(conv) = state.db.get_conversation(conversation_id).map_err(db_err)? else {
         return Err(ApiError::not_found("会话不存在"));
     };
+    ensure_conv_owner(&user, &conv)?;
     let sender = {
         let s = body_str(&body, "sender");
-        if s.is_empty() {
+        if s.is_empty() || !user.admin {
             user.user_name.clone()
         } else {
             s

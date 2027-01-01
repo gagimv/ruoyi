@@ -11,7 +11,7 @@ use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Redirect, Response};
 use ruoyi_core::response::{ApiError, RuoYi};
-use ruoyi_core::time::{now_string, now_ts};
+use ruoyi_core::time::now_ts;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -484,9 +484,4 @@ pub async fn oidc_callback(
     let sep = if front.contains('?') { '&' } else { '?' };
     let target = format!("{front}{sep}oidc_token={token}");
     Ok(Redirect::temporary(&target).into_response())
-}
-
-#[allow(dead_code)]
-fn _ts() -> String {
-    now_string()
 }

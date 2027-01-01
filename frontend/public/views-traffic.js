@@ -295,6 +295,7 @@ views.approvals = async (el) => {
   // 1s 刷新倒计时文案，每 2s 拉取一次队列（有记录到期或存在待审批项时自动刷新，不覆盖正在输入的筛选/测试框）
   let tickN = 0;
   let refreshing = false;
+  if (state.pageTimer) { clearInterval(state.pageTimer); state.pageTimer = null; }
   state.pageTimer = setInterval(async () => {
     if (state.page !== "approvals" || !el.isConnected) return;
     tickN += 1;

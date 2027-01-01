@@ -347,16 +347,6 @@ impl McpPool {
         }
     }
 
-    pub async fn invalidate_all(&self) {
-        let all: Vec<Arc<McpStdioSession>> = {
-            let mut map = self.sessions.lock().await;
-            map.drain().map(|(_, v)| v).collect()
-        };
-        for sess in all {
-            sess.kill_now().await;
-        }
-    }
-
     pub async fn rpc(
         &self,
         row: &McpServerRow,

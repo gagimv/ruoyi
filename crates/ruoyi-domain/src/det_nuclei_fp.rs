@@ -6,6 +6,27 @@
 
 use regex::Regex;
 use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, RwLock};
+
+static FP_REGEX_CACHE: LazyLock<RwLock<HashMap<String, Arc<Regex>>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+fn cached_regex(pat: &str) -> Option<Arc<Regex>> {
+    if let Ok(map) = FP_REGEX_CACHE.read() {
+        if let Some(re) = map.get(pat) {
+            return Some(Arc::clone(re));
+        }
+    }
+    let compiled = Arc::new(Regex::new(pat).ok()?);
+    if let Ok(mut map) = FP_REGEX_CACHE.write() {
+        if map.len() >= 5000 {
+            map.clear();
+        }
+        map.insert(pat.to_string(), Arc::clone(&compiled));
+    }
+    Some(compiled)
+}
 
 #[derive(Debug, Clone)]
 pub struct FpPlanItem {
@@ -161,10 +182,15 @@ pub fn nuclei_match_block(
         match ty {
             "word" => {
                 if let Some(words) = m.get("words").and_then(|w| w.as_array()) {
+                    // 循环不变量外提：大小写不敏感时只对响应正文 lowercase 一次
+                    let hay_lower = if ci {
+                        hay.to_ascii_lowercase()
+                    } else {
+                        String::new()
+                    };
                     for w in words.iter().filter_map(|v| v.as_str()) {
                         if ci {
-                            results
-                                .push(hay.to_ascii_lowercase().contains(&w.to_ascii_lowercase()));
+                            results.push(hay_lower.contains(&w.to_ascii_lowercase()));
                         } else {
                             results.push(hay.contains(w));
                         }
@@ -180,7 +206,7 @@ pub fn nuclei_match_block(
                             r.to_string()
                         };
                         results.push(
-                            Regex::new(&pat)
+                            cached_regex(&pat)
                                 .map(|re| re.is_match(&hay))
                                 .unwrap_or(false),
                         );

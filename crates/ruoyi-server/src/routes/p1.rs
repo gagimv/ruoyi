@@ -1627,38 +1627,6 @@ pub fn record_skill_load(state: &AppState, agent_key: &str, skill_name: &str, ta
     }
 }
 
-/// 记录 Agent 启用技能的使用次数（供技能使用统计）。
-pub fn record_skill_usage(state: &AppState, agent_key: &str, task_id: i64) {
-    let skills = agent_enabled_skills(state, agent_key);
-    if skills.is_empty() {
-        return;
-    }
-    let now = now_string();
-    for s in skills {
-        let exists = state
-            .db
-            .query_i64("SELECT COUNT(*) FROM biz_skill_usage WHERE agent_key = ? AND skill_name = ? AND task_id = ?", &[json!(agent_key), json!(s), json!(task_id)])
-            .unwrap_or(0);
-        if exists > 0 {
-            let _ = state.db.execute(
-                "UPDATE biz_skill_usage SET calls = calls + 1, last_used = ? WHERE agent_key = ? AND skill_name = ? AND task_id = ?",
-                &[json!(now), json!(agent_key), json!(s), json!(task_id)],
-            );
-        } else {
-            let _ = state.db.insert(
-                "biz_skill_usage",
-                &[
-                    ("agent_key", json!(agent_key)),
-                    ("skill_name", json!(s)),
-                    ("task_id", json!(task_id)),
-                    ("calls", json!(1)),
-                    ("last_used", json!(now)),
-                ],
-            );
-        }
-    }
-}
-
 // ==================== 技能文件树 / 上传 / 使用统计 ====================
 
 fn skills_root(state: &AppState) -> std::path::PathBuf {

@@ -44,8 +44,8 @@ test("LLM-03 app.js, console-shell.js and index.html wire fingerprint route and 
   assert.match(app, /registerFingerprintViews/);
   assert.match(app, /key: "fingerprint"/);
   assert.match(shell, /"vulnintel", "fingerprint"/);
-  assert.doesNotMatch(html, /20261231-oc4/);
-  assert.ok(html.includes("20261231-oc5"));
+  assert.doesNotMatch(html, /20261231-oc4|20261231-oc5/);
+  assert.ok(html.includes("20261231-oc6"));
   const css = fs.readFileSync(path.join(pub, "console-theme.css"), "utf8");
   assert.match(css, /\.wb-babel-item\s*\{[^}]*position:\s*sticky/);
   assert.ok(pkg.scripts.check.includes("public/fingerprint-view.js"));
@@ -106,4 +106,32 @@ test("BABEL-02 all conversation paths and agent messages are wired through babel
   assert.match(chat, /babel_layer::/);
   assert.match(workbench, /biz\.babel\.prompt_enabled/);
   assert.match(layer, /BANNER_TITLE/);
+});
+
+test("SEC-01 agent trigger edit/delete/toggle call mounted /business/triggers/{id} routes", () => {
+  const aw = fs.readFileSync(path.join(pub, "agent-workbench.js"), "utf8");
+  assert.doesNotMatch(aw, /\/business\/agents\/\$\{encodeURIComponent\(key\)\}\/triggers\/\$\{[^}]+\}/);
+  assert.match(aw, /api\(`\/business\/triggers\/\$\{encodeURIComponent\(el\.dataset\.id\)\}`, \{ method: "DELETE" \}/);
+  assert.match(aw, /body: \{ enabled: nextOn \}/);
+  assert.match(aw, /api\(`\/business\/triggers\/\$\{encodeURIComponent\(id\)\}`, \{ method: "PUT"/);
+});
+
+test("SEC-02 backend security hardening and key-exfil guards wired", () => {
+  const crateSrc = path.join(root, "../crates/ruoyi-server/src/routes");
+  const common = fs.readFileSync(path.join(crateSrc, "common.rs"), "utf8");
+  assert.doesNotMatch(common, /PathBuf::from\(file_name\)/);
+  assert.match(common, /starts_with\(&root_canon\)/);
+  assert.doesNotMatch(common, /fn _unused/);
+
+  const llmKn = fs.readFileSync(path.join(crateSrc, "llm_knowledge.rs"), "utf8");
+  assert.match(llmKn, /same_endpoint\(&r\.base_url, &p\.base_url\)/);
+  assert.match(llmKn, /profile_key_never_sent_to_overridden_base_url/);
+
+  const backup = fs.readFileSync(path.join(crateSrc, "backup.rs"), "utf8");
+  assert.match(backup, /if !user\.admin \{\s*return Err\(ApiError::forbidden/);
+  assert.match(backup, /Body::from_stream/);
+
+  const plat = fs.readFileSync(path.join(crateSrc, "platform.rs"), "utf8");
+  assert.match(plat, /fn ensure_conv_owner\(/);
+  assert.match(plat, /let plain_mode = user\.admin &&/);
 });

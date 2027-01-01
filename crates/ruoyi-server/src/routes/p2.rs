@@ -3,7 +3,7 @@
 
 use crate::auth::{CurrentUser, require};
 use crate::state::AppState;
-use crate::util::{ApiResp, body_i64, body_str, client_ip, db_err, json_ok, mask_key};
+use crate::util::{ApiResp, body_i64, body_str, client_ip, db_err, json_ok};
 use axum::extract::{Path, Query, State};
 use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
 use axum::http::{HeaderMap, StatusCode};
@@ -3134,33 +3134,6 @@ pub fn i18n_locale_list() -> Vec<String> {
     LOCALES.iter().map(|(c, _)| c.to_string()).collect()
 }
 
-/// 探测宿主常见工具缺失列表（供 /business/hostenv/catalog）。
-pub async fn probe_missing_tools() -> Vec<String> {
-    let tools = [
-        "bash",
-        "curl",
-        "python3",
-        "node",
-        "git",
-        "nmap",
-        "sqlmap",
-        "nuclei",
-        "ffuf",
-        "subfinder",
-        "httpx",
-        "jq",
-        "openssl",
-        "nc",
-    ];
-    let mut missing = Vec::new();
-    for t in tools {
-        if probe_tool(t).await.is_none() {
-            missing.push(t.to_string());
-        }
-    }
-    missing
-}
-
 pub async fn i18n_locales() -> ApiResp {
     let list: Vec<Value> = LOCALES
         .iter()
@@ -3201,9 +3174,4 @@ pub async fn telemetry_metrics(
 ) -> ApiResp {
     require(&user, "business:task:query")?;
     json_ok(RuoYi::ok_data(state.telemetry.snapshot()))
-}
-
-#[allow(dead_code)]
-fn _unused(s: &str) -> String {
-    mask_key(s)
 }

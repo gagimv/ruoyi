@@ -1,8 +1,8 @@
 //! 全量明文备份导出（测试/迁移用）。
 //!
 //! 设计：
-//! - 全量备份 `/system/backup/export` 无条件执行：不检查 `biz.backup.plaintext` / 环境变量、
-//!   不按文件大小拒绝、不跳过任何数据目录、不抽样、不需要额外权限（任意登录用户可调用）。
+//! - 全量备份 `/system/backup/export` 仅限管理员（`user.admin`）执行：保持完整明文导出语义（不抽样、不脱敏），
+//!   但杜绝低权限登录用户直接拖库；采用流式落盘生成 zip，避免全表全文件堆积内存。
 //! - 运行期开关 `biz.backup.plaintext`（默认 true）或环境变量 `RUOYI_BACKUP_PLAINTEXT` 仅控制
 //!   其它列表/导出接口的脱敏行为，不影响全量备份接口。
 //! - 全量备份：导出当前 schema 所有基础表的全部行 + 数据目录中的所有文件，
@@ -23,6 +23,7 @@ use ruoyi_core::response::ApiError;
 use ruoyi_core::time::{now_string, now_ts};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// 明文备份/导出开关：默认开启（测试场景下不加密、不脱敏）。
@@ -119,14 +120,126 @@ fn decrypt_row(state: &AppState, table: &str, row: &mut Value, failures: &mut u6
     let _ = changed;
 }
 
-/// 递归读取目录，返回 (相对 base 的 zip 路径, 字节)。跳过符号链接，不设文件总量上限。
+/// 流式 stored ZIP 写入器：逐个条目写入临时文件，内存中只保留中央目录元数据与单条目缓冲。
+struct StoredZipFileWriter {
+    out: std::io::BufWriter<std::fs::File>,
+    central: Vec<u8>,
+    offset: u64,
+    count: u16,
+}
+
+fn put_u16(v: &mut Vec<u8>, n: u16) {
+    v.extend_from_slice(&n.to_le_bytes());
+}
+
+fn put_u32(v: &mut Vec<u8>, n: u32) {
+    v.extend_from_slice(&n.to_le_bytes());
+}
+
+fn crc32_bytes(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xffff_ffff;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+impl StoredZipFileWriter {
+    fn create(path: &Path) -> Result<Self, ApiError> {
+        let f = std::fs::File::create(path)
+            .map_err(|e| ApiError::error(format!("创建备份临时文件失败: {e}")))?;
+        Ok(Self {
+            out: std::io::BufWriter::new(f),
+            central: Vec::new(),
+            offset: 0,
+            count: 0,
+        })
+    }
+
+    fn push(&mut self, name: &str, data: &[u8]) -> Result<(), ApiError> {
+        if self.count == u16::MAX {
+            return Err(ApiError::error("备份条目数量超出 ZIP32 上限"));
+        }
+        let crc = crc32_bytes(data);
+        let name_bytes = name.as_bytes();
+        let sz = data.len() as u32;
+        let mut hdr = Vec::with_capacity(30);
+        put_u32(&mut hdr, 0x0403_4b50);
+        put_u16(&mut hdr, 20);
+        put_u16(&mut hdr, 0x0800);
+        put_u16(&mut hdr, 0);
+        put_u16(&mut hdr, 0);
+        put_u16(&mut hdr, 0x21);
+        put_u32(&mut hdr, crc);
+        put_u32(&mut hdr, sz);
+        put_u32(&mut hdr, sz);
+        put_u16(&mut hdr, name_bytes.len() as u16);
+        put_u16(&mut hdr, 0);
+        self.out
+            .write_all(&hdr)
+            .and_then(|_| self.out.write_all(name_bytes))
+            .and_then(|_| self.out.write_all(data))
+            .map_err(|e| ApiError::error(format!("写入备份数据失败: {e}")))?;
+
+        let mut c = Vec::with_capacity(46);
+        put_u32(&mut c, 0x0201_4b50);
+        put_u16(&mut c, 20);
+        put_u16(&mut c, 20);
+        put_u16(&mut c, 0x0800);
+        put_u16(&mut c, 0);
+        put_u16(&mut c, 0);
+        put_u16(&mut c, 0x21);
+        put_u32(&mut c, crc);
+        put_u32(&mut c, sz);
+        put_u32(&mut c, sz);
+        put_u16(&mut c, name_bytes.len() as u16);
+        put_u16(&mut c, 0);
+        put_u16(&mut c, 0);
+        put_u16(&mut c, 0);
+        put_u16(&mut c, 0);
+        put_u32(&mut c, 0);
+        put_u32(&mut c, self.offset as u32);
+        c.extend_from_slice(name_bytes);
+        self.central.extend_from_slice(&c);
+
+        self.offset += (hdr.len() + name_bytes.len() + data.len()) as u64;
+        self.count += 1;
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(), ApiError> {
+        let cd_offset = self.offset as u32;
+        let cd_size = self.central.len() as u32;
+        let mut tail = std::mem::take(&mut self.central);
+        put_u32(&mut tail, 0x0605_4b50);
+        put_u16(&mut tail, 0);
+        put_u16(&mut tail, 0);
+        put_u16(&mut tail, self.count);
+        put_u16(&mut tail, self.count);
+        put_u32(&mut tail, cd_size);
+        put_u32(&mut tail, cd_offset);
+        put_u16(&mut tail, 0);
+        self.out
+            .write_all(&tail)
+            .and_then(|_| self.out.flush())
+            .map_err(|e| ApiError::error(format!("收尾备份文件失败: {e}")))?;
+        Ok(())
+    }
+}
+
+/// 递归遍历目录并流式写入 zip 与清单；跳过符号链接与备份自身临时文件，不再把文件内容长期驻留内存。
 fn walk_files(
     root: &Path,
     base: &Path,
     prefix: &str,
-    out: &mut Vec<(String, Vec<u8>)>,
+    zw: &mut StoredZipFileWriter,
     manifest: &mut Vec<Value>,
     total: &mut u64,
+    tmp_zip: &Path,
 ) -> Result<(), ApiError> {
     if !root.is_dir() {
         return Ok(());
@@ -144,8 +257,11 @@ fn walk_files(
             continue;
         }
         let path = ent.path();
+        if path == tmp_zip {
+            continue;
+        }
         if ft.is_dir() {
-            walk_files(&path, base, prefix, out, manifest, total)?;
+            walk_files(&path, base, prefix, zw, manifest, total, tmp_zip)?;
             continue;
         }
         if !ft.is_file() {
@@ -169,7 +285,7 @@ fn walk_files(
             "sha256": sha,
             "source": "data_dir"
         }));
-        out.push((entry, data));
+        zw.push(&entry, &data)?;
     }
     Ok(())
 }
@@ -183,6 +299,9 @@ pub async fn backup_export(
     Extension(user): Extension<CurrentUser>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
+    if !user.admin {
+        return Err(ApiError::forbidden("仅管理员可导出全量备份"));
+    }
     let include_files = q
         .get("files")
         .map(|v| {
@@ -193,159 +312,202 @@ pub async fn backup_export(
         })
         .unwrap_or(true);
 
-    let table_meta = state
-        .db
-        .query_json(
-            "SELECT table_name AS tableName FROM information_schema.tables WHERE table_schema = current_schema() AND table_type = 'BASE TABLE' ORDER BY table_name",
-            &[],
-        )
-        .map_err(db_err)?;
-    let mut tables: Vec<String> = table_meta
-        .into_iter()
-        .filter_map(|r| r["tableName"].as_str().map(|s| s.to_string()))
-        .collect();
-    tables.sort();
+    let tmp_path = std::env::temp_dir().join(format!(
+        "ruoyi-backup-{}-{}.zip",
+        std::process::id(),
+        now_ts()
+    ));
+    let worker_path = tmp_path.clone();
+    let bg_state = state.clone();
+    let manifest_result = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
+        let state = bg_state;
+        let mut zw = StoredZipFileWriter::create(&worker_path)?;
+        let result = (|| -> Result<Value, ApiError> {
+            let table_meta = state
+                .db
+                .query_json(
+                    "SELECT table_name AS tableName FROM information_schema.tables WHERE table_schema = current_schema() AND table_type = 'BASE TABLE' ORDER BY table_name",
+                    &[],
+                )
+                .map_err(db_err)?;
+            let mut tables: Vec<String> = table_meta
+                .into_iter()
+                .filter_map(|r| r["tableName"].as_str().map(|s| s.to_string()))
+                .collect();
+            tables.sort();
 
-    let mut failures: u64 = 0;
-    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut manifest_tables = Map::new();
-    let mut file_count: u64 = 0;
-    let mut file_bytes: u64 = 0;
-    let mut file_manifest: Vec<Value> = Vec::new();
+            let mut failures: u64 = 0;
+            let mut file_count: u64 = 0;
+            let mut file_bytes: u64 = 0;
+            let mut file_manifest: Vec<Value> = Vec::new();
+            let mut manifest_tables = Map::new();
 
-    for table in &tables {
-        let ident = table.replace('"', "\"\"");
-        let mut rows = state
-            .db
-            .query_json(&format!("SELECT * FROM \"{ident}\" ORDER BY 1"), &[])
-            .map_err(db_err)?;
-        for row in rows.iter_mut() {
-            decrypt_row(&state, table, row, &mut failures);
-        }
-        let count = rows.len();
-        let bytes = serde_json::to_vec_pretty(&rows)
-            .map_err(|e| ApiError::error(format!("序列化 {table} 失败: {e}")))?;
-        files.push((format!("db/{table}.json"), bytes));
-        manifest_tables.insert(table.clone(), json!(count));
-    }
+            for table in &tables {
+                let ident = table.replace('"', "\"\"");
+                let mut rows = state
+                    .db
+                    .query_json(&format!("SELECT * FROM \"{ident}\""), &[])
+                    .map_err(db_err)?;
+                for row in rows.iter_mut() {
+                    decrypt_row(&state, table, row, &mut failures);
+                }
+                let count = rows.len();
+                let bytes = serde_json::to_vec_pretty(&rows)
+                    .map_err(|e| ApiError::error(format!("序列化 {table} 失败: {e}")))?;
+                zw.push(&format!("db/{table}.json"), &bytes)?;
+                drop(bytes);
+                drop(rows);
+                manifest_tables.insert(table.clone(), json!(count));
+            }
 
-    if include_files {
-        // 全量：不跳过任何子目录（包含 updates / nuclei-templates / tmp 等），也不设文件总量上限
-        if let Ok(entries) = std::fs::read_dir(&state.config.data_dir) {
-            let mut children: Vec<PathBuf> =
-                entries.filter_map(|e| e.ok()).map(|e| e.path()).collect();
-            children.sort();
-            for child in children {
-                if child.is_dir() {
-                    walk_files(
-                        &child,
-                        &state.config.data_dir,
-                        "files/",
-                        &mut files,
-                        &mut file_manifest,
-                        &mut file_bytes,
-                    )?;
-                } else if std::fs::symlink_metadata(&child)
-                    .map(|m| m.file_type().is_file())
-                    .unwrap_or(false)
-                {
-                    let name = child
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("")
-                        .to_string();
-                    if let Ok(data) = std::fs::read(&child) {
-                        file_bytes += data.len() as u64;
-                        file_manifest.push(json!({
-                            "path": format!("files/{name}"),
-                            "size": data.len(),
-                            "sha256": sha256_hex(&data),
-                            "source": "data_dir"
-                        }));
-                        files.push((format!("files/{name}"), data));
+            if include_files {
+                if let Ok(entries) = std::fs::read_dir(&state.config.data_dir) {
+                    let mut children: Vec<PathBuf> =
+                        entries.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+                    children.sort();
+                    for child in children {
+                        if child == worker_path {
+                            continue;
+                        }
+                        if child.is_dir() {
+                            walk_files(
+                                &child,
+                                &state.config.data_dir,
+                                "files/",
+                                &mut zw,
+                                &mut file_manifest,
+                                &mut file_bytes,
+                                &worker_path,
+                            )?;
+                        } else if std::fs::symlink_metadata(&child)
+                            .map(|m| m.file_type().is_file())
+                            .unwrap_or(false)
+                        {
+                            let name = child
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("")
+                                .to_string();
+                            if let Ok(data) = std::fs::read(&child) {
+                                file_bytes += data.len() as u64;
+                                let entry = format!("files/{name}");
+                                file_manifest.push(json!({
+                                    "path": entry,
+                                    "size": data.len(),
+                                    "sha256": sha256_hex(&data),
+                                    "source": "data_dir"
+                                }));
+                                zw.push(&entry, &data)?;
+                            }
+                        }
                     }
                 }
-            }
-        }
-        // 兜底：DB 里登记但本地不存在的附件（例如对象存储）通过 storage 层取回
-        let mut have: HashSet<String> = files.iter().map(|(n, _)| n.clone()).collect();
-        let artifact_rows = state
-            .db
-            .query_json(
-                "SELECT stored_path FROM biz_artifact WHERE stored_path IS NOT NULL AND stored_path <> '' ORDER BY artifact_id",
-                &[],
-            )
-            .unwrap_or_default();
-        for r in artifact_rows {
-            let rel = r["stored_path"].as_str().unwrap_or("");
-            if rel.is_empty() || rel.contains("..") {
-                continue;
-            }
-            let entry = format!("files/{rel}");
-            if have.contains(&entry) {
-                continue;
-            }
-            let mut data: Option<Vec<u8>> = None;
-            if crate::storage::from_env().is_some() {
-                if let Ok(Some(v)) = crate::storage::get(rel).await {
-                    data = Some(v);
+                let have: HashSet<String> = file_manifest
+                    .iter()
+                    .filter_map(|m| m["path"].as_str().map(|s| s.to_string()))
+                    .collect();
+                let artifact_rows = state
+                    .db
+                    .query_json(
+                        "SELECT stored_path FROM biz_artifact WHERE stored_path IS NOT NULL AND stored_path <> '' ORDER BY artifact_id",
+                        &[],
+                    )
+                    .unwrap_or_default();
+                for r in artifact_rows {
+                    let rel = r["stored_path"].as_str().unwrap_or("");
+                    if rel.is_empty() || rel.contains("..") {
+                        continue;
+                    }
+                    let entry = format!("files/{rel}");
+                    if have.contains(&entry) {
+                        continue;
+                    }
+                    let data = std::fs::read(state.config.data_dir.join(rel)).ok();
+                    if let Some(data) = data {
+                        file_bytes += data.len() as u64;
+                        file_manifest.push(json!({
+                            "path": entry,
+                            "size": data.len(),
+                            "sha256": sha256_hex(&data),
+                            "source": "artifact"
+                        }));
+                        zw.push(&entry, &data)?;
+                    }
                 }
+                file_count = file_manifest.len() as u64;
             }
-            if data.is_none() {
-                data = std::fs::read(state.config.data_dir.join(rel)).ok();
-            }
-            if let Some(data) = data {
-                file_bytes += data.len() as u64;
-                file_manifest.push(json!({
-                    "path": entry,
-                    "size": data.len(),
-                    "sha256": sha256_hex(&data),
-                    "source": "artifact"
-                }));
-                have.insert(entry.clone());
-                files.push((entry, data));
+
+            let manifest = json!({
+                "format": "ruoyi-full-backup",
+                "version": 1,
+                "exportedAt": now_string(),
+                "plaintext": true,
+                "encrypted": false,
+                "masked": false,
+                "note": "全量明文备份（仅管理员）：所有表全部行 + 数据目录文件，AES enc:v1 与 seal_secret 凭据列已解密。请妥善保管。",
+                "tables": manifest_tables,
+                "filesIncluded": include_files,
+                "fileCount": file_count,
+                "fileBytes": file_bytes,
+                "decryptFailures": failures,
+                "files": file_manifest,
+            });
+            let mbytes = serde_json::to_vec_pretty(&manifest).unwrap_or_default();
+            zw.push("manifest.json", &mbytes)?;
+            Ok(json!({
+                "tables": manifest_tables.len(),
+                "files": file_count,
+                "fileBytes": file_bytes,
+                "decryptFailures": failures
+            }))
+        })();
+        let fin = zw.finish();
+        match (result, fin) {
+            (Ok(info), Ok(())) => Ok(info),
+            (Err(e), _) | (Ok(_), Err(e)) => {
+                let _ = std::fs::remove_file(&worker_path);
+                Err(e)
             }
         }
-        file_count = file_manifest.len() as u64;
-    }
+    })
+    .await
+    .map_err(|e| ApiError::error(format!("备份任务异常: {e}")))??;
 
-    let manifest = json!({
-        "format": "ruoyi-full-backup",
-        "version": 1,
-        "exportedAt": now_string(),
-        "plaintext": true,
-        "encrypted": false,
-        "masked": false,
-        "note": "全量明文备份：所有表全部行 + 数据目录全部文件（含缓存目录）；AES enc:v1 与 seal_secret 凭据列已解密，无脱敏无掩码。请妥善保管。",
-        "tables": manifest_tables,
-        "filesIncluded": include_files,
-        "fileCount": file_count,
-        "fileBytes": file_bytes,
-        "decryptFailures": failures,
-        "files": file_manifest,
-    });
-    files.push((
-        "manifest.json".to_string(),
-        serde_json::to_vec_pretty(&manifest).unwrap_or_default(),
-    ));
-
-    let refs: Vec<(&str, &[u8])> = files
-        .iter()
-        .map(|(n, d)| (n.as_str(), d.as_slice()))
-        .collect();
-    let bytes = ruoyi_domain::build_stored_zip(&refs);
     crate::audit::record(
         &state,
         &user.user_name,
         "backup_export_full",
         "0",
-        json!({
-            "tables": tables.len(),
-            "files": file_count,
-            "fileBytes": file_bytes,
-            "decryptFailures": failures
-        }),
+        manifest_result,
     );
+
+    let tok_file = tokio::fs::File::open(&tmp_path)
+        .await
+        .map_err(|e| ApiError::error(format!("打开备份文件失败: {e}")))?;
+    let stream =
+        futures_util::stream::unfold((tok_file, tmp_path), |(mut file, path)| async move {
+            use tokio::io::AsyncReadExt;
+            let mut buf = vec![0u8; 65_536];
+            match file.read(&mut buf).await {
+                Ok(0) => {
+                    let _ = tokio::fs::remove_file(&path).await;
+                    None
+                }
+                Ok(n) => {
+                    buf.truncate(n);
+                    Some((
+                        Ok::<axum::body::Bytes, std::io::Error>(axum::body::Bytes::from(buf)),
+                        (file, path),
+                    ))
+                }
+                Err(e) => {
+                    let _ = tokio::fs::remove_file(&path).await;
+                    let _ = path;
+                    Some((Err(e), (file, std::path::PathBuf::new())))
+                }
+            }
+        });
+
     Ok((
         StatusCode::OK,
         [
@@ -358,7 +520,7 @@ pub async fn backup_export(
                 ),
             ),
         ],
-        bytes,
+        axum::body::Body::from_stream(stream),
     )
         .into_response())
 }

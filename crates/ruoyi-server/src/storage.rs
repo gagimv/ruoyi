@@ -13,7 +13,6 @@
 
 use hmac::{Hmac, Mac};
 use ruoyi_core::crypto::sha256_hex;
-use ruoyi_core::time::now_ts;
 use serde_json::{Value, json};
 use sha2::Sha256;
 
@@ -306,11 +305,6 @@ pub async fn delete(rel: &str) -> Result<bool, String> {
     } else {
         Err(format!("S3 DELETE 返回 HTTP {}", resp.status().as_u16()))
     }
-}
-
-#[allow(dead_code)]
-fn _now() -> i64 {
-    now_ts()
 }
 
 #[cfg(test)]

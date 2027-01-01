@@ -1139,17 +1139,6 @@ pub fn pool_status(state: &AppState) -> Result<Value, ApiError> {
     }))
 }
 
-/// 流式对话补全（供 `/business/llm/chat/stream` SSE）：优先真实通道流式转发增量；
-/// 仅当显式开启 `allow_mock_execution` 时才使用离线分片输出，否则 fail-closed 报错。
-pub async fn chat_stream(
-    state: &AppState,
-    agent: &str,
-    req: ModelRequest,
-    tx: tokio::sync::mpsc::Sender<String>,
-) -> Result<ModelResponse, ApiError> {
-    chat_stream_for_task(state, 0, agent, req, tx).await
-}
-
 /// 带任务配置链优先级的流式对话补全。
 /// committed 保护：先经内部 channel 接收并转发给外部 `tx`，只有尚未收到/交付任何上游增量
 /// 时才允许切换下一通道；一旦已交付任何增量即视为 committed，立即返回断流错误，绝不换通道重发拼接。

@@ -484,29 +484,8 @@ async fn t1_seed_whitelist_validation_and_search_tools() {
 
     // 5) 可见性裁剪：search_tools 不重复 + 完整参数 Schema + 延迟解锁
     {
-        let _env49 = EnvGuard::set("RUOYI_TOOL_VISIBILITY_LIMIT", "49");
-        let specs49 = ruoyi_server::agent_tools::visible_tool_specs();
-        let search_count49 = spec_names(&specs49)
-            .iter()
-            .filter(|n| *n == "search_tools")
-            .count();
-        assert_eq!(
-            search_count49, 1,
-            "search_tools must not duplicate at limit=49"
-        );
-    }
-    {
         let _env60 = EnvGuard::set("RUOYI_TOOL_VISIBILITY_LIMIT", "60");
-        let specs60 = ruoyi_server::agent_tools::visible_tool_specs();
-        let names60 = spec_names(&specs60);
-        assert_eq!(
-            names60.iter().filter(|n| *n == "search_tools").count(),
-            1,
-            "search_tools must not duplicate at limit=60"
-        );
-        // limit=60 时 search_tools 本身就在前 60 个领域工具内，去重后总数为 60（不再重复追加）
-        assert_eq!(specs60.len(), 60, "no duplicate search_tools at limit=60");
-        // worker 已恢复全量白名单语义（空列表 = 全部启用目录，受可见性上限延迟裁剪）
+
         state
             .db
             .execute(
@@ -522,6 +501,14 @@ async fn t1_seed_whitelist_validation_and_search_tools() {
             "deferred tool must be hidden at schema level: {deferred_names:?}"
         );
         assert!(deferred_names.contains(&"search_tools".to_string()));
+        assert_eq!(
+            deferred_names
+                .iter()
+                .filter(|n| *n == "search_tools")
+                .count(),
+            1,
+            "search_tools must appear exactly once in production agent_tool_specs"
+        );
 
         let exec = make_exec(&state, 0, "worker-1", &dir);
         let rc = exec

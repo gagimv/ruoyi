@@ -329,8 +329,8 @@ async fn agent_visibility_honeyguard_opsec_and_llmguard() {
     );
 
     // 技能使用统计
-    ruoyi_server::routes::p1::record_skill_usage(&state, "worker", tid);
-    ruoyi_server::routes::p1::record_skill_usage(&state, "worker", tid);
+    ruoyi_server::routes::p1::record_skill_load(&state, "worker", "src-acceptance", tid);
+    ruoyi_server::routes::p1::record_skill_load(&state, "worker", "src-acceptance", tid);
     let calls = state.db.query_i64("SELECT COALESCE(SUM(calls),0)::BIGINT FROM biz_skill_usage WHERE agent_key = 'worker' AND skill_name = 'src-acceptance' AND task_id = ?", &[json!(tid)]).unwrap();
     assert_eq!(calls, 2, "skill usage should accumulate");
     let (_, usage) = call(

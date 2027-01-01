@@ -3,7 +3,7 @@
 
 use crate::auth::{CurrentUser, require};
 use crate::state::AppState;
-use crate::util::{ApiResp, body_i64, body_str, db_err, json_ok, mask_key};
+use crate::util::{ApiResp, body_i64, body_str, db_err, json_ok};
 use axum::extract::{Path, Query, State};
 use axum::{Extension, Json};
 use ruoyi_core::response::{ApiError, RuoYi};
@@ -3912,8 +3912,9 @@ pub async fn llm_pool_status(
 
 pub async fn llm_pool_reset(
     State(state): State<AppState>,
-    Extension(_user): Extension<CurrentUser>,
+    Extension(user): Extension<CurrentUser>,
 ) -> ApiResp {
+    require(&user, "business:llm:edit")?;
     state.llm_pool.reset();
     let _ = state.db.execute(
         "UPDATE biz_llm_profile SET fail_count = 0, cooldown_until = 0",
@@ -4044,8 +4045,9 @@ pub async fn llm_delete_task_chat(
 
 pub async fn llm_quota_refresh(
     State(state): State<AppState>,
-    Extension(_user): Extension<CurrentUser>,
+    Extension(user): Extension<CurrentUser>,
 ) -> ApiResp {
+    require(&user, "business:llm:edit")?;
     let n = state
         .db
         .execute("UPDATE biz_llm_profile SET quota_used = 0", &[])
@@ -4055,9 +4057,10 @@ pub async fn llm_quota_refresh(
 
 pub async fn llm_test(
     State(state): State<AppState>,
-    Extension(_user): Extension<CurrentUser>,
+    Extension(user): Extension<CurrentUser>,
     Json(body): Json<Value>,
 ) -> ApiResp {
+    require(&user, "business:task:query")?;
     let profiles = crate::llm::load_pool(&state)?;
     if profiles.is_empty() {
         return Err(ApiError::warn("未配置可用的 LLM 通道"));
@@ -4661,11 +4664,6 @@ pub async fn session_revoke_current(
 ) -> ApiResp {
     state.tokens.remove(&user.token_id);
     json_ok(RuoYi::ok_msg("当前会话已吊销，请重新登录"))
-}
-
-#[allow(dead_code)]
-fn _unused(s: &str) -> String {
-    mask_key(s)
 }
 
 /// GET /business/knowledge/search?q= — 全文检索（PostgreSQL simple 配置 tsvector + ILIKE 混合打分，兼容中文子串）
