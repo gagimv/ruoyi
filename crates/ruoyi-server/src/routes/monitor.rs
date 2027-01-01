@@ -666,31 +666,30 @@ static CPU_PREV_SAMPLE: OnceLock<parking_lot::Mutex<Option<(u64, u64, u64)>>> = 
 
 async fn read_cpu_usage_pct() -> (f64, f64) {
     let lock = CPU_PREV_SAMPLE.get_or_init(|| parking_lot::Mutex::new(None));
-    let line = std::fs::read_to_string("/proc/stat").ok().and_then(|s| {
-        s.lines()
-            .find(|l| l.starts_with("cpu "))
-            .map(|l| l.to_string())
-    });
-    let Some(cur) = line.as_deref().and_then(parse_proc_stat_cpu) else {
+    let read_sample = || {
+        std::fs::read_to_string("/proc/stat")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.starts_with("cpu "))
+                    .map(|l| l.to_string())
+            })
+            .and_then(|s| parse_proc_stat_cpu(&s))
+    };
+    let Some(cur) = read_sample() else {
         return (0.0, 0.0);
     };
-    if let Some(prev) = *lock.lock() {
+    // 注意：parking_lot::Mutex 不可重入，守卫必须在独立语句作用域内取完即放，禁止跨 if let 块持有后再 lock
+    let prev = { *lock.lock() };
+    if let Some(prev) = prev {
         if let Some((u, s)) = sample_cpu_delta(prev, cur) {
             *lock.lock() = Some(cur);
             return (round1(u), round1(s));
         }
     }
-    // 首次请求无历史样本：短间隔 60ms 连采两次得出真实瞬时占用
-    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
-    let second = std::fs::read_to_string("/proc/stat")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find(|l| l.starts_with("cpu "))
-                .map(|l| l.to_string())
-        })
-        .and_then(|s| parse_proc_stat_cpu(&s));
-    if let Some(cur2) = second {
+    // 首次请求无历史样本：短间隔 200ms 连采两次得出真实瞬时占用
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    if let Some(cur2) = read_sample() {
         let out = sample_cpu_delta(cur, cur2).unwrap_or((0.0, 0.0));
         *lock.lock() = Some(cur2);
         return (round1(out.0), round1(out.1));

@@ -455,6 +455,27 @@ async fn system_crud_and_monitor_endpoints_work() {
     let (_, srv) = call(&app, Method::GET, "/monitor/server", Some(&token), None).await;
     assert_eq!(srv["code"], 200);
     assert_eq!(srv["jvm"]["name"], "ruoyi-rust");
+    // 回归：第二次及并发调用不得因 CPU 采样缓存互斥锁重入而死锁
+    let mut srv_hits = Vec::new();
+    for _ in 0..4 {
+        srv_hits.push(call(
+            &app,
+            Method::GET,
+            "/monitor/server",
+            Some(&token),
+            None,
+        ));
+    }
+    let results = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        futures_util::future::join_all(srv_hits),
+    )
+    .await
+    .expect("concurrent /monitor/server calls timed out (possible mutex deadlock)");
+    for (_, s) in results {
+        assert_eq!(s["code"], 200);
+        assert!(s["cpu"]["usage"].as_f64().unwrap_or(-1.0) >= 0.0);
+    }
     let (_, names) = call(
         &app,
         Method::GET,
