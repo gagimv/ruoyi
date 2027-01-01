@@ -571,7 +571,7 @@ async fn ext_tools_all_real_implementations() {
                 ("title", json!("测试严重漏洞")),
                 ("severity", json!("critical")),
                 ("source", json!("test")),
-                ("published", json!("2026-12-01")),
+                ("published", json!(now_string()[..10].to_string())), // 动态当天日期，避免硬编码跨月/跨年后超出 days=30 窗口
                 ("summary", json!("测试漏洞摘要")),
                 ("poc_available", json!(1)),
                 ("create_time", json!(now_string())),
