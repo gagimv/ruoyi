@@ -3337,7 +3337,7 @@ pub async fn settings_web_search_test(
 
 const RECOVERY_CHARSET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
-fn gen_recovery_code() -> String {
+pub(crate) fn gen_recovery_code() -> String {
     let mut out = String::new();
     let seed = format!(
         "{}-{}-{}",

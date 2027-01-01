@@ -17,8 +17,9 @@ use ruoyi_core::response::RuoYi;
 /// GET /business/lateral/overview — 策略 + 手法画像 + 今日统计 + 最近事件
 pub async fn overview(
     State(state): State<AppState>,
-    Extension(_user): Extension<CurrentUser>,
+    Extension(user): Extension<CurrentUser>,
 ) -> ApiResp {
+    require(&user, "business:task:query")?;
     json_ok(RuoYi::ok_data(json!({
         "policy": lo::policy_json(&state),
         "techniques": lo::techniques_json(),
@@ -30,13 +31,17 @@ pub async fn overview(
 /// GET /business/lateral/events?taskId=&limit= — 横向事件历史（真实守卫记录）
 pub async fn events(
     State(state): State<AppState>,
-    Extension(_user): Extension<CurrentUser>,
+    Extension(user): Extension<CurrentUser>,
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResp {
+    require(&user, "business:task:query")?;
     let task_id = q
         .get("taskId")
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(0);
+    if task_id > 0 {
+        crate::routes::business::ensure_task_visible(&state, &user, task_id)?;
+    }
     let limit = q
         .get("limit")
         .and_then(|v| v.parse::<usize>().ok())
@@ -74,8 +79,9 @@ pub async fn plan(
 /// GET /business/sandbox/status — 沙箱执行底座运行态
 pub async fn sandbox_status(
     State(state): State<AppState>,
-    Extension(_user): Extension<CurrentUser>,
+    Extension(user): Extension<CurrentUser>,
 ) -> ApiResp {
+    require(&user, "business:task:query")?;
     json_ok(RuoYi::ok_data(crate::sandbox::status(&state).await))
 }
 

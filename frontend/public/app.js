@@ -361,7 +361,7 @@ function showLogin(msg = "") {
             '<label>' + t("login.username", "用户名") + '<input id="login-username" autocomplete="username" value="" placeholder="用户名" aria-required="true" aria-describedby="login-user-err"/><span class="field-error" id="login-user-err" role="alert"></span></label>' +
             '<label>' + t("login.password", "密码") + '<span class="input-wrap"><input id="login-password" type="password" autocomplete="current-password" value="" placeholder="密码" aria-required="true" aria-describedby="login-pass-err"/><button type="button" class="icon-btn" id="login-pw-toggle" aria-label="显示或隐藏密码">◉</button></span><span class="field-error" id="login-pass-err" role="alert"></span></label>' +
             '<div id="captcha-row" class="captcha-row" style="display:none"><label>验证码<input id="login-code" maxlength="5" placeholder="验证码" /></label><img id="captcha-img" alt="验证码" title="点击刷新" /></div>' +
-            '<div id="mfa-row" class="captcha-row" style="display:none"><label>MFA 验证码 / 恢复码<input id="mfa-code" placeholder="6 位 TOTP 或恢复码" /></label></div>' +
+            '<div id="mfa-row" class="captcha-row" style="display:none;flex-direction:column;align-items:stretch"><label>MFA 验证码 / 恢复码<input id="mfa-code" placeholder="6 位 TOTP 或恢复码" autocomplete="one-time-code" /></label><a href="javascript:void(0)" id="mfa-back" style="font-size:12px;margin-top:4px">← 返回重新输入账号密码</a></div>' +
             '<button class="btn btn-primary btn-block" type="submit" id="login-btn">登 录</button>' +
             '<div id="login-msg" class="login-msg">' + esc(msg) + "</div>" +
           '</form>' +
@@ -392,6 +392,7 @@ function showLogin(msg = "") {
       if (lb) lb.onclick = async () => {
         try {
           const res = await api("/auth/ldap/login", { method: "POST", auth: false, body: { username: $("#ldap-user").value.trim(), password: $("#ldap-pass").value } });
+          if (res.mfaRequired) { enterMfaStep(res.mfaToken); return; }
           state.token = res.token;
           localStorage.setItem("ruoyi_token", res.token);
           await enterApp();
@@ -422,6 +423,26 @@ function showLogin(msg = "") {
     if (input) input.addEventListener("input", () => setFieldError(err, ""));
   });
   let mfaToken = "";
+  const resetMfaStep = () => {
+    mfaToken = "";
+    const mrow = $("#mfa-row");
+    if (mrow) mrow.style.display = "none";
+    const mcode = $("#mfa-code");
+    if (mcode) mcode.value = "";
+    const lbtn = $("#login-btn");
+    if (lbtn) lbtn.textContent = "登 录";
+  };
+  const enterMfaStep = (token) => {
+    mfaToken = token;
+    $("#mfa-row").style.display = "flex";
+    const crow = $("#captcha-row");
+    if (crow) crow.style.display = "none";
+    $("#login-btn").textContent = "验证 MFA";
+    $("#login-msg").textContent = "请输入验证器 6 位验证码，或使用一次性恢复码";
+    setTimeout(() => { const mc = $("#mfa-code"); if (mc) mc.focus(); }, 50);
+  };
+  const mback = $("#mfa-back");
+  if (mback) mback.onclick = () => { resetMfaStep(); loadCaptcha(); };
   $("#login-form").addEventListener("submit", async (ev) => {
     ev.preventDefault();
     const btn = $("#login-btn");
@@ -460,6 +481,7 @@ function showLogin(msg = "") {
         const res = await api("/mfa/verify", { method: "POST", auth: false, body: { mfaToken, code: $("#mfa-code").value.trim() } });
         state.token = res.token;
         localStorage.setItem("ruoyi_token", res.token);
+        if (res.usedRecoveryCode) toast("已使用一次性恢复码登录（该码已作废），建议登录后及时重新生成恢复码");
         await enterApp();
         return;
       }
@@ -471,10 +493,7 @@ function showLogin(msg = "") {
       }
       const res = await api("/login", { method: "POST", body, auth: false });
       if (res.mfaRequired) {
-        mfaToken = res.mfaToken;
-        $("#mfa-row").style.display = "flex";
-        $("#login-btn").textContent = "验证 MFA";
-        msgEl.textContent = "请输入验证器 6 位验证码，或使用一次性恢复码";
+        enterMfaStep(res.mfaToken);
         btn.disabled = false;
         return;
       }
@@ -484,8 +503,19 @@ function showLogin(msg = "") {
     } catch (e) {
       msgEl.textContent = e.message;
       btn.disabled = false;
-      btn.textContent = mfaToken ? "验证 MFA" : "登 录";
-      loadCaptcha();
+      if (mfaToken) {
+        if (/票据无效或已过期|验证失败次数过多|未启用 MFA/.test(String(e.message || ""))) {
+          resetMfaStep();
+          loadCaptcha();
+        } else {
+          btn.textContent = "验证 MFA";
+          const mc = $("#mfa-code");
+          if (mc) { mc.value = ""; mc.focus(); }
+        }
+      } else {
+        btn.textContent = "登 录";
+        loadCaptcha();
+      }
     }
   });
 }
@@ -857,7 +887,7 @@ function openChangePasswordModal() {
   };
 }
 
-async function openMfaModal() {
+async function openMfaModal(justIssuedCodes) {
   let st = { enabled: false, configured: false };
   try {
     const r = await api("/business/mfa/status");
@@ -875,14 +905,22 @@ async function openMfaModal() {
       (st.enabled
         ? '<input id="mfa-off-code" placeholder="6 位验证码（关闭 MFA 需要）"/><button class="btn" id="mfa-off">关闭 MFA</button>'
         : '<button class="btn btn-primary" id="mfa-setup">生成 TOTP 密钥</button><div id="mfa-setup-out"></div><input id="mfa-on-code" placeholder="验证器 6 位验证码"/><button class="btn btn-primary" id="mfa-on">启用 MFA</button>') +
-      '<hr/><button class="btn" id="mfa-regen">重新生成恢复码（8 个，仅展示一次）</button><div id="mfa-regen-out"></div></div>',
+      '<hr/><button class="btn" id="mfa-regen">重新生成恢复码（8 个，仅展示一次）</button><div id="mfa-regen-out"></div></div>' +
+      '<p class="hint" style="margin-top:8px">支持 RFC 6238 TOTP 验证器（Google Authenticator / Microsoft Authenticator 等）；开启后登录需二次验证，每个恢复码可应急登录一次。密钥已加密存储。</p>',
   );
+  if (Array.isArray(justIssuedCodes) && justIssuedCodes.length) {
+    $("#mfa-regen-out").innerHTML = '<pre class="code">' + esc(justIssuedCodes.join("\n")) + '</pre><p class="hint">启用成功！以上恢复码仅本次展示，请立即保存；每个只能使用一次。</p>';
+  }
   const setupBtn = $("#mfa-setup");
   if (setupBtn) setupBtn.onclick = async () => {
     try {
       const r = await api("/business/mfa/setup", { method: "POST", body: {} });
-      $("#mfa-setup-out").innerHTML = '<pre class="code">密钥：' + esc(r.data.secret) + "\nURI：" + esc(r.data.otpauthUrl) + "</pre>";
-      toast("请用验证器录入密钥");
+      $("#mfa-setup-out").innerHTML = '<pre class="code">密钥（手动录入）：' + esc(r.data.secret) + "\nURI：" + esc(r.data.otpauthUrl) + '</pre><button type="button" class="btn btn-sm" id="mfa-copy-key">复制密钥</button>';
+      const ck = $("#mfa-copy-key");
+      if (ck) ck.onclick = async () => {
+        try { await navigator.clipboard.writeText(r.data.secret); toast("密钥已复制，请粘贴到验证器"); } catch { toast("复制失败，请手动选中复制"); }
+      };
+      toast("请用验证器录入密钥后输入 6 位验证码启用");
     } catch (e) {
       toast(e.message, "err");
     }
@@ -892,7 +930,7 @@ async function openMfaModal() {
     try {
       const r = await api("/business/mfa/enable", { method: "POST", body: { code: $("#mfa-on-code").value.trim() } });
       toast(r.msg);
-      openMfaModal();
+      openMfaModal((r.data && r.data.recoveryCodes) || []);
     } catch (e) {
       toast(e.message, "err");
     }

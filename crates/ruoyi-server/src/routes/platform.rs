@@ -1029,10 +1029,16 @@ pub async fn dashboard_summary(
 
 pub async fn token_usage(
     State(state): State<AppState>,
-    Extension(_user): Extension<CurrentUser>,
+    Extension(user): Extension<CurrentUser>,
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResp {
+    require(&user, "business:task:query")?;
     let task_id = q.get("taskId").and_then(|v| v.parse::<i64>().ok());
+    if let Some(tid) = task_id {
+        if tid > 0 {
+            crate::routes::business::ensure_task_visible(&state, &user, tid)?;
+        }
+    }
     let rows = state.db.list_token_usage(task_id).map_err(db_err)?;
     let total = rows.len() as i64;
     json_ok(RuoYi::table(
@@ -1043,16 +1049,18 @@ pub async fn token_usage(
 
 pub async fn token_daily(
     State(state): State<AppState>,
-    Extension(_user): Extension<CurrentUser>,
+    Extension(user): Extension<CurrentUser>,
 ) -> ApiResp {
+    require(&user, "business:task:query")?;
     let rows = state.db.token_daily_stats().map_err(db_err)?;
     json_ok(RuoYi::ok_data(Value::Array(rows)))
 }
 
 pub async fn token_summary(
     State(state): State<AppState>,
-    Extension(_user): Extension<CurrentUser>,
+    Extension(user): Extension<CurrentUser>,
 ) -> ApiResp {
+    require(&user, "business:task:query")?;
     let summary = state.db.token_summary().map_err(db_err)?;
     let ledger = TokenLedger::new();
     let cost = ledger.cost_estimate("deepseek-chat");

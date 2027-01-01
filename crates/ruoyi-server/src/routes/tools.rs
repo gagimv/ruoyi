@@ -3168,7 +3168,11 @@ pub async fn intercept_evaluate(
     Extension(user): Extension<CurrentUser>,
     Json(body): Json<Value>,
 ) -> ApiResp {
+    require(&user, "business:intercept:list")?;
     let task_id = body_i64(&body, "taskId");
+    if task_id > 0 {
+        crate::routes::business::ensure_task_visible(&state, &user, task_id)?;
+    }
     let kind = {
         let k = body_str(&body, "kind");
         if k.is_empty() { "command".into() } else { k }
@@ -3335,7 +3339,7 @@ pub fn apply_intercept_decision(
     }
     let tid = row["tid"].as_i64().unwrap_or(0);
 
-    // 跨任务隔离门控（参照 Pojun HandleAsk 绑定调用 worker 的 taskID 语义）：
+    // 跨任务隔离门控（参照原设计 HandleAsk 绑定调用 worker 的 taskID 语义）：
     // 只有任务当前确实存在、状态为 running、且审批单创建时间不早于该任务的创建时间（排除 task_id 复用遗留的孤儿单据），
     // 才允许向引擎投递 hint/steer、新建续跑意图或唤醒任务。绝不向已停止/已删除/无关任务注入新工作。
     let can_resume = if approve && tid > 0 {
@@ -3495,7 +3499,7 @@ pub fn apply_intercept_decision(
     })
 }
 
-/// 任务停止/取消/完成时，将其名下仍待审批的单据原子收口为 rejected（对齐 Pojun HandleAsk `<-ctx.Done()` 分支）。
+/// 任务停止/取消/完成时，将其名下仍待审批的单据原子收口为 rejected（对齐参考实现 HandleAsk `<-ctx.Done()` 分支）。
 /// 防止旧运行遗留的 pending 在超时自动批准或后续重跑中被错误执行。
 pub fn cancel_pending_intercepts_for_task(state: &AppState, task_id: i64, reason: &str) -> u64 {
     if task_id <= 0 {
@@ -3618,9 +3622,9 @@ pub async fn intercept_history(
     json_ok(RuoYi::ok_data(Value::Array(rows)))
 }
 
-// ==================== 工作区文件（对齐 Pojun workspace.go） ====================
+// ==================== 工作区文件（对齐原设计 workspace.go） ====================
 
-/// 在线读取/编辑上限：超过后只返回 too_large 标记，引导下载查看（与 Pojun maxWorkspaceRead 一致）。
+/// 在线读取/编辑上限：超过后只返回 too_large 标记，引导下载查看（与原设计 maxWorkspaceRead 一致）。
 const WS_MAX_READ: u64 = 2 * 1024 * 1024;
 /// 单次上传上限。
 const WS_MAX_UPLOAD: usize = 128 * 1024 * 1024;

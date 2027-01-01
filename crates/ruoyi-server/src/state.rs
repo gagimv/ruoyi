@@ -596,22 +596,62 @@ impl LlmPoolState {
 
 #[derive(Default)]
 pub struct MfaChallenges {
-    inner: Mutex<HashMap<String, (i64, i64)>>,
+    inner: Mutex<HashMap<String, (i64, i64, u32)>>,
 }
 
 impl MfaChallenges {
     pub fn issue(&self, user_id: i64) -> String {
         let token = format!("mfa-{}", uuid::Uuid::new_v4().simple());
         let expire = ruoyi_core::time::now_ts() + 300;
-        self.inner.lock().insert(token.clone(), (user_id, expire));
+        let mut map = self.inner.lock();
+        map.retain(|_, (_, exp, _)| *exp > now_ts_safe());
+        if map.len() >= 20_000 {
+            let mut oldest_key: Option<String> = None;
+            let mut oldest_exp = i64::MAX;
+            for (k, (_, exp, _)) in map.iter() {
+                if *exp < oldest_exp {
+                    oldest_exp = *exp;
+                    oldest_key = Some(k.clone());
+                }
+            }
+            if let Some(k) = oldest_key {
+                map.remove(&k);
+            }
+        }
+        map.insert(token.clone(), (user_id, expire, 0));
         token
     }
-    pub fn take(&self, token: &str) -> Option<i64> {
-        let now = ruoyi_core::time::now_ts();
+
+    /// 查看票据对应用户（不消费；有效期内允许最多 5 次 OTP 尝试）。
+    pub fn peek(&self, token: &str) -> Option<i64> {
+        let now = now_ts_safe();
         let mut map = self.inner.lock();
-        map.retain(|_, (_, exp)| *exp > now);
-        map.remove(token).map(|(uid, _)| uid)
+        map.retain(|_, (_, exp, _)| *exp > now);
+        map.get(token).map(|(uid, _, _)| *uid)
     }
+
+    /// 验证通过后消费票据。
+    pub fn consume(&self, token: &str) {
+        self.inner.lock().remove(token);
+    }
+
+    /// 记录一次失败，返回剩余尝试次数（0 表示已达上限作废并移除票据）。
+    pub fn record_fail(&self, token: &str) -> u32 {
+        let mut map = self.inner.lock();
+        let Some((_, _, attempts)) = map.get_mut(token) else {
+            return 0;
+        };
+        *attempts += 1;
+        if *attempts >= 5 {
+            map.remove(token);
+            return 0;
+        }
+        5 - *attempts
+    }
+}
+
+fn now_ts_safe() -> i64 {
+    ruoyi_core::time::now_ts().max(0)
 }
 
 /// 图形验证码存储：uuid -> (code, expire_ts)。
@@ -624,9 +664,11 @@ impl CaptchaStore {
     pub fn issue(&self, code: &str) -> String {
         let uuid = uuid::Uuid::new_v4().simple().to_string();
         let expire = ruoyi_core::time::now_ts() + 300;
-        self.inner
-            .lock()
-            .insert(uuid.clone(), (code.to_string(), expire));
+        let mut map = self.inner.lock();
+        if map.len() >= 20_000 {
+            map.retain(|_, (_, exp)| *exp > now_ts_safe());
+        }
+        map.insert(uuid.clone(), (code.to_string(), expire));
         uuid
     }
 

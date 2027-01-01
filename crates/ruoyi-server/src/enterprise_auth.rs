@@ -191,6 +191,10 @@ pub async fn ldap_login(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResp {
+    let ip_early = crate::util::client_ip(&headers);
+    if !crate::routes::auth::rl_allow(&state, &format!("ldap-ip:{ip_early}"), 20, 300) {
+        return Err(ApiError::new(429, "LDAP 登录请求过于频繁，请稍后再试"));
+    }
     let Some(cfg) = ldap_config() else {
         return Err(ApiError::bad_request("未配置 LDAP（RUOYI_LDAP_*）"));
     };
@@ -262,6 +266,23 @@ pub async fn ldap_login(
     }
     let (uid, uname, nick, dept_id, dept_name) =
         provision_external_user(&state, &username, &cn, &mail, "ldap")?;
+    let mfa_on = state
+        .db
+        .query_i64(
+            "SELECT mfa_enabled FROM sys_user WHERE user_id = ?",
+            &[json!(uid)],
+        )
+        .unwrap_or(0)
+        != 0;
+    if mfa_on {
+        let mfa_token = state.mfa.issue(uid);
+        return json_ok(RuoYi::ok_extra(json!({
+            "msg": "需要 MFA 验证码",
+            "mfaRequired": true,
+            "mfaToken": mfa_token,
+            "token": Value::Null
+        })));
+    }
     let token = crate::routes::auth::create_session_for_user(
         &state, &headers, uid, &uname, &nick, dept_id, &dept_name,
     )?;

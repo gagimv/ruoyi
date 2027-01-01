@@ -856,14 +856,17 @@ delete_endpoint!(
 
 pub async fn config_by_key(
     State(state): State<AppState>,
-    Extension(_user): Extension<CurrentUser>,
+    Extension(user): Extension<CurrentUser>,
     Path(config_key): Path<String>,
 ) -> ApiResp {
+    if crate::secret::is_sensitive_key(&config_key) {
+        require(&user, "system:config:list")?;
+    }
     match state.db.config_by_key(&config_key).map_err(db_err)? {
         Some(v) => {
             if crate::secret::is_sensitive_key(&config_key) {
                 let plain = crate::secret::decrypt(&state.config, &v);
-                let shown = if crate::routes::backup::plain_enabled(&state) {
+                let shown = if user.admin && crate::routes::backup::plain_enabled(&state) {
                     plain
                 } else {
                     crate::secret::mask_secret(&plain)

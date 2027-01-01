@@ -1648,3 +1648,219 @@ async fn admin_host_allow_guard_blocks_unknown_host() {
     assert_eq!(resp2.status(), StatusCode::OK);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn mfa_recovery_ticket_retry_and_secret_encryption() {
+    let _g = lock_tests();
+    let (state, dir) = test_state();
+    let app = build_router(state.clone());
+    let token = login(&app, "admin", "admin123").await;
+
+    // 1) setup -> secret 加密落库
+    let (_, setup) = call(
+        &app,
+        Method::POST,
+        "/business/mfa/setup",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(setup["code"], 200, "{setup}");
+    let secret = setup["data"]["secret"].as_str().unwrap().to_string();
+    let stored: String = state
+        .db
+        .query_one(
+            "SELECT mfa_secret AS s FROM sys_user WHERE user_name = 'admin'",
+            &[],
+        )
+        .unwrap()
+        .unwrap()["s"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        stored.starts_with("enc:v1:"),
+        "mfa_secret must be encrypted at rest: {stored}"
+    );
+    assert_ne!(stored, secret);
+
+    // 2) enable with TOTP -> auto returns 8 recovery codes
+    let step = chrono::Utc::now().timestamp().max(0) as u64 / 30;
+    let code = ruoyi_core::totp::totp_code(&secret, step, 6).unwrap();
+    let (_, en) = call(
+        &app,
+        Method::POST,
+        "/business/mfa/enable",
+        Some(&token),
+        Some(json!({"code": code})),
+    )
+    .await;
+    assert_eq!(en["code"], 200, "{en}");
+    let codes = en["data"]["recoveryCodes"].as_array().unwrap().clone();
+    assert_eq!(codes.len(), 8, "must issue 8 recovery codes: {en}");
+
+    // 3) re-setup while enabled must be rejected
+    let (_, setup2) = call(
+        &app,
+        Method::POST,
+        "/business/mfa/setup",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_ne!(
+        setup2["code"], 200,
+        "re-setup while enabled must be rejected: {setup2}"
+    );
+
+    // 4) ticket survives a wrong OTP attempt; correct OTP on same ticket succeeds
+    let (_, lg1) = call(
+        &app,
+        Method::POST,
+        "/login",
+        None,
+        Some(json!({"username": "admin", "password": "admin123"})),
+    )
+    .await;
+    let mt1 = lg1["mfaToken"].as_str().unwrap().to_string();
+    let cur_c = ruoyi_core::totp::totp_code(
+        &secret,
+        chrono::Utc::now().timestamp().max(0) as u64 / 30,
+        6,
+    )
+    .unwrap();
+    let wrong_c = if cur_c == "000000" {
+        "123456"
+    } else {
+        "000000"
+    };
+    let (_, bad) = call(
+        &app,
+        Method::POST,
+        "/mfa/verify",
+        None,
+        Some(json!({"mfaToken": mt1, "code": wrong_c})),
+    )
+    .await;
+    assert_ne!(bad["code"], 200, "wrong OTP must fail");
+    let c2 = ruoyi_core::totp::totp_code(
+        &secret,
+        chrono::Utc::now().timestamp().max(0) as u64 / 30,
+        6,
+    )
+    .unwrap();
+    let (_, okv) = call(
+        &app,
+        Method::POST,
+        "/mfa/verify",
+        None,
+        Some(json!({"mfaToken": mt1, "code": c2})),
+    )
+    .await;
+    assert_eq!(
+        okv["code"], 200,
+        "correct OTP on retried ticket must pass: {okv}"
+    );
+    assert!(okv["token"].as_str().is_some());
+
+    // 5) one-time recovery code works once and only once
+    let rc0 = codes[0].as_str().unwrap().to_string();
+    let (_, lg2) = call(
+        &app,
+        Method::POST,
+        "/login",
+        None,
+        Some(json!({"username": "admin", "password": "admin123"})),
+    )
+    .await;
+    let mt2 = lg2["mfaToken"].as_str().unwrap().to_string();
+    let (_, rv1) = call(
+        &app,
+        Method::POST,
+        "/mfa/verify",
+        None,
+        Some(json!({"mfaToken": mt2, "code": rc0})),
+    )
+    .await;
+    assert_eq!(rv1["code"], 200, "first recovery code use must pass: {rv1}");
+    assert_eq!(rv1["usedRecoveryCode"], true, "{rv1}");
+
+    let (_, lg3) = call(
+        &app,
+        Method::POST,
+        "/login",
+        None,
+        Some(json!({"username": "admin", "password": "admin123"})),
+    )
+    .await;
+    let mt3 = lg3["mfaToken"].as_str().unwrap().to_string();
+    let (_, rv2) = call(
+        &app,
+        Method::POST,
+        "/mfa/verify",
+        None,
+        Some(json!({"mfaToken": mt3, "code": rc0})),
+    )
+    .await;
+    assert_ne!(
+        rv2["code"], 200,
+        "reused recovery code must be rejected: {rv2}"
+    );
+
+    // 6) 5 wrong attempts exhaust ticket
+    let (_, lg4) = call(
+        &app,
+        Method::POST,
+        "/login",
+        None,
+        Some(json!({"username": "admin", "password": "admin123"})),
+    )
+    .await;
+    let mt4 = lg4["mfaToken"].as_str().unwrap().to_string();
+    for i in 0..5 {
+        let cc = ruoyi_core::totp::totp_code(
+            &secret,
+            chrono::Utc::now().timestamp().max(0) as u64 / 30,
+            6,
+        )
+        .unwrap();
+        let wc = if cc == "000000" { "123456" } else { "000000" };
+        let (st, resp) = call(
+            &app,
+            Method::POST,
+            "/mfa/verify",
+            None,
+            Some(json!({"mfaToken": mt4, "code": wc})),
+        )
+        .await;
+        let _ = st;
+        if i < 4 {
+            assert_eq!(
+                resp["code"], 500,
+                "attempt {i} should be normal failure: {resp}"
+            );
+        } else {
+            assert_eq!(resp["code"], 429, "5th failure must exhaust ticket: {resp}");
+        }
+    }
+
+    // cleanup: disable MFA with current OTP
+    let mfa_jwt = okv["token"].as_str().unwrap().to_string();
+    let c3 = ruoyi_core::totp::totp_code(
+        &secret,
+        chrono::Utc::now().timestamp().max(0) as u64 / 30,
+        6,
+    )
+    .unwrap();
+    let (_, dis) = call(
+        &app,
+        Method::POST,
+        "/business/mfa/disable",
+        Some(&mfa_jwt),
+        Some(json!({"code": c3})),
+    )
+    .await;
+    assert_eq!(dis["code"], 200, "{dis}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

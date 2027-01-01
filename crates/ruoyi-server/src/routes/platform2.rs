@@ -17,6 +17,10 @@ use ruoyi_store::db::parse_ids;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
+fn sha256_hex_local(s: &str) -> String {
+    ruoyi_core::crypto::sha256_hex(s.as_bytes())
+}
+
 fn page_limit(q: &HashMap<String, String>, default: i64, max: i64) -> i64 {
     q.get("limit")
         .and_then(|v| v.parse::<i64>().ok())
@@ -3905,8 +3909,9 @@ pub async fn task_archives(
 
 pub async fn llm_pool_status(
     State(state): State<AppState>,
-    Extension(_user): Extension<CurrentUser>,
+    Extension(user): Extension<CurrentUser>,
 ) -> ApiResp {
+    require(&user, "business:task:query")?;
     json_ok(RuoYi::ok_data(crate::llm::pool_status(&state)?))
 }
 
@@ -3925,9 +3930,15 @@ pub async fn llm_pool_reset(
 
 pub async fn llm_records(
     State(state): State<AppState>,
-    Extension(_user): Extension<CurrentUser>,
+    Extension(user): Extension<CurrentUser>,
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResp {
+    require(&user, "business:task:query")?;
+    if let Some(tid) = q.get("taskId").and_then(|v| v.parse::<i64>().ok()) {
+        if tid > 0 {
+            crate::routes::business::ensure_task_visible(&state, &user, tid)?;
+        }
+    }
     let limit = page_limit(&q, 50, 200);
     let mut where_sql = String::from("1=1");
     let mut params: Vec<Value> = vec![];
@@ -4565,14 +4576,28 @@ pub async fn mfa_setup(
     State(state): State<AppState>,
     Extension(user): Extension<CurrentUser>,
 ) -> ApiResp {
+    let cur = state
+        .db
+        .query_one(
+            "SELECT mfa_enabled AS e FROM sys_user WHERE user_id = ?",
+            &[json!(user.user_id)],
+        )
+        .map_err(db_err)?
+        .unwrap_or_else(|| json!({}));
+    if cur["e"].as_i64().unwrap_or(0) != 0 {
+        return Err(ApiError::bad_request(
+            "MFA 已启用，禁止直接重置密钥；请先使用当前验证码关闭 MFA 后再重新设置",
+        ));
+    }
     let secret = totp::generate_secret();
+    let enc_secret = crate::secret::encrypt(&state.config, &secret);
     state
         .db
         .update(
             "sys_user",
             "user_id",
             user.user_id,
-            &[("mfa_secret", json!(secret)), ("mfa_enabled", json!(0))],
+            &[("mfa_secret", json!(enc_secret)), ("mfa_enabled", json!(0))],
         )
         .map_err(db_err)?;
     let url = totp::otpauth_url("ruoyi", &user.user_name, &secret);
@@ -4595,7 +4620,12 @@ pub async fn mfa_enable(
         )
         .map_err(db_err)?
         .unwrap_or_else(|| json!({}));
-    let secret = row["s"].as_str().unwrap_or("").to_string();
+    let raw_secret = row["s"].as_str().unwrap_or("").to_string();
+    let secret = if crate::secret::is_encrypted(&raw_secret) {
+        crate::secret::decrypt(&state.config, &raw_secret)
+    } else {
+        raw_secret
+    };
     if secret.is_empty() {
         return Err(ApiError::bad_request(
             "请先调用 /business/mfa/setup 生成密钥",
@@ -4604,16 +4634,37 @@ pub async fn mfa_enable(
     if !totp::verify_totp(&secret, &code) {
         return Err(ApiError::bad_request("验证码错误或已过期"));
     }
+    // 启用 MFA 同时自动生成 8 个一次性恢复码（库内仅保存 sha256 摘要）
+    let mut plain_codes = Vec::new();
+    let mut hashes = Vec::new();
+    for _ in 0..8 {
+        let c = crate::routes::workbench::gen_recovery_code();
+        hashes.push(sha256_hex_local(&c));
+        plain_codes.push(c);
+    }
     state
         .db
         .update(
             "sys_user",
             "user_id",
             user.user_id,
-            &[("mfa_enabled", json!(1))],
+            &[
+                ("mfa_enabled", json!(1)),
+                ("mfa_recovery_codes", json!(hashes)),
+            ],
         )
         .map_err(db_err)?;
-    json_ok(RuoYi::ok_msg("MFA 已启用"))
+    crate::audit::record(
+        &state,
+        &user.user_name,
+        "mfa_enabled",
+        &user.user_id.to_string(),
+        json!({}),
+    );
+    json_ok(RuoYi::ok_msg_data(
+        "MFA 已启用，请妥善保存一次性恢复码",
+        json!({ "enabled": true, "recoveryCodes": plain_codes, "remaining": plain_codes.len() }),
+    ))
 }
 
 pub async fn mfa_disable(
@@ -4631,7 +4682,13 @@ pub async fn mfa_disable(
         .unwrap_or_else(|| json!({}));
     if row["e"].as_i64().unwrap_or(0) != 0 {
         let code = body_str(&body, "code");
-        if !totp::verify_totp(row["s"].as_str().unwrap_or(""), &code) {
+        let raw_secret = row["s"].as_str().unwrap_or("");
+        let secret = if crate::secret::is_encrypted(raw_secret) {
+            crate::secret::decrypt(&state.config, raw_secret)
+        } else {
+            raw_secret.to_string()
+        };
+        if !totp::verify_totp(&secret, &code) {
             return Err(ApiError::bad_request("关闭 MFA 需要提供有效的 6 位验证码"));
         }
     }
@@ -4641,7 +4698,11 @@ pub async fn mfa_disable(
             "sys_user",
             "user_id",
             user.user_id,
-            &[("mfa_enabled", json!(0)), ("mfa_secret", json!(""))],
+            &[
+                ("mfa_enabled", json!(0)),
+                ("mfa_secret", json!("")),
+                ("mfa_recovery_codes", json!("[]")),
+            ],
         )
         .map_err(db_err)?;
     json_ok(RuoYi::ok_msg("MFA 已关闭"))

@@ -44,8 +44,8 @@ test("LLM-03 app.js, console-shell.js and index.html wire fingerprint route and 
   assert.match(app, /registerFingerprintViews/);
   assert.match(app, /key: "fingerprint"/);
   assert.match(shell, /"vulnintel", "fingerprint"/);
-  assert.doesNotMatch(html, /20261231-oc4|20261231-oc5/);
-  assert.ok(html.includes("20261231-oc6"));
+  assert.doesNotMatch(html, /20261231-oc[456]/);
+  assert.ok(html.includes("20261231-oc7"));
   const css = fs.readFileSync(path.join(pub, "console-theme.css"), "utf8");
   assert.match(css, /\.wb-babel-item\s*\{[^}]*position:\s*sticky/);
   assert.ok(pkg.scripts.check.includes("public/fingerprint-view.js"));
@@ -134,4 +134,32 @@ test("SEC-02 backend security hardening and key-exfil guards wired", () => {
   const plat = fs.readFileSync(path.join(crateSrc, "platform.rs"), "utf8");
   assert.match(plat, /fn ensure_conv_owner\(/);
   assert.match(plat, /let plain_mode = user\.admin &&/);
+});
+
+test("MFA-01 frontend login handles ticket expiry retry and recovery codes and OTP setup UX", () => {
+  const app = fs.readFileSync(path.join(pub, "app.js"), "utf8");
+  assert.match(app, /id="mfa-back"/);
+  assert.match(app, /const enterMfaStep = \(token\)/);
+  assert.match(app, /const resetMfaStep = \(\)/);
+  assert.match(app, /usedRecoveryCode/);
+  assert.match(app, /票据无效或已过期\|验证失败次数过多/);
+  assert.match(app, /openMfaModal\(\(r\.data && r\.data\.recoveryCodes\) \|\| \[\]\)/);
+  // RuoYi login page brand & copy untouched
+  for (const t of ["SpringBoot", "Mybatis", "Shiro", "Thymeleaf", "Bootstrap", "你若不离不弃，我必生死相依", "ruoyi.vip"]) {
+    assert.ok(app.includes(t), "missing RuoYi login copy: " + t);
+  }
+});
+
+test("MFA-02 backend OTP storage encryption, anti-spray throttling and permission hardening wired", () => {
+  const crateSrc = path.join(root, "../crates/ruoyi-server/src");
+  const auth = fs.readFileSync(path.join(crateSrc, "routes/auth.rs"), "utf8");
+  assert.match(auth, /render_captcha_svg/);
+  assert.match(auth, /ip_spray_blocked_secs/);
+  assert.match(auth, /state\.mfa\.peek\(&mfa_token\)/);
+  assert.match(auth, /usedRecoveryCode/);
+  const p2 = fs.readFileSync(path.join(crateSrc, "routes/platform2.rs"), "utf8");
+  assert.match(p2, /crate::secret::encrypt\(&state\.config, &secret\)/);
+  assert.match(p2, /禁止直接重置密钥/);
+  const sys = fs.readFileSync(path.join(crateSrc, "routes/system.rs"), "utf8");
+  assert.match(sys, /let shown = if user\.admin && crate::routes::backup::plain_enabled/);
 });
