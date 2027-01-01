@@ -2326,6 +2326,229 @@ pub fn spawn_background_sync(state: AppState) {
 // REST 管理接口
 // ============================================================================
 
+// ==================== HF 剩余空间探测（供顶栏「磁盘B」与服务监控） ====================
+
+/// 默认 100GB 预算（HF 免费套餐私有仓库存储配额 100GB；公开仓库为弹性额度，可用 biz.hf.quota_bytes 覆盖）。
+const DEFAULT_HF_QUOTA_BYTES: u64 = 100_000_000_000;
+const HF_QUOTA_CACHE_TTL: Duration = Duration::from_secs(120);
+
+static HF_QUOTA_CACHE: OnceLock<Mutex<Option<(Instant, Value)>>> = OnceLock::new();
+
+fn hf_quota_cache() -> &'static Mutex<Option<(Instant, Value)>> {
+    HF_QUOTA_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn cfg_hf_quota_override(cfg: &HfConfig, state: &AppState) -> Option<(u64, String)> {
+    let _ = cfg;
+    let from_map = state
+        .settings
+        .lock()
+        .get("biz.hf.quota_bytes")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<u64>().ok());
+    let from_env = std::env::var("RUOYI_HF_QUOTA_BYTES")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .and_then(|s| s.parse::<u64>().ok());
+    from_map
+        .or(from_env)
+        .filter(|v| *v > 0)
+        .map(|v| (v, "config".into()))
+}
+
+async fn fetch_hf_storage_quota(state: &AppState, cfg: &HfConfig) -> Result<Value, String> {
+    let mut b = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .user_agent("ruoyi-hf-persist/1.0");
+    if cfg.proxy.trim().is_empty() {
+        b = b.no_proxy();
+    } else if let Ok(px) = reqwest::Proxy::all(cfg.proxy.trim()) {
+        b = b.proxy(px).no_proxy();
+    }
+    let client = b
+        .build()
+        .map_err(|e| format!("构建 HF 配额 HTTP 客户端失败: {e}"))?;
+    let auth = |req: reqwest::RequestBuilder| {
+        if cfg.token.is_empty() {
+            req
+        } else {
+            req.header(AUTHORIZATION, format!("Bearer {}", cfg.token))
+        }
+    };
+
+    let info_url = format!("{}/api/{}s/{}", cfg.endpoint, cfg.repo_type, cfg.repo_id);
+    let resp = auth(client.get(&info_url))
+        .send()
+        .await
+        .map_err(|e| format!("查询 HF 仓库容量失败: {e}"))?;
+    let st = resp.status().as_u16();
+    if !(200..300).contains(&st) {
+        return Err(format!("HF 仓库信息返回 HTTP {st}"));
+    }
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析 HF 仓库容量 JSON 失败: {e}"))?;
+    let private = body["private"].as_bool().unwrap_or(false);
+
+    let siblings_sum = body["siblings"]
+        .as_array()
+        .map(|arr| arr.iter().map(|it| json_u64(&it["size"])).sum::<u64>())
+        .filter(|v| *v > 0);
+    let db_synced_bytes = || -> u64 {
+        state
+            .db
+            .query_json(
+                "SELECT COALESCE(SUM(size), 0) AS bytes FROM biz_hf_object WHERE status = 'synced'",
+                &[],
+            )
+            .ok()
+            .and_then(|rows| rows.into_iter().next())
+            .map(|r| json_u64(&r["bytes"]))
+            .unwrap_or(0)
+    };
+    let repo_used = match json_u64_opt(&body["usedStorage"]).or(siblings_sum) {
+        Some(v) => v,
+        None => db_synced_bytes(),
+    };
+
+    // 尝试汇总命名空间下该类型仓库的已用容量；失败时退回当前仓库已用量
+    let namespace = cfg
+        .repo_id
+        .split_once('/')
+        .map(|(o, _)| o)
+        .unwrap_or("")
+        .to_string();
+    let mut account_used = None;
+    if !namespace.is_empty() {
+        let list_url = format!(
+            "{}/api/{}s?author={}&limit=100&expand=usedStorage",
+            cfg.endpoint,
+            cfg.repo_type,
+            urlencode_segment(&namespace)
+        );
+        if let Ok(lr) = auth(client.get(&list_url)).send().await {
+            if lr.status().is_success() {
+                if let Ok(arr) = lr.json::<Value>().await {
+                    if let Some(items) = arr.as_array() {
+                        if !items.is_empty()
+                            && items
+                                .iter()
+                                .all(|it| json_u64_opt(&it["usedStorage"]).is_some())
+                        {
+                            account_used = Some(
+                                items
+                                    .iter()
+                                    .map(|it| json_u64(&it["usedStorage"]))
+                                    .sum::<u64>(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let account_used_val = account_used.unwrap_or(repo_used);
+
+    let hf_body_quota = ["storageLimit", "quotaBytes"]
+        .iter()
+        .filter_map(|k| json_u64_opt(&body[*k]))
+        .find(|v| *v > 0);
+    let (total_bytes, quota_source) = match cfg_hf_quota_override(cfg, state) {
+        Some((v, src)) => (v, src),
+        None => match hf_body_quota {
+            Some(v) => (v, "hf".into()),
+            None => {
+                let _ = private;
+                (DEFAULT_HF_QUOTA_BYTES, "default-100gb".into())
+            }
+        },
+    };
+    let used_bytes = account_used_val;
+    let free_bytes = total_bytes.saturating_sub(used_bytes);
+    let usage = if total_bytes > 0 {
+        (used_bytes as f64 * 100.0 / total_bytes as f64 * 100.0).round() / 100.0
+    } else {
+        0.0
+    };
+    Ok(json!({
+        "configured": true,
+        "available": true,
+        "stale": false,
+        "repoId": cfg.repo_id,
+        "repoType": cfg.repo_type,
+        "private": private,
+        "total": total_bytes,
+        "free": free_bytes,
+        "used": used_bytes,
+        "repoUsed": repo_used,
+        "accountUsed": account_used_val,
+        "usage": usage,
+        "quotaSource": quota_source,
+    }))
+}
+
+fn json_u64(v: &Value) -> u64 {
+    json_u64_opt(v).unwrap_or(0)
+}
+
+fn json_u64_opt(v: &Value) -> Option<u64> {
+    v.as_u64().or_else(|| v.as_f64().map(|f| f.max(0.0) as u64))
+}
+
+/// 获取 HuggingFace 剩余空间快照（120s 缓存，超时 9s 上限；失败优先回退旧缓存）。
+pub async fn storage_quota_snapshot(state: &AppState, force: bool) -> Value {
+    let cfg = HfConfig::from_state(state);
+    if !cfg.active() {
+        return json!({
+            "configured": false,
+            "available": false,
+            "total": 0,
+            "free": 0,
+            "used": 0,
+            "usage": 0.0,
+        });
+    }
+    if !force {
+        if let Some((at, val)) = hf_quota_cache().lock().as_ref() {
+            if at.elapsed() < HF_QUOTA_CACHE_TTL {
+                return val.clone();
+            }
+        }
+    }
+    match tokio::time::timeout(Duration::from_secs(9), fetch_hf_storage_quota(state, &cfg)).await {
+        Ok(Ok(val)) => {
+            *hf_quota_cache().lock() = Some((Instant::now(), val.clone()));
+            val
+        }
+        Ok(Err(e)) => fallback_hf_quota(Some(&e)),
+        Err(_) => fallback_hf_quota(Some("HF 配额查询超时")),
+    }
+}
+
+fn fallback_hf_quota(err: Option<&str>) -> Value {
+    if let Some((_, prev)) = hf_quota_cache().lock().as_ref() {
+        let mut v = prev.clone();
+        if let Some(m) = v.as_object_mut() {
+            m.insert("stale".into(), json!(true));
+        }
+        return v;
+    }
+    json!({
+        "configured": true,
+        "available": false,
+        "stale": false,
+        "total": 0,
+        "free": 0,
+        "used": 0,
+        "usage": 0.0,
+        "lastError": err.unwrap_or("unknown"),
+    })
+}
+
 pub async fn status(
     State(state): State<AppState>,
     Extension(user): Extension<CurrentUser>,

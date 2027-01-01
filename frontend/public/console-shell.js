@@ -287,9 +287,10 @@ export function createConsoleShell(deps) {
       '<div class="oc-body">' +
         '<div class="oc-statusbar" id="oc-statusbar" role="status" title="点击查看服务监控详情">' +
           '<span class="oc-edition">若依 · RUST</span>' +
-          '<span>CPU <span id="oc-st-cpu">—</span></span><span class="oc-sep"></span>' +
-          '<span>内存 <span id="oc-st-mem">—</span><span class="oc-sub" id="oc-st-mem-total"></span></span><span class="oc-sep"></span>' +
-          '<span>磁盘 <span id="oc-st-disk">—</span></span><span class="oc-sep"></span>' +
+          '<span title="GitHub Actions Runner CPU 使用率">CPU <span id="oc-st-cpu">—</span></span><span class="oc-sep"></span>' +
+          '<span title="GitHub Actions Runner 内存占用">内存 <span id="oc-st-mem">—</span><span class="oc-sub" id="oc-st-mem-total"></span></span><span class="oc-sep"></span>' +
+          '<span id="oc-st-disk-wrap" title="GitHub Actions Runner 磁盘占用">磁盘 <span id="oc-st-disk">—</span></span><span class="oc-sep"></span>' +
+          '<span id="oc-st-disk-b-wrap" title="HuggingFace 剩余空间">磁盘B <span id="oc-st-disk-b">—</span></span><span class="oc-sep"></span>' +
           '<span><span class="oc-up-label">运行 </span><span id="oc-st-up">—</span></span>' +
         "</div>" +
         '<header class="oc-topbar">' +
@@ -434,6 +435,16 @@ export function createConsoleShell(deps) {
     } catch {} finally { sidebarBusy = false; }
   }
 
+  function fmtRemainBytes(bytes) {
+    const b = Number(bytes);
+    if (!Number.isFinite(b) || b < 0) return "—";
+    const gb = b / (1024 * 1024 * 1024);
+    if (gb >= 10) return gb.toFixed(1) + "GB";
+    if (gb >= 1) return gb.toFixed(2) + "GB";
+    const mb = b / (1024 * 1024);
+    return (mb >= 100 ? mb.toFixed(0) : mb.toFixed(1)) + "MB";
+  }
+
   function setHot(el, val) {
     if (!el) return;
     if (Number.isFinite(val) && val >= 85) el.classList.add("oc-hot");
@@ -479,13 +490,43 @@ export function createConsoleShell(deps) {
       }
 
       const disk = document.getElementById("oc-st-disk");
+      const diskWrap = document.getElementById("oc-st-disk-wrap");
       const files = Array.isArray(r.sysFiles) ? r.sysFiles.filter((f) => Number(f.total) > 0) : [];
       if (disk) {
         if (files.length) {
           const dp = Math.max(...files.map((f) => Number(f.usage) || 0));
           disk.textContent = Math.round(dp) + "%";
           setHot(disk, dp);
-        } else disk.textContent = "—";
+          const freeB = Math.min(...files.map((f) => Number(f.free || 0) || 0));
+          const totalB = Number(files[0].total) || 0;
+          if (diskWrap && totalB > 0) diskWrap.title = "GitHub Actions Runner 磁盘：已用 " + dp.toFixed(1) + "%（剩余约 " + fmtRemainBytes(freeB) + " / 共 " + fmtRemainBytes(totalB) + "）";
+        } else {
+          disk.textContent = "—";
+          if (diskWrap) diskWrap.title = "GitHub Actions Runner 磁盘占用";
+        }
+      }
+      const diskB = document.getElementById("oc-st-disk-b");
+      const diskBWrap = document.getElementById("oc-st-disk-b-wrap");
+      const hf = r.hfDisk || null;
+      if (diskB) {
+        if (hf && hf.available === true && Number(hf.total) > 0) {
+          const freeB = Math.max(0, Number(hf.free) || 0);
+          const usageB = Number(hf.usage) || 0;
+          const freeText = fmtRemainBytes(freeB);
+          diskB.textContent = freeText;
+          setHot(diskB, usageB);
+          const tip = "HuggingFace 剩余空间：" + freeText + "（已用 " + fmtRemainBytes(Number(hf.used) || 0) + " / 配额 " + fmtRemainBytes(Number(hf.total)) + "）"
+            + (hf.repoId ? "\n仓库：" + hf.repoId : "")
+            + (hf.stale ? "\n（显示最近一次成功缓存）" : "");
+          diskB.title = tip;
+          if (diskBWrap) diskBWrap.title = tip;
+        } else {
+          diskB.textContent = "—";
+          setHot(diskB, 0);
+          const reason = hf && hf.configured ? (hf.lastError ? "读取失败：" + hf.lastError : "容量同步中…") : "未配置 HuggingFace 持久化";
+          if (diskBWrap) diskBWrap.title = "HuggingFace 剩余空间（" + reason + "）";
+          diskB.title = reason;
+        }
       }
       const up = document.getElementById("oc-st-up");
       if (up) up.textContent = fmtRunTimeCompact(r.jvm?.runTime || r.uptime || "");

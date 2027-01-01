@@ -586,6 +586,179 @@ pub async fn job_export(
 }
 
 // ==================== 服务器监控 ====================
+// ==================== GitHub Actions Runner 主机真实指标 ====================
+
+fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+/// 解析 `/proc/stat` 首行 cpu 聚合行，返回 `(total_jiffies, idle_all_jiffies, sys_jiffies)`。
+/// total 统计 user..steal 前 8 项（不含 guest/guest_nice 重复项），idle_all = idle + iowait。
+fn parse_proc_stat_cpu(line: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = line.split_whitespace();
+    if parts.next()? != "cpu" {
+        return None;
+    }
+    let vals: Vec<u64> = parts.filter_map(|p| p.parse::<u64>().ok()).collect();
+    if vals.len() < 4 {
+        return None;
+    }
+    let total: u64 = vals.iter().take(8).sum();
+    let idle = vals[3].saturating_add(*vals.get(4).unwrap_or(&0));
+    let sys = vals[2]
+        .saturating_add(*vals.get(5).unwrap_or(&0))
+        .saturating_add(*vals.get(6).unwrap_or(&0));
+    Some((total, idle, sys))
+}
+
+/// 由两次采样差值计算 CPU 总使用百分比与系统态百分比，返回 `(usage_pct, sys_pct)`。
+fn sample_cpu_delta(prev: (u64, u64, u64), cur: (u64, u64, u64)) -> Option<(f64, f64)> {
+    let (pt, pi, ps) = prev;
+    let (ct, ci, cs) = cur;
+    if ct <= pt || ci < pi || cs < ps {
+        return None;
+    }
+    let dt = ct - pt;
+    let di = ci - pi;
+    if di > dt {
+        return None;
+    }
+    let usage = (dt - di) as f64 * 100.0 / dt as f64;
+    let sys = cs.saturating_sub(ps).min(dt) as f64 * 100.0 / dt as f64;
+    Some((usage.clamp(0.0, 100.0), sys.clamp(0.0, 100.0)))
+}
+
+/// 解析 `/proc/meminfo`，返回 `(total_bytes, available_bytes)`（优先 MemAvailable）。
+fn parse_proc_meminfo(text: &str) -> Option<(u64, u64)> {
+    let mut mem_total = 0u64;
+    let mut mem_avail = None;
+    let mut mem_free = 0u64;
+    let mut buffers = 0u64;
+    let mut cached = 0u64;
+    for line in text.lines() {
+        let Some((key, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let kb = rest
+            .split_whitespace()
+            .next()
+            .and_then(|n| n.parse::<u64>().ok())
+            .unwrap_or(0);
+        let bytes = kb.saturating_mul(1024);
+        match key {
+            "MemTotal" => mem_total = bytes,
+            "MemAvailable" => mem_avail = Some(bytes),
+            "MemFree" => mem_free = bytes,
+            "Buffers" => buffers = bytes,
+            "Cached" => cached = bytes,
+            _ => {}
+        }
+    }
+    if mem_total == 0 {
+        return None;
+    }
+    let avail =
+        mem_avail.unwrap_or_else(|| mem_free.saturating_add(buffers).saturating_add(cached));
+    Some((mem_total, avail.min(mem_total)))
+}
+
+static CPU_PREV_SAMPLE: OnceLock<parking_lot::Mutex<Option<(u64, u64, u64)>>> = OnceLock::new();
+
+async fn read_cpu_usage_pct() -> (f64, f64) {
+    let lock = CPU_PREV_SAMPLE.get_or_init(|| parking_lot::Mutex::new(None));
+    let line = std::fs::read_to_string("/proc/stat").ok().and_then(|s| {
+        s.lines()
+            .find(|l| l.starts_with("cpu "))
+            .map(|l| l.to_string())
+    });
+    let Some(cur) = line.as_deref().and_then(parse_proc_stat_cpu) else {
+        return (0.0, 0.0);
+    };
+    if let Some(prev) = *lock.lock() {
+        if let Some((u, s)) = sample_cpu_delta(prev, cur) {
+            *lock.lock() = Some(cur);
+            return (round1(u), round1(s));
+        }
+    }
+    // 首次请求无历史样本：短间隔 60ms 连采两次得出真实瞬时占用
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    let second = std::fs::read_to_string("/proc/stat")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("cpu "))
+                .map(|l| l.to_string())
+        })
+        .and_then(|s| parse_proc_stat_cpu(&s));
+    if let Some(cur2) = second {
+        let out = sample_cpu_delta(cur, cur2).unwrap_or((0.0, 0.0));
+        *lock.lock() = Some(cur2);
+        return (round1(out.0), round1(out.1));
+    }
+    (0.0, 0.0)
+}
+
+fn read_mem_bytes() -> (u64, u64) {
+    if let Ok(txt) = std::fs::read_to_string("/proc/meminfo") {
+        if let Some(m) = parse_proc_meminfo(&txt) {
+            return m;
+        }
+    }
+    #[cfg(unix)]
+    unsafe {
+        let pages = libc::sysconf(libc::_SC_PHYS_PAGES);
+        let psize = libc::sysconf(libc::_SC_PAGESIZE);
+        if pages > 0 && psize > 0 {
+            let total = (pages as u64).saturating_mul(psize as u64);
+            return (total, total / 2);
+        }
+    }
+    (0, 0)
+}
+
+#[cfg(unix)]
+fn statvfs_disk(path: &std::path::Path) -> Option<(u64, u64, u64, f64)> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    let unit = if st.f_frsize > 0 {
+        st.f_frsize
+    } else {
+        st.f_bsize
+    } as u64;
+    let total = st.f_blocks as u64 * unit;
+    let avail = st.f_bavail as u64 * unit;
+    let free_raw = st.f_bfree as u64 * unit;
+    let used = total.saturating_sub(free_raw);
+    let denom = used.saturating_add(avail);
+    let usage = if denom > 0 {
+        round1(used as f64 * 100.0 / denom as f64)
+    } else {
+        0.0
+    };
+    Some((total, avail, used, usage))
+}
+
+#[cfg(not(unix))]
+fn statvfs_disk(_path: &std::path::Path) -> Option<(u64, u64, u64, f64)> {
+    None
+}
+
+fn sysfile_entry(label: &str, sys_type: &str, t: (u64, u64, u64, f64)) -> Value {
+    json!({
+        "dirName": label,
+        "sysTypeName": sys_type,
+        "typeName": "disk",
+        "total": t.0.to_string(),
+        "free": t.1.to_string(),
+        "used": t.2.to_string(),
+        "usage": t.3
+    })
+}
+
 pub async fn server_info(
     State(state): State<AppState>,
     Extension(user): Extension<CurrentUser>,
@@ -604,9 +777,53 @@ pub async fn server_info(
         })
         .map(|(r, t)| (r.len(), t))
         .unwrap_or((0, 0));
+
+    // CPU / 内存 / 磁盘直接读取运行 ruoyi 的 GitHub Actions Runner（/proc/stat、/proc/meminfo、statvfs）
+    let (cpu_usage, cpu_sys) = read_cpu_usage_pct().await;
+    let cpu_total_points = (cpus * 100) as u64;
+    let cpu_used_points = ((cpu_usage / 100.0) * cpu_total_points as f64).round() as u64;
+    let cpu_sys_points = ((cpu_sys / 100.0) * cpu_total_points as f64).round() as u64;
+
+    let (mem_total, mem_avail) = read_mem_bytes();
+    let mem_used = mem_total.saturating_sub(mem_avail);
+    let mem_usage = if mem_total > 0 {
+        round1(mem_used as f64 * 100.0 / mem_total as f64)
+    } else {
+        0.0
+    };
+
+    let mut sys_files = Vec::new();
+    if let Some(d) = statvfs_disk(&state.config.data_dir) {
+        sys_files.push(sysfile_entry("data_dir", "GitHub Actions Runner 数据盘", d));
+    }
+    if let Some(root_d) = statvfs_disk(std::path::Path::new("/")) {
+        let same_fs = sys_files
+            .first()
+            .map(|f| f["total"].as_str().and_then(|s| s.parse::<u64>().ok()) == Some(root_d.0))
+            .unwrap_or(false);
+        if !same_fs {
+            sys_files.push(sysfile_entry(
+                "runner_root",
+                "GitHub Actions Runner 根盘",
+                root_d,
+            ));
+        }
+    }
+
+    // 磁盘B：HuggingFace 剩余空间（带缓存，不阻塞高频轮询）
+    let hf_disk = crate::hf_persist::storage_quota_snapshot(&state, false).await;
+
     let mut info = json!({
-        "cpu": { "cpuNum": cpus, "total": cpus * 100, "sys": 0, "used": 0, "wait": 0, "free": cpus * 100 },
-        "mem": { "total": 0, "used": 0, "free": 0, "usage": 0.0 },
+        "cpu": {
+            "cpuNum": cpus,
+            "total": cpu_total_points,
+            "sys": cpu_sys_points,
+            "used": cpu_used_points.min(cpu_total_points as u64),
+            "wait": 0,
+            "free": cpu_total_points.saturating_sub(cpu_used_points),
+            "usage": cpu_usage
+        },
+        "mem": { "total": mem_total, "used": mem_used, "free": mem_avail, "usage": mem_usage },
         "jvm": {
             "name": "ruoyi-rust",
             "version": env!("CARGO_PKG_VERSION"),
@@ -622,17 +839,12 @@ pub async fn server_info(
             "computerIp": "127.0.0.1",
             "osName": std::env::consts::OS,
             "osArch": std::env::consts::ARCH,
-            "userDir": std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default()
+            "userDir": std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default(),
+            "runnerEnv": std::env::var("GITHUB_ACTIONS").unwrap_or_default(),
+            "metricsSource": "/proc/stat + /proc/meminfo + statvfs"
         },
-        "sysFiles": [{
-            "dirName": state.config.data_dir.display().to_string(),
-            "sysTypeName": "本地数据目录",
-            "typeName": "data",
-            "total": "0",
-            "free": "0",
-            "used": "0",
-            "usage": 0.0
-        }]
+        "sysFiles": sys_files,
+        "hfDisk": hf_disk
     });
     sanitize_monitor_value(&mut info, "");
     json_ok(RuoYi::ok_extra(info))
@@ -798,4 +1010,50 @@ pub async fn cache_clear_all(
     state.tokens.clear();
     state.captcha.clear();
     json_ok(RuoYi::ok_msg("清理成功"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proc_stat_cpu_parses_and_computes_delta() {
+        let l1 = "cpu  100 0 50 800 20 5 5 0 0 0";
+        let l2 = "cpu  130 0 70 850 25 5 5 0 0 0";
+        let a = parse_proc_stat_cpu(l1).unwrap();
+        let b = parse_proc_stat_cpu(l2).unwrap();
+        assert_eq!(a, (980, 820, 60));
+        let (usage, sys) = sample_cpu_delta(a, b).unwrap();
+        // dt = 1085 - 980 = 105；di = 875 - 820 = 55；忙碌 50/105 = 47.619%
+        assert!(
+            (usage - (50.0 / 105.0 * 100.0)).abs() < 0.01,
+            "usage={usage}"
+        );
+        assert!(sys >= 0.0 && sys <= 100.0);
+        assert!(sample_cpu_delta(b, a).is_none());
+        assert!(parse_proc_stat_cpu("not cpu").is_none());
+    }
+
+    #[test]
+    fn proc_meminfo_prefers_available_and_fallbacks() {
+        let txt = "MemTotal:       16384000 kB\nMemFree:         1024000 kB\nBuffers:          512000 kB\nCached:         2048000 kB\nMemAvailable:    4096000 kB\n";
+        let (total, avail) = parse_proc_meminfo(txt).unwrap();
+        assert_eq!(total, 16_384_000 * 1024);
+        assert_eq!(avail, 4_096_000 * 1024);
+        let txt2 = "MemTotal: 1000 kB\nMemFree: 100 kB\nBuffers: 200 kB\nCached: 300 kB\n";
+        let (_, avail2) = parse_proc_meminfo(txt2).unwrap();
+        assert_eq!(avail2, 600 * 1024);
+    }
+
+    #[test]
+    fn host_disk_and_mem_read_on_supported_platforms() {
+        let (mt, ma) = read_mem_bytes();
+        if cfg!(target_os = "linux") {
+            assert!(mt > 0 && ma > 0);
+        }
+        if cfg!(unix) {
+            let d = statvfs_disk(std::path::Path::new(".")).expect("statvfs cwd");
+            assert!(d.0 > 0 && d.3 >= 0.0 && d.3 <= 100.0);
+        }
+    }
 }
